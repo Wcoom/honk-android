@@ -106,3 +106,17 @@ pub fn stop(config: &Config, runner: &Runner) -> Result<()> {
 
     stop_monitor_worker(config, runner)
 }
+
+pub fn restart(config: &Config, runner: &Runner) -> Result<()> {
+    if monitor_worker_requested() {
+        return Ok(());
+    }
+    let _ = stop_monitor_worker(config, runner);
+    run(config, runner)
+}
+
+pub fn status(config: &Config) -> Result<()> {
+    let running = monitor_worker_running(config);
+    println!("network monitor: {}", if running { "running" } else { "stopped" });
+    Ok(())
+}

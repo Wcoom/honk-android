@@ -1,6 +1,6 @@
 use super::*;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     let current: i64 = conn
@@ -33,6 +33,9 @@ fn migrate_schema(conn: &Connection, current: i64) -> Result<()> {
     }
     if current < 2 {
         migrate_v2(conn)?;
+    }
+    if current < 4 {
+        migrate_v4(conn)?;
     }
     Ok(())
 }
@@ -165,6 +168,92 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
         "cnip_settings",
         &[("cnip_mode", "TEXT NOT NULL DEFAULT 'ipset'")],
     )?;
+    Ok(())
+}
+
+fn migrate_v4(conn: &Connection) -> Result<()> {
+    ensure_columns(
+        conn,
+        "cnip_settings",
+        &[
+            ("ipv4_source", "TEXT NOT NULL DEFAULT 'url'"),
+            ("ipv6_source", "TEXT NOT NULL DEFAULT 'url'"),
+            ("ipv4_additions", "TEXT NOT NULL DEFAULT ''"),
+            ("ipv6_additions", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    )?;
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS network_match_settings (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            network_control_enabled INTEGER NOT NULL,
+            use_on_wifi_disconnect INTEGER NOT NULL,
+            use_on_wifi_connect INTEGER NOT NULL,
+            network_enable_on_unmatched INTEGER NOT NULL DEFAULT 1,
+            network_enable_on_matched INTEGER NOT NULL DEFAULT 1,
+            matched_action TEXT NOT NULL DEFAULT 'enable',
+            unmatched_action TEXT NOT NULL DEFAULT 'stop',
+            enable_ssid_matching INTEGER NOT NULL,
+            enable_network_control_log INTEGER NOT NULL,
+            list_mode TEXT NOT NULL,
+            switch_config INTEGER NOT NULL DEFAULT 0,
+            matched_config_name TEXT NOT NULL DEFAULT '',
+            unmatched_config_name TEXT NOT NULL DEFAULT '',
+            matched_script_name TEXT NOT NULL DEFAULT '',
+            unmatched_script_name TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS network_match_ssids (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS network_match_bssids (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS network_match_conditions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            type TEXT NOT NULL,
+            value TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            sort_order INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS network_rule_groups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 0,
+            expression TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS network_rule_actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id INTEGER NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            type TEXT NOT NULL,
+            target TEXT NOT NULL DEFAULT '',
+            continue_on_error INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_network_rule_actions_group
+            ON network_rule_actions(group_id, sort_order);
+        CREATE TABLE IF NOT EXISTS shared_network_interface_settings (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            initialized INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS shared_network_interfaces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS shared_network_macs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS shared_network_settings (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            mac_filter INTEGER NOT NULL,
+            mac_mode TEXT NOT NULL
+        );
+        "#,
+    )
+    .map_err(|err| format!("migrate v4 database schema failed: {err}"))?;
     Ok(())
 }
 

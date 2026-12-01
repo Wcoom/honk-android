@@ -1,5 +1,5 @@
 diff --git a/crates/honk-config/src/config.rs b/crates/honk-config/src/config.rs
-index 8581046..f1beab9 100644
+index 01e0749..74cf39d 100644
 --- a/crates/honk-config/src/config.rs
 +++ b/crates/honk-config/src/config.rs
 @@ -203,7 +203,9 @@ impl GlobalConfig {
@@ -176,10 +176,10 @@ index 7ea7001..cf54be8 100644
          }
          if self.password_auth && !self.secret.is_empty() {
 diff --git a/crates/honk-config/tests/validation.rs b/crates/honk-config/tests/validation.rs
-index dc3bee2..872fb20 100644
+index dca8917..6246c00 100644
 --- a/crates/honk-config/tests/validation.rs
 +++ b/crates/honk-config/tests/validation.rs
-@@ -927,11 +927,13 @@ mod routing_marks {
+@@ -970,11 +970,13 @@ mod routing_marks {
  
      #[test]
      fn global_marks_keep_hex_first_lexing_and_zero_effective_default() {
@@ -1989,10 +1989,10 @@ index adad0a8..c940b20 100644
          .expect("a configured interface never fails startup");
      let mut config = honk_config::Config::default();
 diff --git a/crates/honk-core/src/lib.rs b/crates/honk-core/src/lib.rs
-index f555c09..ee5849b 100644
+index f556716..655cc3c 100644
 --- a/crates/honk-core/src/lib.rs
 +++ b/crates/honk-core/src/lib.rs
-@@ -152,6 +152,18 @@ pub const REVISION: &str = env!("HONK_REVISION");
+@@ -156,6 +156,18 @@ pub const REVISION: &str = env!("HONK_REVISION");
  /// The target triple this binary was built for.
  pub const TARGET: &str = env!("HONK_TARGET");
  
@@ -2011,7 +2011,7 @@ index f555c09..ee5849b 100644
  use clap::Parser;
  use honk_config::Config;
  use honk_config::diagnostic::{
-@@ -302,10 +314,14 @@ pub struct Cli {
+@@ -306,10 +318,14 @@ pub struct Cli {
      #[command(subcommand)]
      pub command: Option<ClashCommand>,
  
@@ -2028,7 +2028,7 @@ index f555c09..ee5849b 100644
      /// Append operational logs to this path, overriding `global.log_file`
      #[arg(long, value_name = "PATH")]
      pub log_file: Option<PathBuf>,
-@@ -320,7 +336,7 @@ pub struct Cli {
+@@ -324,7 +340,7 @@ pub struct Cli {
      pub bpf_pin_root: PathBuf,
  
      /// Run in debug mode with verbose logging
@@ -2037,7 +2037,7 @@ index f555c09..ee5849b 100644
      pub debug: bool,
  
      /// Omit timestamps from console log lines, for journald or another
-@@ -332,13 +348,19 @@ pub struct Cli {
+@@ -336,13 +352,19 @@ pub struct Cli {
      #[arg(long)]
      pub mock_ebpf: bool,
  
@@ -2059,7 +2059,7 @@ index f555c09..ee5849b 100644
      pub data_dir: PathBuf,
  }
  
-@@ -395,7 +417,7 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
+@@ -399,7 +421,7 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
              }
          }
          ClashCommand::Reload => {
@@ -2068,7 +2068,7 @@ index f555c09..ee5849b 100644
              println!("Reload requested for honk-core process {pid}");
          }
          ClashCommand::Mode { mode } => {
-@@ -439,6 +461,11 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
+@@ -443,6 +465,11 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
                      &config.global.bootstrap_resolver,
                  ),
              );
@@ -2080,7 +2080,7 @@ index f555c09..ee5849b 100644
              let target_node = config
                  .nodes
                  .iter()
-@@ -473,7 +500,216 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
+@@ -477,7 +504,216 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
      Ok(())
  }
  
@@ -2298,7 +2298,7 @@ index f555c09..ee5849b 100644
  
  fn publish_instance_pid(file: &mut std::fs::File) -> anyhow::Result<()> {
      use std::io::Write;
-@@ -615,7 +851,7 @@ fn instance_lock(mock_mode: bool) -> anyhow::Result<Option<nix::fcntl::Flock<std
+@@ -619,7 +855,7 @@ fn instance_lock(mock_mode: bool) -> anyhow::Result<Option<nix::fcntl::Flock<std
      }
      // /run, not the bpffs pin root, which rejects regular files.
      acquire_instance_lock(
@@ -2307,7 +2307,7 @@ index f555c09..ee5849b 100644
          std::time::Duration::from_secs(240),
      )
      .map(Some)
-@@ -836,7 +1072,7 @@ async fn abort_startup(
+@@ -840,7 +1076,7 @@ async fn abort_startup(
      error
  }
  
@@ -2316,7 +2316,7 @@ index f555c09..ee5849b 100644
      #[cfg(feature = "native-api")]
      let started_at = std::time::SystemTime::now();
      #[cfg(feature = "native-api")]
-@@ -852,12 +1088,39 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
+@@ -856,12 +1092,39 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
          cli.store == ConfigStore::File,
          "--store db needs the native-api feature"
      );
@@ -2356,7 +2356,7 @@ index f555c09..ee5849b 100644
          #[cfg(feature = "native-api")]
          let mut config = if cli.store == ConfigStore::Db {
              // DbStore needs an absolute, lexically normal entry; a missing -c
-@@ -888,7 +1151,21 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
+@@ -892,7 +1155,21 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
          );
          #[cfg(not(feature = "dns-syslog"))]
          audit::validate_config(&config.global)?;
@@ -2379,7 +2379,7 @@ index f555c09..ee5849b 100644
          let (runtime_data_dir, data_dir_creation_error) =
              prepare_runtime_data_dir(&requested_data_dir)?;
          #[cfg(feature = "native-api")]
-@@ -1079,9 +1356,18 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
+@@ -1083,9 +1360,18 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
      honk_outbound::bootstrap::set_global(honk_outbound::bootstrap::BootstrapResolver::parse(
          &config.global.bootstrap_resolver,
      ));
@@ -2398,7 +2398,7 @@ index f555c09..ee5849b 100644
  
      #[cfg(feature = "native-api")]
      if let Some(database) = database.as_mut() {
-@@ -1161,6 +1447,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
+@@ -1165,6 +1451,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
      } else {
          #[cfg(feature = "ebpf")]
          {
@@ -2407,7 +2407,7 @@ index f555c09..ee5849b 100644
              // PARAM.dae0_ifindex must describe the pair before eBPF load.
              let (guard, dae0_setup) = daens::create_dae0_link()?;
              info!(
-@@ -1189,6 +1477,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
+@@ -1193,6 +1481,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                  &config.global.wan_interface,
                  &degradations,
                  ebpf::interface::read_topology,
@@ -2415,7 +2415,7 @@ index f555c09..ee5849b 100644
              )
              .await?;
              interface_handoff = Some(handoff);
-@@ -2057,6 +2346,92 @@ mod startup_lifecycle_tests {
+@@ -2061,6 +2350,92 @@ mod startup_lifecycle_tests {
          assert!(!rendered.contains("configuration validation failed"));
      }
  

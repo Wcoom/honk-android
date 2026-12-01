@@ -81,6 +81,8 @@ fn run() -> Result<()> {
         }
         Command::Monitor => monitor::run(&config, &runner),
         Command::MonitorStop => monitor::stop(&config, &runner),
+        Command::MonitorRestart => monitor::restart(&config, &runner),
+        Command::MonitorStatus => monitor::status(&config),
         Command::Wifi(WifiCommand::Apply) => monitor::apply_wifi_policy(&config, &runner),
         Command::Clashapi => Ok(()),
     }

@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.0.11 (2026-12-01)
+
+### 路线回归与版本撤回声明
+- 已删除并撤回实验性全量纯 Rust 重构阶段发布的 `v1.1.0`、`v1.2.0`、`v1.2.1` 版本与分支，主线回归 `v1.0.10`（`e58099d`）成熟基线持续迭代：**纯 Rust 在有些改动中带来的效果不亚于大运拉一颗鸡蛋**——内核 eBPF 数据面、`honk-core` 与 `boxctl` 继续发挥 Rust 在系统层的性能与可靠性优势，而 Android 客户端与 Web 控制面板保持各自最契合的原生技术栈。
+
+### 合并上游 `daeuniverse/honk` 主线至 `8b0687bc`
+- **合并上游 `467cfa77..8b0687bc` 共 6 个提交**：
+  - **VMess UoT v2 与 IPv6 WebSocket 修复（`#565`）**：新增 VMess UDP-over-TCP v2 协议支持并修复 IPv6 WebSocket 拨号与地址处理；
+  - **TUIC / Juicity 支持 QUIC `disable-mtu-discovery`（`#567`）**：打通配置解析、订阅转换与 QUIC 传输层的路径 MTU 探测禁用选项；
+  - **ECH 全链路加固（`#568`）**：完善 ECH 配置校验、HTTPS 记录自动发现、GREASE 支持以及 Clash / sing-box 订阅导入；
+  - **Hysteria2 UDP 热路径与 Salamander / GSO 优化（`#571`）**：深度优化 Hysteria2 UDP 转发热路径、Salamander 混淆加解密及套接字 GSO / `recvmmsg` 收发吞吐；
+  - 同步上游仓库维护与 CI 更新（`#564`、`#574`），基于 `8b0687bc` 重新生成并校验 [`patches/honk-android.patch`](./patches/honk-android.patch)（正/反向 `git apply --check` 通过）。
+
+### 合并上游 `Zakkaus/doona` 内嵌 WebUI 主线至 `2e43b66`（`0.1.0-rc.8`）
+- **合并上游 `0ed10b6..2e43b66` 共 4 个提交**：同步上游 `0.1.0-rc.8` 版本发布更新（`#708`–`#710`）及策略组健康指示灯固定状态显示修复（`#712`），完整保留「节点策略选择」中枢联动、Android 独立 cgroup 8 项内存遥测与双端核心在线更新能力。
+
+### 升级共存客户端至手机端新版 BoxProxy `v274` (`26.11.30.925e14a`)
+- **提取并适配官方 BoxProxy `v274` (`26.11.30.925e14a`)**：完整移植独立共存包名 **`com.boxproxy.honk`**（桌面名称 `BoxProxy Honk` / 磁贴 `Box Honk`），支持在 `v1.0.10` 基础上免卸载直接覆盖升级并与官方原版 `com.boxproxy.box` (`v274`) 并存运行，完整保留 `Honk` 核心 `eBPF` 锁定、`.dae` 配置、Clash API 面板、首页直连内嵌 Doona WebUI、独立开机自启脚本 `/data/adb/service.d/boxproxy-honk.sh` 与内置 `Honk` 核心更新源。
+- **`boxctl` 同步适配 `v274` 接口与数据库结构**：主命令支持 `network-match apply`（兼容 `wifi apply` 别名）与 `monitor {stop,restart,status}`，数据库层支持 `network_match_*`、`shared_network_*` 与 `cnip_settings` 扩展字段（自动向下兼容旧表），重新生成并校验 [`patches/boxctl-honk.patch`](./patches/boxctl-honk.patch)。
+
 ## v1.0.10 (2026-11-27)
 
 ### 合并上游 `daeuniverse/honk` 主线至 `467cfa77`

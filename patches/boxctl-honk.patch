@@ -1,21 +1,25 @@
 diff --git a/boxctl/src/cli.rs b/boxctl/src/cli.rs
-index a1be89c..bd0480b 100644
+index a1be89c..fc708cc 100644
 --- a/boxctl/src/cli.rs
 +++ b/boxctl/src/cli.rs
-@@ -19,6 +19,7 @@ pub(crate) enum Command {
+@@ -18,7 +18,10 @@ pub(crate) enum Command {
+     Cnip(CnipCommand),
      Monitor,
      MonitorStop,
++    MonitorRestart,
++    MonitorStatus,
      Wifi(WifiCommand),
 +    Clashapi,
  }
  
  #[derive(Debug)]
-@@ -337,10 +338,15 @@ enum RawCommand {
+@@ -337,10 +340,15 @@ enum RawCommand {
          #[command(subcommand)]
          command: Option<RawMonitorCommand>,
      },
-+    #[command(alias = "network-match")]
-     Wifi {
+-    Wifi {
++    #[command(alias = "wifi")]
++    NetworkMatch {
          #[command(subcommand)]
          command: RawWifiCommand,
      },
@@ -26,10 +30,25 @@ index a1be89c..bd0480b 100644
  }
  
  #[derive(Debug, Subcommand)]
-@@ -521,6 +527,7 @@ impl RawCommand {
+@@ -388,6 +396,8 @@ enum RawCnipCommand {
+ #[command(rename_all = "kebab-case")]
+ enum RawMonitorCommand {
+     Stop,
++    Restart,
++    Status,
+ }
+ 
+ #[derive(Debug, Subcommand)]
+@@ -518,9 +528,12 @@ impl RawCommand {
+             Self::Cnip { command } => Command::Cnip(command.into()),
+             Self::Monitor { command } => match command {
+                 Some(RawMonitorCommand::Stop) => Command::MonitorStop,
++                Some(RawMonitorCommand::Restart) => Command::MonitorRestart,
++                Some(RawMonitorCommand::Status) => Command::MonitorStatus,
                  None => Command::Monitor,
              },
-             Self::Wifi { command } => Command::Wifi(command.into()),
+-            Self::Wifi { command } => Command::Wifi(command.into()),
++            Self::NetworkMatch { command } => Command::Wifi(command.into()),
 +            Self::Clashapi { .. } => Command::Clashapi,
          })
      }
@@ -125,8 +144,31 @@ index 3101563..fabe34e 100644
      }
      Ok(())
  }
+diff --git a/boxctl/src/db.rs b/boxctl/src/db.rs
+index ab3c5a7..b453878 100644
+--- a/boxctl/src/db.rs
++++ b/boxctl/src/db.rs
+@@ -81,14 +81,14 @@ pub fn load_runtime_data(db_path: &Path) -> Result<RuntimeData> {
+     profile.wifi_enable_ssid_matching = wifi_settings.enable_ssid_matching;
+     profile.wifi_enable_log = wifi_settings.enable_network_control_log;
+     profile.wifi_list_mode = wifi_settings.list_mode;
+-    profile.wifi_ssids = read_string_list(&conn, "wifi_match_ssids", "value")?;
+-    profile.wifi_bssids = read_string_list(&conn, "wifi_match_bssids", "value")?;
+-    profile.hotspot_ap_interfaces = read_string_list(&conn, "hotspot_ap_interfaces", "value")?;
++    profile.wifi_ssids = read_network_match_list(&conn, "network_match_ssids", "ssid", "wifi_match_ssids")?;
++    profile.wifi_bssids = read_network_match_list(&conn, "network_match_bssids", "bssid", "wifi_match_bssids")?;
++    profile.hotspot_ap_interfaces = read_preferred_string_list(&conn, "shared_network_interfaces", "hotspot_ap_interfaces")?;
+     profile.blocked_interfaces = read_string_list(&conn, "blocked_interfaces", "value")?;
+     let hotspot_settings = read_hotspot_settings(&conn)?;
+     profile.mac_filter = hotspot_settings.mac_filter;
+     profile.mac_mode = hotspot_settings.mac_mode;
+-    profile.macs_list = read_string_list(&conn, "hotspot_macs", "value")?;
++    profile.macs_list = read_preferred_string_list(&conn, "shared_network_macs", "hotspot_macs")?;
+     profile.intranet_cidrs4 = read_string_list(&conn, "intranet_ipv4_cidrs", "value")?;
+     profile.intranet_cidrs6 = read_string_list(&conn, "intranet_ipv6_cidrs", "value")?;
+     Ok(profile)
 diff --git a/boxctl/src/db/read.rs b/boxctl/src/db/read.rs
-index 8ca9272..9978bc4 100644
+index 8ca9272..c9400e7 100644
 --- a/boxctl/src/db/read.rs
 +++ b/boxctl/src/db/read.rs
 @@ -16,21 +16,41 @@ pub(super) struct HotspotSettings {
@@ -184,37 +226,176 @@ index 8ca9272..9978bc4 100644
              [],
              |row| {
                  Ok(RuntimeData {
-@@ -154,7 +174,7 @@ pub(super) fn read_wifi_settings(conn: &Connection) -> Result<WifiSettings> {
-             enable_network_control_log: enable_network_control_log != 0,
+@@ -122,12 +142,13 @@ pub(super) fn read_uid_list(conn: &Connection, table: &str, column: &str) -> Vec
+ }
+ 
+ pub(super) fn read_wifi_settings(conn: &Connection) -> Result<WifiSettings> {
+-    let values = conn.query_row(
+-        "SELECT network_control_enabled, use_on_wifi_disconnect, use_on_wifi_connect, \
+-         enable_ssid_matching, enable_network_control_log, list_mode \
+-         FROM wifi_match_settings WHERE id = 1",
+-        [],
+-        |row| {
++    for table in ["network_match_settings", "wifi_match_settings"] {
++        let sql = format!(
++            "SELECT network_control_enabled, use_on_wifi_disconnect, use_on_wifi_connect, \
++             enable_ssid_matching, enable_network_control_log, list_mode \
++             FROM {table} WHERE id = 1"
++        );
++        let values = conn.query_row(&sql, [], |row| {
+             Ok((
+                 row.get::<_, i64>(0)?,
+                 row.get::<_, i64>(1)?,
+@@ -136,53 +157,112 @@ pub(super) fn read_wifi_settings(conn: &Connection) -> Result<WifiSettings> {
+                 row.get::<_, i64>(4)?,
+                 row.get::<_, String>(5)?,
+             ))
+-        },
+-    );
+-    match values {
+-        Ok((
++        });
++        if let Ok((
+             network_control_enabled,
+             use_on_wifi_disconnect,
+             use_on_wifi_connect,
+             enable_ssid_matching,
+             enable_network_control_log,
              list_mode,
-         }),
+-        )) => Ok(WifiSettings {
+-            network_control_enabled: network_control_enabled != 0,
+-            use_on_wifi_disconnect: use_on_wifi_disconnect != 0,
+-            use_on_wifi_connect: use_on_wifi_connect != 0,
+-            enable_ssid_matching: enable_ssid_matching != 0,
+-            enable_network_control_log: enable_network_control_log != 0,
+-            list_mode,
+-        }),
 -        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(WifiSettings {
-+        Err(_) => Ok(WifiSettings {
-             network_control_enabled: false,
-             use_on_wifi_disconnect: true,
-             use_on_wifi_connect: true,
-@@ -162,7 +182,6 @@ pub(super) fn read_wifi_settings(conn: &Connection) -> Result<WifiSettings> {
-             enable_network_control_log: true,
-             list_mode: "blacklist".to_string(),
-         }),
+-            network_control_enabled: false,
+-            use_on_wifi_disconnect: true,
+-            use_on_wifi_connect: true,
+-            enable_ssid_matching: false,
+-            enable_network_control_log: true,
+-            list_mode: "blacklist".to_string(),
+-        }),
 -        Err(err) => Err(format!("read wifi_match_settings failed: {err}")),
++        )) = values
++        {
++            return Ok(WifiSettings {
++                network_control_enabled: network_control_enabled != 0,
++                use_on_wifi_disconnect: use_on_wifi_disconnect != 0,
++                use_on_wifi_connect: use_on_wifi_connect != 0,
++                enable_ssid_matching: enable_ssid_matching != 0,
++                enable_network_control_log: enable_network_control_log != 0,
++                list_mode,
++            });
++        }
      }
++    Ok(WifiSettings {
++        network_control_enabled: false,
++        use_on_wifi_disconnect: true,
++        use_on_wifi_connect: true,
++        enable_ssid_matching: false,
++        enable_network_control_log: true,
++        list_mode: "blacklist".to_string(),
++    })
  }
  
-@@ -177,11 +196,10 @@ pub(super) fn read_hotspot_settings(conn: &Connection) -> Result<HotspotSettings
-             mac_filter: mac_filter != 0,
-             mac_mode,
-         }),
+ pub(super) fn read_hotspot_settings(conn: &Connection) -> Result<HotspotSettings> {
+-    let values = conn.query_row(
+-        "SELECT mac_filter, mac_mode FROM hotspot_settings WHERE id = 1",
+-        [],
+-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+-    );
+-    match values {
+-        Ok((mac_filter, mac_mode)) => Ok(HotspotSettings {
+-            mac_filter: mac_filter != 0,
+-            mac_mode,
+-        }),
 -        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(HotspotSettings {
-+        Err(_) => Ok(HotspotSettings {
-             mac_filter: false,
-             mac_mode: "blacklist".to_string(),
-         }),
+-            mac_filter: false,
+-            mac_mode: "blacklist".to_string(),
+-        }),
 -        Err(err) => Err(format!("read hotspot_settings failed: {err}")),
++    for table in ["shared_network_settings", "hotspot_settings"] {
++        let sql = format!("SELECT mac_filter, mac_mode FROM {table} WHERE id = 1");
++        if let Ok((mac_filter, mac_mode)) = conn.query_row(&sql, [], |row| {
++            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
++        }) {
++            return Ok(HotspotSettings {
++                mac_filter: mac_filter != 0,
++                mac_mode,
++            });
++        }
++    }
++    Ok(HotspotSettings {
++        mac_filter: false,
++        mac_mode: "blacklist".to_string(),
++    })
++}
++
++pub(super) fn read_preferred_string_list(
++    conn: &Connection,
++    primary_table: &str,
++    legacy_table: &str,
++) -> Result<Vec<String>> {
++    if table_exists(conn, primary_table) {
++        let primary = read_string_list(conn, primary_table, "value")?;
++        if !primary.is_empty() || !table_exists(conn, legacy_table) {
++            return Ok(primary);
++        }
++    }
++    read_string_list(conn, legacy_table, "value")
++}
++
++pub(super) fn read_network_match_list(
++    conn: &Connection,
++    primary_table: &str,
++    condition_type: &str,
++    legacy_table: &str,
++) -> Result<Vec<String>> {
++    let mut seen = HashSet::new();
++    let mut values = Vec::new();
++    if table_exists(conn, primary_table) {
++        for v in read_string_list(conn, primary_table, "value")? {
++            if seen.insert(v.clone()) {
++                values.push(v);
++            }
++        }
++    }
++    if table_exists(conn, "network_match_conditions") {
++        if let Ok(mut stmt) = conn.prepare(
++            "SELECT value FROM network_match_conditions \
++             WHERE lower(type) = ?1 AND enabled != 0 \
++             ORDER BY sort_order, id",
++        ) {
++            if let Ok(rows) = stmt.query_map([condition_type], |row| row.get::<_, String>(0)) {
++                for v in rows.filter_map(|r| r.ok()) {
++                    let trimmed = v.trim().to_string();
++                    if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
++                        values.push(trimmed);
++                    }
++                }
++            }
++        }
      }
++    if !values.is_empty() || table_exists(conn, primary_table) {
++        return Ok(values);
++    }
++    read_string_list(conn, legacy_table, "value")
++}
++
++fn table_exists(conn: &Connection, table: &str) -> bool {
++    conn.query_row(
++        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
++        [table],
++        |_| Ok(()),
++    )
++    .is_ok()
  }
  
-@@ -191,9 +209,9 @@ pub(super) fn read_string_list(
+ pub(super) fn read_string_list(
+@@ -191,9 +271,9 @@ pub(super) fn read_string_list(
      column: &str,
  ) -> Result<Vec<String>> {
      let sql = format!("SELECT {column} FROM {table} ORDER BY id");
@@ -227,17 +408,157 @@ index 8ca9272..9978bc4 100644
      let rows = stmt
          .query_map([], |row| {
              let value: String = row.get(0)?;
+diff --git a/boxctl/src/db/schema.rs b/boxctl/src/db/schema.rs
+index d041cb8..ce28e30 100644
+--- a/boxctl/src/db/schema.rs
++++ b/boxctl/src/db/schema.rs
+@@ -1,6 +1,6 @@
+ use super::*;
+ 
+-const SCHEMA_VERSION: i64 = 3;
++const SCHEMA_VERSION: i64 = 4;
+ 
+ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
+     let current: i64 = conn
+@@ -34,6 +34,9 @@ fn migrate_schema(conn: &Connection, current: i64) -> Result<()> {
+     if current < 2 {
+         migrate_v2(conn)?;
+     }
++    if current < 4 {
++        migrate_v4(conn)?;
++    }
+     Ok(())
+ }
+ 
+@@ -168,6 +171,92 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
+     Ok(())
+ }
+ 
++fn migrate_v4(conn: &Connection) -> Result<()> {
++    ensure_columns(
++        conn,
++        "cnip_settings",
++        &[
++            ("ipv4_source", "TEXT NOT NULL DEFAULT 'url'"),
++            ("ipv6_source", "TEXT NOT NULL DEFAULT 'url'"),
++            ("ipv4_additions", "TEXT NOT NULL DEFAULT ''"),
++            ("ipv6_additions", "TEXT NOT NULL DEFAULT ''"),
++        ],
++    )?;
++    conn.execute_batch(
++        r#"
++        CREATE TABLE IF NOT EXISTS network_match_settings (
++            id INTEGER PRIMARY KEY CHECK(id = 1),
++            network_control_enabled INTEGER NOT NULL,
++            use_on_wifi_disconnect INTEGER NOT NULL,
++            use_on_wifi_connect INTEGER NOT NULL,
++            network_enable_on_unmatched INTEGER NOT NULL DEFAULT 1,
++            network_enable_on_matched INTEGER NOT NULL DEFAULT 1,
++            matched_action TEXT NOT NULL DEFAULT 'enable',
++            unmatched_action TEXT NOT NULL DEFAULT 'stop',
++            enable_ssid_matching INTEGER NOT NULL,
++            enable_network_control_log INTEGER NOT NULL,
++            list_mode TEXT NOT NULL,
++            switch_config INTEGER NOT NULL DEFAULT 0,
++            matched_config_name TEXT NOT NULL DEFAULT '',
++            unmatched_config_name TEXT NOT NULL DEFAULT '',
++            matched_script_name TEXT NOT NULL DEFAULT '',
++            unmatched_script_name TEXT NOT NULL DEFAULT ''
++        );
++        CREATE TABLE IF NOT EXISTS network_match_ssids (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            value TEXT NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS network_match_bssids (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            value TEXT NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS network_match_conditions (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            type TEXT NOT NULL,
++            value TEXT NOT NULL DEFAULT '',
++            enabled INTEGER NOT NULL DEFAULT 1,
++            sort_order INTEGER NOT NULL DEFAULT 0
++        );
++        CREATE TABLE IF NOT EXISTS network_rule_groups (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            name TEXT NOT NULL DEFAULT '',
++            enabled INTEGER NOT NULL DEFAULT 1,
++            priority INTEGER NOT NULL DEFAULT 0,
++            expression TEXT NOT NULL DEFAULT ''
++        );
++        CREATE TABLE IF NOT EXISTS network_rule_actions (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            group_id INTEGER NOT NULL,
++            sort_order INTEGER NOT NULL DEFAULT 0,
++            type TEXT NOT NULL,
++            target TEXT NOT NULL DEFAULT '',
++            continue_on_error INTEGER NOT NULL DEFAULT 0
++        );
++        CREATE INDEX IF NOT EXISTS idx_network_rule_actions_group
++            ON network_rule_actions(group_id, sort_order);
++        CREATE TABLE IF NOT EXISTS shared_network_interface_settings (
++            id INTEGER PRIMARY KEY CHECK(id = 1),
++            initialized INTEGER NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS shared_network_interfaces (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            value TEXT NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS shared_network_macs (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            value TEXT NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS shared_network_settings (
++            id INTEGER PRIMARY KEY CHECK(id = 1),
++            mac_filter INTEGER NOT NULL,
++            mac_mode TEXT NOT NULL
++        );
++        "#,
++    )
++    .map_err(|err| format!("migrate v4 database schema failed: {err}"))?;
++    Ok(())
++}
++
+ fn ensure_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+     let existing = table_columns(conn, table)?;
+     for (column, definition) in columns {
 diff --git a/boxctl/src/main.rs b/boxctl/src/main.rs
-index 432f78d..d6eb6f5 100644
+index 432f78d..1938368 100644
 --- a/boxctl/src/main.rs
 +++ b/boxctl/src/main.rs
-@@ -82,5 +82,6 @@ fn run() -> Result<()> {
+@@ -81,6 +81,9 @@ fn run() -> Result<()> {
+         }
          Command::Monitor => monitor::run(&config, &runner),
          Command::MonitorStop => monitor::stop(&config, &runner),
++        Command::MonitorRestart => monitor::restart(&config, &runner),
++        Command::MonitorStatus => monitor::status(&config),
          Command::Wifi(WifiCommand::Apply) => monitor::apply_wifi_policy(&config, &runner),
 +        Command::Clashapi => Ok(()),
      }
  }
+diff --git a/boxctl/src/monitor.rs b/boxctl/src/monitor.rs
+index 3894a85..b89fab9 100644
+--- a/boxctl/src/monitor.rs
++++ b/boxctl/src/monitor.rs
+@@ -106,3 +106,17 @@ pub fn stop(config: &Config, runner: &Runner) -> Result<()> {
+ 
+     stop_monitor_worker(config, runner)
+ }
++
++pub fn restart(config: &Config, runner: &Runner) -> Result<()> {
++    if monitor_worker_requested() {
++        return Ok(());
++    }
++    let _ = stop_monitor_worker(config, runner);
++    run(config, runner)
++}
++
++pub fn status(config: &Config) -> Result<()> {
++    let running = monitor_worker_running(config);
++    println!("network monitor: {}", if running { "running" } else { "stopped" });
++    Ok(())
++}
 diff --git a/boxctl/src/resource.rs b/boxctl/src/resource.rs
 index b200b5c..43fafb1 100644
 --- a/boxctl/src/resource.rs

@@ -142,12 +142,13 @@ pub(super) fn read_uid_list(conn: &Connection, table: &str, column: &str) -> Vec
 }
 
 pub(super) fn read_wifi_settings(conn: &Connection) -> Result<WifiSettings> {
-    let values = conn.query_row(
-        "SELECT network_control_enabled, use_on_wifi_disconnect, use_on_wifi_connect, \
-         enable_ssid_matching, enable_network_control_log, list_mode \
-         FROM wifi_match_settings WHERE id = 1",
-        [],
-        |row| {
+    for table in ["network_match_settings", "wifi_match_settings"] {
+        let sql = format!(
+            "SELECT network_control_enabled, use_on_wifi_disconnect, use_on_wifi_connect, \
+             enable_ssid_matching, enable_network_control_log, list_mode \
+             FROM {table} WHERE id = 1"
+        );
+        let values = conn.query_row(&sql, [], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -156,51 +157,112 @@ pub(super) fn read_wifi_settings(conn: &Connection) -> Result<WifiSettings> {
                 row.get::<_, i64>(4)?,
                 row.get::<_, String>(5)?,
             ))
-        },
-    );
-    match values {
-        Ok((
+        });
+        if let Ok((
             network_control_enabled,
             use_on_wifi_disconnect,
             use_on_wifi_connect,
             enable_ssid_matching,
             enable_network_control_log,
             list_mode,
-        )) => Ok(WifiSettings {
-            network_control_enabled: network_control_enabled != 0,
-            use_on_wifi_disconnect: use_on_wifi_disconnect != 0,
-            use_on_wifi_connect: use_on_wifi_connect != 0,
-            enable_ssid_matching: enable_ssid_matching != 0,
-            enable_network_control_log: enable_network_control_log != 0,
-            list_mode,
-        }),
-        Err(_) => Ok(WifiSettings {
-            network_control_enabled: false,
-            use_on_wifi_disconnect: true,
-            use_on_wifi_connect: true,
-            enable_ssid_matching: false,
-            enable_network_control_log: true,
-            list_mode: "blacklist".to_string(),
-        }),
+        )) = values
+        {
+            return Ok(WifiSettings {
+                network_control_enabled: network_control_enabled != 0,
+                use_on_wifi_disconnect: use_on_wifi_disconnect != 0,
+                use_on_wifi_connect: use_on_wifi_connect != 0,
+                enable_ssid_matching: enable_ssid_matching != 0,
+                enable_network_control_log: enable_network_control_log != 0,
+                list_mode,
+            });
+        }
     }
+    Ok(WifiSettings {
+        network_control_enabled: false,
+        use_on_wifi_disconnect: true,
+        use_on_wifi_connect: true,
+        enable_ssid_matching: false,
+        enable_network_control_log: true,
+        list_mode: "blacklist".to_string(),
+    })
 }
 
 pub(super) fn read_hotspot_settings(conn: &Connection) -> Result<HotspotSettings> {
-    let values = conn.query_row(
-        "SELECT mac_filter, mac_mode FROM hotspot_settings WHERE id = 1",
-        [],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-    );
-    match values {
-        Ok((mac_filter, mac_mode)) => Ok(HotspotSettings {
-            mac_filter: mac_filter != 0,
-            mac_mode,
-        }),
-        Err(_) => Ok(HotspotSettings {
-            mac_filter: false,
-            mac_mode: "blacklist".to_string(),
-        }),
+    for table in ["shared_network_settings", "hotspot_settings"] {
+        let sql = format!("SELECT mac_filter, mac_mode FROM {table} WHERE id = 1");
+        if let Ok((mac_filter, mac_mode)) = conn.query_row(&sql, [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        }) {
+            return Ok(HotspotSettings {
+                mac_filter: mac_filter != 0,
+                mac_mode,
+            });
+        }
     }
+    Ok(HotspotSettings {
+        mac_filter: false,
+        mac_mode: "blacklist".to_string(),
+    })
+}
+
+pub(super) fn read_preferred_string_list(
+    conn: &Connection,
+    primary_table: &str,
+    legacy_table: &str,
+) -> Result<Vec<String>> {
+    if table_exists(conn, primary_table) {
+        let primary = read_string_list(conn, primary_table, "value")?;
+        if !primary.is_empty() || !table_exists(conn, legacy_table) {
+            return Ok(primary);
+        }
+    }
+    read_string_list(conn, legacy_table, "value")
+}
+
+pub(super) fn read_network_match_list(
+    conn: &Connection,
+    primary_table: &str,
+    condition_type: &str,
+    legacy_table: &str,
+) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut values = Vec::new();
+    if table_exists(conn, primary_table) {
+        for v in read_string_list(conn, primary_table, "value")? {
+            if seen.insert(v.clone()) {
+                values.push(v);
+            }
+        }
+    }
+    if table_exists(conn, "network_match_conditions") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT value FROM network_match_conditions \
+             WHERE lower(type) = ?1 AND enabled != 0 \
+             ORDER BY sort_order, id",
+        ) {
+            if let Ok(rows) = stmt.query_map([condition_type], |row| row.get::<_, String>(0)) {
+                for v in rows.filter_map(|r| r.ok()) {
+                    let trimmed = v.trim().to_string();
+                    if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                        values.push(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    if !values.is_empty() || table_exists(conn, primary_table) {
+        return Ok(values);
+    }
+    read_string_list(conn, legacy_table, "value")
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 pub(super) fn read_string_list(

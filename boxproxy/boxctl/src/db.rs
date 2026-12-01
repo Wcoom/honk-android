@@ -81,14 +81,14 @@ pub fn load_runtime_data(db_path: &Path) -> Result<RuntimeData> {
     profile.wifi_enable_ssid_matching = wifi_settings.enable_ssid_matching;
     profile.wifi_enable_log = wifi_settings.enable_network_control_log;
     profile.wifi_list_mode = wifi_settings.list_mode;
-    profile.wifi_ssids = read_string_list(&conn, "wifi_match_ssids", "value")?;
-    profile.wifi_bssids = read_string_list(&conn, "wifi_match_bssids", "value")?;
-    profile.hotspot_ap_interfaces = read_string_list(&conn, "hotspot_ap_interfaces", "value")?;
+    profile.wifi_ssids = read_network_match_list(&conn, "network_match_ssids", "ssid", "wifi_match_ssids")?;
+    profile.wifi_bssids = read_network_match_list(&conn, "network_match_bssids", "bssid", "wifi_match_bssids")?;
+    profile.hotspot_ap_interfaces = read_preferred_string_list(&conn, "shared_network_interfaces", "hotspot_ap_interfaces")?;
     profile.blocked_interfaces = read_string_list(&conn, "blocked_interfaces", "value")?;
     let hotspot_settings = read_hotspot_settings(&conn)?;
     profile.mac_filter = hotspot_settings.mac_filter;
     profile.mac_mode = hotspot_settings.mac_mode;
-    profile.macs_list = read_string_list(&conn, "hotspot_macs", "value")?;
+    profile.macs_list = read_preferred_string_list(&conn, "shared_network_macs", "hotspot_macs")?;
     profile.intranet_cidrs4 = read_string_list(&conn, "intranet_ipv4_cidrs", "value")?;
     profile.intranet_cidrs6 = read_string_list(&conn, "intranet_ipv6_cidrs", "value")?;
     Ok(profile)

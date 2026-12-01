@@ -18,6 +18,8 @@ pub(crate) enum Command {
     Cnip(CnipCommand),
     Monitor,
     MonitorStop,
+    MonitorRestart,
+    MonitorStatus,
     Wifi(WifiCommand),
     Clashapi,
 }
@@ -338,8 +340,8 @@ enum RawCommand {
         #[command(subcommand)]
         command: Option<RawMonitorCommand>,
     },
-    #[command(alias = "network-match")]
-    Wifi {
+    #[command(alias = "wifi")]
+    NetworkMatch {
         #[command(subcommand)]
         command: RawWifiCommand,
     },
@@ -394,6 +396,8 @@ enum RawCnipCommand {
 #[command(rename_all = "kebab-case")]
 enum RawMonitorCommand {
     Stop,
+    Restart,
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -524,9 +528,11 @@ impl RawCommand {
             Self::Cnip { command } => Command::Cnip(command.into()),
             Self::Monitor { command } => match command {
                 Some(RawMonitorCommand::Stop) => Command::MonitorStop,
+                Some(RawMonitorCommand::Restart) => Command::MonitorRestart,
+                Some(RawMonitorCommand::Status) => Command::MonitorStatus,
                 None => Command::Monitor,
             },
-            Self::Wifi { command } => Command::Wifi(command.into()),
+            Self::NetworkMatch { command } => Command::Wifi(command.into()),
             Self::Clashapi { .. } => Command::Clashapi,
         })
     }
