@@ -15,6 +15,7 @@
 | **完整 UDP / QUIC 透明代理 & 内核追踪** | 支持完整 UDP / HTTP3 (QUIC) 透明转发、节点评分 QUIC 探测，并新增 ARM64 `kprobe`/`kretprobe` 内核 UDP 接收跟踪回退（解决 GKI 6.1+ / 6.6+ `fentry` `ENOTSUPP` 问题） |
 | **数据路径实时健康校验** | 通过 `BPF_PROG_QUERY` 与 Netlink `cls_bpf` 实时核查 cgroup、`daens` `sk_lookup` 与 TC 链，Doona 面板数据路径完整显示 **`活动 / 已附加 / 健康`** |
 | **与官方原版 BoxProxy 完美共存** | 独立包名 **`com.boxproxy.honk`**（桌面名称 **`BoxProxy Honk`**，快捷磁贴 **`Box Honk`**，独立自启脚本 `/data/adb/service.d/boxproxy-honk.sh` 与独立沙盒目录 `/data/user/0/com.boxproxy.honk/files/box`），**无需卸载官方原版 `com.boxproxy.box`** |
+| **前后端分离纯 Rust 托管后端** | 在保持原版 BoxProxy `v274` Jetpack Compose / Miuix UI 零改动的前提下，通过 9 处非 UI 窄口与 `classes2.dex` SDK 对接应用托管子进程 `libboxproxyd.so`（静态 ARM64 musl，4KB 页对齐、W^X 合规、无外置守护与 `backend.json`），全面接管 Root 命令执行、Clash HTTP+WS 反代、6 表历史采样、配置/规则集/订阅解析、沙盒文件/日志与流式 ZIP 备份（详见 [`boxproxy/docs/DECOUPLED-ARCHITECTURE.md`](./boxproxy/docs/DECOUPLED-ARCHITECTURE.md)） |
 | **双面板无缝协同** | 同时启用本机 `Clash API`（`127.0.0.1:9090`，驱动 BoxProxy 原生「面板」页）与内嵌 **Doona 原生面板**（`0.1.0-rc.8` / `2e43b66`，`http://127.0.0.1:9527/ui/`，BoxProxy 首页点击「WebUI」免密直连；支持配置读写、`--store db` 修订历史、规则模式下「节点策略选择」联动总策略组、代理链与组出口节点编辑、全部 8 项内存与独立 cgroup 遥测指标、地理数据更新及 **核心在线检测更新与热重启**） |
 | **双端核心在线更新** | 内核 Native API `/api/v1/x-honk/core/update`（Doona **设置 → 核心更新**）与 `BoxProxy Honk` **工具 → 更新核心** 均原生对接 `Wcoom/honk-android` GitHub Releases，支持 SHA-256 与 ELF64 校验后原子替换并分离自重启 |
 | **DNS 双栈容错与规范兼容** | 修复 DNS 响应 QNAME 大小写敏感校验缺陷（RFC 1035/4343）；新增 Bootstrap UDP 1s 自动重传与 `fallback_resolver` 兜底，消除 Android 无 `/etc/resolv.conf` 切网失联 |
@@ -58,14 +59,22 @@
 # 产物：src/target/aarch64-unknown-linux-musl/release/honk-core
 ```
 
-### 2. 一键编译 `boxctl`
+### 2. 一键编译 `boxproxy` 纯 Rust 后端组件（`boxctl` / `boxbpf` / `boxproxyd`）
 
 ```bash
 ./build-boxctl.sh
-# 产物：boxproxy/boxctl/target/aarch64-unknown-linux-musl/release/boxctl
+# 产物：boxproxy/target/aarch64-unknown-linux-musl/release/{boxctl,boxbpf,boxproxyd}
 ```
 
-### 3. 重新编译 eBPF 对象（仅修改 `src/crates/honk-ebpf` 时需要）
+### 3. 一键构建并签名发行版 `BoxProxy-honk-arm64.apk`
+
+```bash
+# 基于 com.boxproxy.honk v274 底座注入纯 Rust 后端与 classes2.dex（默认沿用 v1.0.1-v1.0.11 同签名证书，支持 adb install -r 覆盖升级）
+UPSTREAM_APK=/path/to/BoxProxy-honk-v274.apk ./build-boxproxy-apk.sh
+# 产物：boxproxy/dist/BoxProxy-honk-arm64.apk
+```
+
+### 4. 重新编译 eBPF 对象（仅修改 `src/crates/honk-ebpf` 时需要）
 
 ```bash
 cd src/crates/honk-ebpf
@@ -82,14 +91,15 @@ cp target/bpfel-unknown-none/release/honk-ebpf ../../target/honk-core.o
 honk-android/
 ├── src/                  honk 完整源码（同步上游 main 8b0687bc）+ Android 全功能适配
 ├── webui/                嵌入式 Doona 原生前端（同步上游 Zakkaus/doona 2e43b66 + 内存/更新扩展）
-├── boxproxy/             boxproxy / boxctl 源码（新增 honk 核心与 ebpf 模式生命周期管理）
+├── boxproxy/             boxproxy 纯 Rust 后端工作区（boxbpf-rs / boxctl / boxproxy-backend / boxproxyd + frontend-sdk + Smali 挂钩脚本）
 ├── toolchain/            zig + rust-lld 的 aarch64-linux-musl 交叉编译包装器
 ├── lib/                  静态链接所需的 aarch64 libc++ / libc++abi / compiler_rt 归档
 ├── config/               脱敏后的 Android 推荐配置模板（config.example.dae）
 ├── patches/              相对上游基线导出的独立补丁文件（honk-android.patch / boxctl-honk.patch）
 ├── skill/honk-android/   标准化 AI Agent 自动部署与排障 Skill（含一键部署脚本）
 ├── build.sh              一键交叉编译 honk-core
-├── build-boxctl.sh       一键交叉编译 boxctl
+├── build-boxctl.sh       一键交叉编译 boxctl / boxbpf / boxproxyd
+├── build-boxproxy-apk.sh 一键构建并签名发行版 BoxProxy-honk-arm64.apk
 ├── vtest.sh              手机端快速验证 eBPF Verifier 辅助脚本
 ├── stackmap.py           静态分析 eBPF 调用链栈深与指令数工具
 ├── setup-cgroup.sh       手工升级根 cgroup legacy BPF 钩子备用脚本（已内置进 honk-core）

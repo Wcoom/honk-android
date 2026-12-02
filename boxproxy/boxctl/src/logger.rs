@@ -159,7 +159,7 @@ pub fn net_info_key(config: &Config, key: LogKey, args: &[LogArg]) {
     write_key(config, "Info", key, args, &net_log_path(config));
 }
 
-pub(crate) fn console_error(message: impl AsRef<str>) {
+pub fn console_error(message: impl AsRef<str>) {
     let message = message.as_ref().trim();
     if stdout_log_line_enabled() {
         eprintln!("{} [Error] {}", timestamp(), message);

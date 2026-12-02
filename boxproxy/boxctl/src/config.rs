@@ -276,7 +276,7 @@ impl Config {
             box_log: paths.run.join("runs.log"),
             box_user_group: "root:net_admin".to_string(),
             bin_name: bin_name.clone(),
-            bin_list: ["mihomo", "sing-box", "xray", "v2fly", "hysteria", "honk"]
+            bin_list: ["mihomo", "meow", "sing-box", "xray", "v2fly", "hysteria", "honk"]
                 .iter()
                 .map(|value| value.to_string())
                 .collect(),

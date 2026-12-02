@@ -7,10 +7,12 @@ use std::fs;
 use std::path::Path;
 
 mod common;
+mod meow;
 mod mihomo;
 mod sing_box;
 mod util;
 use common::*;
+use meow::sync_meow;
 use mihomo::sync_mihomo;
 use sing_box::sync_sing_box;
 use util::*;
@@ -26,6 +28,7 @@ pub fn sync(config: &Config) -> Result<()> {
 
     match config.bin_name.as_str() {
         "mihomo" => sync_mihomo(config),
+        "meow" => sync_meow(config),
         "sing-box" => sync_sing_box(config),
         "honk" => {
             let source = config.source_config_path();

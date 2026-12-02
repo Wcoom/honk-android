@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (main)
+
+### 合入 BoxProxy Honk 前后端分离纯 Rust 托管后端架构（零 UI 改动，撤销外置独立守护）
+- **保留 100% 原生前端 UI 与 `com.boxproxy.honk` 共存边界**：基于 BoxProxy Honk `v274`（`26.11.30.925e14a`）保持 Jetpack Compose / Miuix KMP / Material 3 / Vico / Sora / 快捷磁贴 / 常驻通知服务、`resources.arsc`、`AndroidManifest.xml`、Intent 动作及 `/data/adb/service.d/boxproxy-honk.sh` 逐字节不变。
+- **彻底撤销外置独立守护与 JNI 回退**：移除 `--write-backend-json`、`backend.json` 外部发现/挂载、`assets/boxctl/arm64-v8a/boxproxyd` 与 `boxproxy-jni`，仅保留单一应用托管子进程 `<nativeLibraryDir>/libboxproxyd.so --home <home> --listen 127.0.0.1:0 --mode embedded-daemon --print-ready`（4KB 页对齐、Android 10–17 W^X `apk_data_file` 合规、内存 `BOXPROXYD_READY` 48 位 CSPRNG Token 握手、断线自动重拉）。
+- **`boxproxy/` 升级为四 Crate 纯 Rust 工作区**：
+  - `boxbpf-rs`：纯 Rust `xt_bpf` socket-filter 汇编/加载/固定器（替代 C 版 `boxbpf`）；
+  - `boxctl`：在保留 `v1.0.11` 全部 `honk` / `network-match` / `monitor` 能力基础上，导出库接口 `lib.rs`、补齐 `meow` 核心配置同步与 `clashapi_history` 6 表 SQLite 统计；
+  - `boxproxy-backend`：Axum `/api/v1/*` 控制面、Clash API HTTP+WS 透明反代（增强 `.dae` `clash_api` 块作用域解析）、5 秒增量采样器 + `clashapi-history.sock` Unix 推送流，以及配置/规则集/路由匹配/连接过滤/订阅解析/沙盒文件与日志检索/流式 ZIP 备份恢复；
+  - `boxproxyd` + `frontend-sdk` (`classes2.dex`) + `boxproxy/scripts/patch-boxproxy-honk.py` + `build-boxproxy-apk.sh`：通过 9 处非 UI Smali 窄口完成端到端接管与同证书发行版签名（`SHA-256 1e08a903...`，支持 `adb install -r` 免卸载覆盖更新）。
+- **验证**：`boxproxy` 工作区 56/56 单元测试/集成测试通过、`cargo clippy --workspace --all-targets -- -D warnings` 零警告，已在 OnePlus 13（Android 17）完成 `adb install -r` 免卸载覆盖更新与全链路实机验证。
+
 ## v1.0.11 (2026-12-01)
 
 ### 路线回归与版本撤回声明

@@ -6,7 +6,20 @@ inside the box app / Magisk module.
 
 ## Components
 
-The repository contains two independent, sibling components:
+The Cargo workspace (`Cargo.toml`) provides the pure-Rust managed backend and native runtime components for **`com.boxproxy.honk`** (see [`docs/DECOUPLED-ARCHITECTURE.md`](./docs/DECOUPLED-ARCHITECTURE.md)):
+
+### boxproxyd & boxproxy-backend
+
+App-managed pure-Rust backend child process packaged as `lib/arm64-v8a/libboxproxyd.so` (Android 10–17 W^X `apk_data_file` compliant; zero external standalone daemon or `backend.json`). It communicates with the thin UI shell (`com.boxproxy.honk`, `classes2.dex` `frontend-sdk/`) over an ephemeral loopback port secured by a per-session CSPRNG Bearer token (`BOXPROXYD_READY` handshake), providing:
+
+- `/api/v1/exec` & `/api/v1/health` (root shell execution & availability check)
+- `/api/v1/clash/endpoint` + transparent HTTP/WebSocket Clash API reverse proxy (including `.dae` `clash_api` block parsing)
+- 5-second incremental background sampler & Unix `clashapi-history.sock` stream backed by v274 6-table SQLite history
+- Config/YAML/JSONC parsing, rule-provider extraction, rule matching, connection filtering, subscription parsing/filtering, sandboxed file/SHA-256/log search, and streaming ZIP backup/restore
+
+### boxbpf-rs (replaces C `boxbpf`)
+
+Pure-Rust eBPF `xt_bpf` socket-filter assembler, loader, and pinner targeting `aarch64-unknown-linux-musl`. Legacy upstream C source remains under `boxbpf/` for reference.
 
 ### boxctl
 

@@ -41,6 +41,7 @@ pub fn send_signal(pid: i32, signal: i32) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+#[allow(deprecated)]
 pub fn local_time(seconds: i64) -> Option<LocalTime> {
     let timestamp = seconds as libc::time_t;
     let mut time = std::mem::MaybeUninit::<libc::tm>::uninit();

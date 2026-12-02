@@ -21,7 +21,7 @@ pub(crate) enum Command {
     MonitorRestart,
     MonitorStatus,
     Wifi(WifiCommand),
-    Clashapi,
+    Clashapi(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -347,7 +347,7 @@ enum RawCommand {
     },
     Clashapi {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _args: Vec<String>,
+        args: Vec<String>,
     },
 }
 
@@ -533,7 +533,7 @@ impl RawCommand {
                 None => Command::Monitor,
             },
             Self::NetworkMatch { command } => Command::Wifi(command.into()),
-            Self::Clashapi { .. } => Command::Clashapi,
+            Self::Clashapi { args } => Command::Clashapi(args),
         })
     }
 }
