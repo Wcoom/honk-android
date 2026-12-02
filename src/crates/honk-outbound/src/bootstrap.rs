@@ -218,10 +218,28 @@ where
         });
     }
     let mut configured_error: Option<io::Error> = None;
+    let fallback = global_fallback().filter(|fb| Some(*fb) != resolver);
+    let primary_deadline = match (deadline, fallback.is_some()) {
+        (Some(dl), true) => {
+            let now = tokio::time::Instant::now();
+            let remaining = dl.saturating_duration_since(now);
+            // [honk-android] Reserve ~40% of a bounded deadline for
+            // `fallback_resolver` so `QUERY_TIMEOUT` (3s) on a dead primary
+            // cannot starve fallback when callers pass 2s-3s budgets.
+            if remaining > Duration::from_millis(600) {
+                Some(now + remaining.mul_f32(0.6).min(QUERY_TIMEOUT))
+            } else {
+                Some(dl)
+            }
+        }
+        _ => deadline,
+    };
     if let Some(resolver) = resolver {
         let result = {
             let _guard = admit().await?;
-            resolver.query_records(host, families, deadline).await
+            resolver
+                .query_records(host, families, primary_deadline)
+                .await
         };
         match result {
             Ok(records) if !records.ips.is_empty() => return Ok(records),
@@ -232,7 +250,7 @@ where
             }
         }
     }
-    if let Some(fallback) = global_fallback().filter(|fb| Some(*fb) != resolver) {
+    if let Some(fallback) = fallback {
         if let Some(err) = deadline_expired_error(deadline, &mut configured_error) {
             return Err(err);
         }

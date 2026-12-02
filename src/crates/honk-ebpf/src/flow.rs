@@ -64,6 +64,7 @@ pub struct ConnLifecycle {
     pub incarnation: u64,
     pub last_seen_ns: u64,
     pub state: u8,
+    pub is_offload: bool,
 }
 
 pub struct AuxiliaryIdentity {
@@ -80,6 +81,9 @@ pub fn conn_lifecycle(key: &TuplesKey) -> Option<ConnLifecycle> {
             incarnation: (&raw const (*value).incarnation).read_volatile(),
             last_seen_ns: (&raw const (*value).last_seen_ns).read_volatile(),
             state: (&raw const (*value).state).read_volatile(),
+            is_offload: (&raw const (*value).meta.raw).read_volatile()
+                & honk_ebpf_common::ROUTING_META_FLAG_OFFLOAD
+                != 0,
         })
     })
 }
@@ -168,7 +172,8 @@ pub fn redirect_incarnation(key: &RedirectTuple) -> Option<u64> {
 pub fn redirect_identity_for_tuples(key: &TuplesKey) -> Option<AuxiliaryIdentity> {
     let mut zero = 0u32;
     unsafe { core::ptr::write_volatile(&mut zero, 0) };
-    let scratch = UDP_DECISION_SCRATCH_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })?;
+    let scratch =
+        UDP_DECISION_SCRATCH_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })?;
     unsafe { RedirectTuple::write_from_tuples(&raw mut (*scratch).redirect_key, key) };
     redirect_identity(unsafe { &*(&raw const (*scratch).redirect_key) })
 }
@@ -177,7 +182,8 @@ pub fn redirect_identity_for_tuples(key: &TuplesKey) -> Option<AuxiliaryIdentity
 pub fn redirect_incarnation_for_tuples(key: &TuplesKey) -> Option<u64> {
     let mut zero = 0u32;
     unsafe { core::ptr::write_volatile(&mut zero, 0) };
-    let scratch = UDP_DECISION_SCRATCH_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })?;
+    let scratch =
+        UDP_DECISION_SCRATCH_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })?;
     unsafe { RedirectTuple::write_from_tuples(&raw mut (*scratch).redirect_key, key) };
     redirect_incarnation(unsafe { &*(&raw const (*scratch).redirect_key) })
 }

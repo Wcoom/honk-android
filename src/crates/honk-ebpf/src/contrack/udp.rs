@@ -338,7 +338,11 @@ fn __mark_udp_seen(
     let Some(output) = conntrack_output() else {
         return core::ptr::null_mut();
     };
-    let mac = if args.has_mac() { Some(&args.mac) } else { None };
+    let mac = if args.has_mac() {
+        Some(&args.mac)
+    } else {
+        None
+    };
     let Some(incarnation) = claim_udp_preparing_in(key, mac, output) else {
         return core::ptr::null_mut();
     };
@@ -434,7 +438,14 @@ pub fn observe_reverse_udp(key: &TuplesKey) {
 #[inline(always)]
 pub fn reverse_udp_available(key: &TuplesKey, learn: bool) -> bool {
     match lookup_udp_available(key) {
-        Err(()) => false,
+        Err(()) => {
+            // [honk-android] An expired native-direct offload entry has zero
+            // userspace proxy/handoff state; allow its replies through while
+            // janitor retires the stale map slot instead of dropping packets.
+            !tuple_retiring(key)
+                && crate::flow::conn_lifecycle(key)
+                    .is_some_and(|lc| lc.is_offload && lc.state == UdpDecisionState::None as u8)
+        }
         Ok(Some(_)) => true,
         Ok(None) => {
             if learn {

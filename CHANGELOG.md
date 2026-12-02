@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased (main)
+## v1.0.12 (2026-12-03)
+
+### 修复高通蜂窝 eBPF 旁路、直连 DNS / SNI 核验可靠性与 Android 切网缺陷
+- **高通蜂窝数据面旁路与直连零误杀修复（`crates/honk-ebpf`）**：
+  - **免疫高通 `qcom_qos_reset_POSTROUTING` 抹标**：新增 `bpf_sock_is_honk_bypass(sk)` 校验源 socket `sk->sk_mark` 并在 `do_tproxy_wan_egress` 入口前置结合 `control_plane_pid` 放行 `honk` 自身出站 TCP/UDP，消除高通蜂窝口 `SO_MARK` 击穿引发的自身 UDP 误杀与 TCP 端口复用自劫持死锁；
+  - **阻断 `wan_ingress` 反向污染 `CONN_STATE_MAP`**：在 `do_tproxy_wan_ingress` 新增 `wan_ingress_udp_is_honk_socket()`（`#[inline(never)]`，`BPF_F_CURRENT_NETNS`），过滤 `honk` 自身出站 UDP 套接字，阻止反向学习导致 120s 过期后双向 `TC_ACT_SHOT`；
+  - **保留高通 QoS 标记与下游 TCX 钩子**：`do_tproxy_wan_egress_tcp` 与 `fast_path_decision` 对 `OUTBOUND_DIRECT && mark == 0 && (!dns || must)` 移除 `ctx.set_mark(0)` 并改返 `TC_ACT_UNSPEC`，不再抹除 `qcom_qos_filter_POSTROUTING` 标记或短路下游 TC 链；
+  - **消除 `direct(must)` UDP 120s–180s 丢包窗口**：在 `ConnLifecycle` 暴露 `is_offload`，并在 `egress.rs` 与 `reverse_udp_available()` 中对无代理状态的已过期 `ROUTING_META_FLAG_OFFLOAD` UDP 条目直接放行（代理/切换中流仍维持 fail-closed），消除空闲 120s 后长达 60s 的丢包卡顿。
+- **直连 SNI 核验、DNS 重传与 DoH / Bootstrap 韧性加固（`crates/honk-core`、`crates/honk-outbound`）**：
+  - **彻底消除 `asis` 域名的 `0ms SERVFAIL` 核验风暴**：新增 `DnsCacheService::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()` 供 `dial_mode: domain` 的 `verify_domain_reality()`（TCP 与 UDP/QUIC）使用，命中 `asis` 规则时优先复用新鲜正缓存并回退至 `bootstrap_resolver` / `fallback_resolver`（保持 `resolve_for_source()` 严格语义不变，实机实测 `0ms SERVFAIL` 占比从 `55.1%` 降至 **`0%`**）；
+  - **`query_asis_udp()` 阶梯重传**：新增 `400ms` / `1200ms` 自动重传（受 `query_timeout` 约束），消除运营商 DNS 单包丢包导致的 2000ms 硬卡顿；
+  - **DoH HTTP/2 PING 心跳保活**：为 `DohClient::spawn_h2()` 启用 `25s` 间隔 / `5s` 超时 PING 保活，主动淘汰蜂窝 CGNAT 静默半开连接；
+  - **Bootstrap `fallback_resolver` 预算防饥饿**：`resolve_records_with_admission()` 在有界 deadline（`>600ms`）下为 `fallback_resolver` 预留约 `40%` 时间预算，修复 2s–3s 超时下备选解析器 100% 饥饿的问题。
+- **Android 默认网口探测与规则热切换修复（`crates/honk-config`、`crates/honk-core`）**：
+  - `wan_interface: auto` 与拓扑探测改为优先通过 UDP `connect()` 让内核按 Android `ip rule 31000` 直接求值当前激活默认网口，仅探测失败时回退扫描 `fib_trie`；
+  - `iface_watch.rs` 的 `RTMGRP_NETWORK_MASK` 补齐 `RTMGRP_IPV4_RULE (0x80)` 与 `RTMGRP_IPV6_RULE (0x40000)`，即时响应 Wi-Fi / 5G 蜂窝默认网络切换。
+- **验证与补丁**：新增 2 项回归测试（156 项核心单测全通过），`wan_egress` 栈深保持 `416B`、`wan_ingress` `288B`（路由路径 `memset`/`memcpy` 仍为 `0`），重新生成并校验 [`patches/honk-android.patch`](./patches/honk-android.patch)，已在 OnePlus 13（Android 17 / GKI `6.6.118`）完成蜂窝/Wi-Fi 与抖音直连实机验证（`health=healthy`、`BPF_STATS_MAP` 全 9 项错误计数 `0`、`0ms SERVFAIL = 0`、`honk` UDP 污染 `0`）。
 
 ### 合入 BoxProxy Honk 前后端分离纯 Rust 托管后端架构（零 UI 改动，撤销外置独立守护）
 - **保留 100% 原生前端 UI 与 `com.boxproxy.honk` 共存边界**：基于 BoxProxy Honk `v274`（`26.11.30.925e14a`）保持 Jetpack Compose / Miuix KMP / Material 3 / Vico / Sora / 快捷磁贴 / 常驻通知服务、`resources.arsc`、`AndroidManifest.xml`、Intent 动作及 `/data/adb/service.d/boxproxy-honk.sh` 逐字节不变。

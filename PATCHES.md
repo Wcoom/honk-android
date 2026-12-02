@@ -69,3 +69,20 @@
 - `crates/honk-core/src/native_api/{core_update.rs,handlers.rs,types.rs}`、`crates/honk-core/src/{main.rs,native_api.rs}` 与 `webui/`：
   - 同步 `Zakkaus/doona` 主线至 `2e43b66`（`0.1.0-rc.8`，含代理链管理、策略组出口节点编辑、「节点策略选择」规则分流中枢联动及内存/核心更新扩展）并接入 [`build.sh`](./build.sh) 自动内嵌标准版与 Lite 版 WebUI。
   - 新增 `GET/POST /api/v1/x-honk/core/update`，支持检测 `Wcoom/honk-android` GitHub Releases、下载 `honk-android-arm64` 与 `SHA256SUMS.txt`、校验 SHA-256 与 ARM64 ELF64 头并原子替换后分离重启（复用 `record_startup_args()`）；同步适配 Doona 标准版/Lite 版核心更新卡片与 `BoxProxy Honk` 客户端内更新源。
+
+## 8. 高通蜂窝数据面旁路、直连 DNS/核验可靠性与 Android 切网修复
+
+- `crates/honk-ebpf/src/{routing.rs,egress.rs,ingress.rs,flow.rs,contrack.rs,contrack/udp.rs}`：
+  - 新增 `bpf_sock_is_honk_bypass(sk)` 检查源 socket 的 `sk->sk_mark`（不被高通 `qcom_qos_reset_POSTROUTING` 抹除），并在 `do_tproxy_wan_egress` 前置结合 `control_plane_pid` 放行 `honk` 自身出站 TCP/UDP，消除高通蜂窝口 `SO_MARK` 击穿引发的 UDP 误杀与 TCP 端口复用自劫持死锁。
+  - `do_tproxy_wan_ingress` 新增 `wan_ingress_udp_is_honk_socket()`（`#[inline(never)]`，`BPF_F_CURRENT_NETNS`），过滤 `honk` 自身出站 UDP 套接字，阻止反向污染 `CONN_STATE_MAP` 导致 120s 过期后双向 `TC_ACT_SHOT`。
+  - `do_tproxy_wan_egress_tcp` 与 `fast_path_decision` 在 `OUTBOUND_DIRECT && mark == 0 && (!dns || must)` 时不再调用 `ctx.set_mark(0)` 且改返 `TC_ACT_UNSPEC`，保留高通 `qcom_qos_filter_POSTROUTING` QoS 标记及下游 TCX/clsact 钩子执行。
+  - 在 `ConnLifecycle` 中暴露 `is_offload`，新增 `wan_egress_non_tcp_unavailable()` 并在 `egress.rs` / `reverse_udp_available()` 中对无用户态代理状态的已过期 `ROUTING_META_FLAG_OFFLOAD`（`direct(must)`）UDP 条目放行，消除 120s 空闲过期后长达 60s 的 `TC_ACT_SHOT` 丢包窗口。
+- `crates/honk-core/src/{dns/cache/store.rs,dns/service/name_resolution.rs,dns/resolver.rs,control/connection/routing.rs}`：
+  - 新增 `DnsCacheService::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()`，供 `dial_mode: domain` 的 `verify_domain_reality()`（TCP 与 UDP/QUIC）使用：命中 `asis` 规则时优先复用新鲜正缓存，未命中时回退至 `bootstrap_resolver`/`fallback_resolver`，在不破坏 `resolve_for_source()` 严格语义的前提下彻底消除 55%+ 的 `0ms SERVFAIL` 与错误负缓存。
+- `crates/honk-core/src/dns/{forwarder/exchange.rs,transport/doh.rs}` 与 `crates/honk-outbound/src/bootstrap.rs`：
+  - `query_asis_udp()` 新增阶梯 UDP 重传（`400ms` / `1200ms`，受 `query_timeout` 约束），消除运营商 DNS 单包丢包导致的 2000ms 硬卡顿。
+  - `DohClient::spawn_h2()` 新增 HTTP/2 PING 心跳保活（`25s` 间隔、`5s` PONG 超时），主动淘汰蜂窝 CGNAT 静默断链。
+  - `bootstrap::resolve_records_with_admission()` 在配置了 `fallback_resolver` 且存在有界 deadline 时为 `fallback_resolver` 预留 ~40% 时间预算（主上游占 60%），修复 2s–3s 预算下 `fallback_resolver` 100% 饥饿的问题。
+- `crates/honk-config/src/config.rs`、`crates/honk-core/src/ebpf/{interface.rs,real/iface_watch.rs}`：
+  - `default_route_interface_by_socket_probe()` 与 `read_topology()` 改为优先通过 UDP `connect()` 让内核直接求值 Android `ip rule 31000` 当前激活默认网络，仅在探测失败时回退扫描 `fib_trie`。
+  - `iface_watch.rs` 的 `RTMGRP_NETWORK_MASK` 补齐 `RTMGRP_IPV4_RULE (0x80)` 与 `RTMGRP_IPV6_RULE (0x40000)`，即时感知 Android Wi-Fi/蜂窝默认网络切换。

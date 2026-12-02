@@ -372,7 +372,12 @@ pub(crate) fn dump_links() -> io::Result<Vec<LinkSnapshot>> {
 pub(crate) fn read_topology(need_default_route: bool) -> anyhow::Result<Topology> {
     let links = dump_links().context("dump links")?;
     let default_route = if need_default_route {
+        // [honk-android] Prefer UDP socket probe (kernel evaluates Android
+        // netd's active `ip rule 31000` default network) before falling back to
+        // fib_trie table scanning (which blindly picks the lowest ifindex when
+        // Wi-Fi and cellular coexist).
         default_route(std::fs::read_to_string("/proc/thread-self/net/route"))?
+            .or_else(honk_config::config::default_route_interface_by_socket_probe)
             .or_else(|| {
                 let trie = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
                     .or_else(|_| std::fs::read_to_string("/proc/net/fib_trie"))
@@ -383,7 +388,6 @@ pub(crate) fn read_topology(need_default_route: bool) -> anyhow::Result<Topology
                     .find(|l| l.ifindex.get() == ifindex)
                     .map(|l| l.name.clone())
             })
-            .or_else(honk_config::config::default_route_interface_by_socket_probe)
     } else {
         None
     };

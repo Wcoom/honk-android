@@ -299,12 +299,17 @@ pub fn default_route_interface() -> Option<String> {
 }
 
 /// Probe the outbound interface chosen by Android netd's policy routing tables:
-///  1. Read `/proc/thread-self/net/fib_trie` for a per-interface policy table
-///     `Id <1000 + ifindex>:` containing `/0 universe UNICAST` (netd's exact
-///     table numbering convention: `ROUTE_TABLE_OFFSET_FROM_INDEX = 1000`);
-///  2. Or connect a UDP socket (`223.5.5.5:53`, no wire traffic) to get the
-///     chosen source IPv4 and match it via rtnetlink `RTM_GETADDR` or `getifaddrs`.
+///  1. First connect a UDP socket (`223.5.5.5:53`, no wire traffic) so the
+///     kernel itself evaluates `ip rule` (including Android netd's active
+///     default-network rule 31000 when Wi-Fi and cellular coexist), then map
+///     the selected source IPv4 back to an interface via `getifaddrs`;
+///  2. Fall back to scanning `/proc/thread-self/net/fib_trie` for a
+///     per-interface policy table `Id <1000 + ifindex>:` containing `/0
+///     universe UNICAST` if the UDP socket probe fails (e.g. IPv6-only/offline).
 pub fn default_route_interface_by_socket_probe() -> Option<String> {
+    if let Some(iface) = probe_default_interface_via_udp_connect() {
+        return Some(iface);
+    }
     if let Ok(trie) = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
         .or_else(|_| std::fs::read_to_string("/proc/net/fib_trie"))
         && let Some(ifindex) = parse_android_netd_default_ifindex(&trie)
@@ -312,6 +317,10 @@ pub fn default_route_interface_by_socket_probe() -> Option<String> {
     {
         return Some(name);
     }
+    None
+}
+
+fn probe_default_interface_via_udp_connect() -> Option<String> {
     use std::net::UdpSocket;
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("223.5.5.5:53").ok()?;

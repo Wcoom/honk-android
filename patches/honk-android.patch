@@ -1,5 +1,5 @@
 diff --git a/crates/honk-config/src/config.rs b/crates/honk-config/src/config.rs
-index 01e0749..74cf39d 100644
+index 01e0749..231a2da 100644
 --- a/crates/honk-config/src/config.rs
 +++ b/crates/honk-config/src/config.rs
 @@ -203,7 +203,9 @@ impl GlobalConfig {
@@ -13,7 +13,7 @@ index 01e0749..74cf39d 100644
          } else {
              self.so_mark_from_dae
          }
-@@ -281,9 +283,123 @@ fn interface_host_cidrs(iface: &str) -> Vec<String> {
+@@ -281,9 +283,132 @@ fn interface_host_cidrs(iface: &str) -> Vec<String> {
  }
  
  /// Interface owning the lowest-metric IPv4 default route.
@@ -35,12 +35,17 @@ index 01e0749..74cf39d 100644
 +}
 +
 +/// Probe the outbound interface chosen by Android netd's policy routing tables:
-+///  1. Read `/proc/thread-self/net/fib_trie` for a per-interface policy table
-+///     `Id <1000 + ifindex>:` containing `/0 universe UNICAST` (netd's exact
-+///     table numbering convention: `ROUTE_TABLE_OFFSET_FROM_INDEX = 1000`);
-+///  2. Or connect a UDP socket (`223.5.5.5:53`, no wire traffic) to get the
-+///     chosen source IPv4 and match it via rtnetlink `RTM_GETADDR` or `getifaddrs`.
++///  1. First connect a UDP socket (`223.5.5.5:53`, no wire traffic) so the
++///     kernel itself evaluates `ip rule` (including Android netd's active
++///     default-network rule 31000 when Wi-Fi and cellular coexist), then map
++///     the selected source IPv4 back to an interface via `getifaddrs`;
++///  2. Fall back to scanning `/proc/thread-self/net/fib_trie` for a
++///     per-interface policy table `Id <1000 + ifindex>:` containing `/0
++///     universe UNICAST` if the UDP socket probe fails (e.g. IPv6-only/offline).
 +pub fn default_route_interface_by_socket_probe() -> Option<String> {
++    if let Some(iface) = probe_default_interface_via_udp_connect() {
++        return Some(iface);
++    }
 +    if let Ok(trie) = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
 +        .or_else(|_| std::fs::read_to_string("/proc/net/fib_trie"))
 +        && let Some(ifindex) = parse_android_netd_default_ifindex(&trie)
@@ -48,6 +53,10 @@ index 01e0749..74cf39d 100644
 +    {
 +        return Some(name);
 +    }
++    None
++}
++
++fn probe_default_interface_via_udp_connect() -> Option<String> {
 +    use std::net::UdpSocket;
 +    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
 +    sock.connect("223.5.5.5:53").ok()?;
@@ -225,6 +234,19 @@ index 55c041a..a6d13d4 100644
          pinned_groups.publish_route_health_with_udp(config.global.udp_check_dns.as_deref());
          let snapshot = initial_route_connectivity(&initial_routing_plan, &pinned_groups);
          publish_group_connectivity(ebpf.as_mut(), &snapshot)?;
+diff --git a/crates/honk-core/src/control/connection/routing.rs b/crates/honk-core/src/control/connection/routing.rs
+index 2fede52..38f0977 100644
+--- a/crates/honk-core/src/control/connection/routing.rs
++++ b/crates/honk-core/src/control/connection/routing.rs
+@@ -92,7 +92,7 @@ impl ControlPlaneHandle {
+         let dns_timeout = std::time::Duration::from_millis(
+             self.config.read().await.global.dns_resolve_timeout_ms,
+         );
+-        let resolution = self.dns_resolver.resolve_for_source(domain, source);
++        let resolution = self.dns_resolver.resolve_for_verification(domain, source);
+         crate::observe::scope_pin!(resolution);
+         let resolution =
+             crate::observe::flows::dns::scope_purpose("domain_verification", resolution);
 diff --git a/crates/honk-core/src/control/reload/transaction.rs b/crates/honk-core/src/control/reload/transaction.rs
 index 1c7370d..7e75cbe 100644
 --- a/crates/honk-core/src/control/reload/transaction.rs
@@ -330,6 +352,201 @@ index dee58e5..7e3ab64 100644
              }
          };
          if compat_target_ready {
+diff --git a/crates/honk-core/src/dns/cache/store.rs b/crates/honk-core/src/dns/cache/store.rs
+index c35a726..037a66b 100644
+--- a/crates/honk-core/src/dns/cache/store.rs
++++ b/crates/honk-core/src/dns/cache/store.rs
+@@ -112,6 +112,63 @@ impl DnsCacheService {
+         self.get_stale_slot(&CacheSlot::Exact(key.clone()), require_strict)
+     }
+ 
++    /// [honk-android] Collect non-expired positive A/AAAA answers cached under
++    /// `RequestScope::AsIs(_)` for `domain`. Used by `verify_domain_reality()`
++    /// so `dial_mode: domain` can verify `asis`-routed domains against the
++    /// exact answer returned to the client without an `original_dst`.
++    pub(crate) fn lookup_asis_ips(
++        &self,
++        domain: &str,
++    ) -> Option<(Vec<std::net::IpAddr>, Vec<std::net::IpAddr>, u32)> {
++        let domain = domain.trim_end_matches('.');
++        let mut ipv4 = Vec::new();
++        let mut ipv6 = Vec::new();
++        let mut min_ttl = u32::MAX;
++        for shard in &self.shards {
++            let shard = lock(shard);
++            for (slot, value) in shard.iter() {
++                let CacheSlot::Exact(key) = slot else {
++                    continue;
++                };
++                if !matches!(key.scope(), crate::dns::planner::RequestScope::AsIs(_)) {
++                    continue;
++                }
++                let Some(entry) = value.positive.as_ref() else {
++                    continue;
++                };
++                if !entry.strict_reusable || entry.is_expired() {
++                    continue;
++                }
++                let Some((qname, qtype)) =
++                    crate::dns::forwarder::parse_dns_question(key.wire_identity())
++                else {
++                    continue;
++                };
++                if (qtype != 1 && qtype != 28)
++                    || !qname.trim_end_matches('.').eq_ignore_ascii_case(domain)
++                {
++                    continue;
++                }
++                let ips = crate::dns::forwarder::extract_answer_ips(&entry.response);
++                if !ips.is_empty() {
++                    min_ttl = min_ttl.min(entry.remaining_ttl_secs().max(1) as u32);
++                }
++                for ip in ips {
++                    match ip {
++                        std::net::IpAddr::V4(_) if !ipv4.contains(&ip) => ipv4.push(ip),
++                        std::net::IpAddr::V6(_) if !ipv6.contains(&ip) => ipv6.push(ip),
++                        _ => {}
++                    }
++                }
++            }
++        }
++        if ipv4.is_empty() && ipv6.is_empty() {
++            None
++        } else {
++            Some((ipv4, ipv6, if min_ttl == u32::MAX { 60 } else { min_ttl }))
++        }
++    }
++
+     fn get_slot(&self, key: &CacheSlot) -> Option<CachedEntry> {
+         let index = self.shard_index(key);
+         let mut shard = lock(&self.shards[index]);
+diff --git a/crates/honk-core/src/dns/forwarder/exchange.rs b/crates/honk-core/src/dns/forwarder/exchange.rs
+index adbf29c..ef47c9c 100644
+--- a/crates/honk-core/src/dns/forwarder/exchange.rs
++++ b/crates/honk-core/src/dns/forwarder/exchange.rs
+@@ -329,16 +329,39 @@ impl DnsForwarder {
+         }
+         let socket = socket?;
+ 
+-        tokio::time::timeout(self.query_timeout, async {
+-            socket.send(raw_query).await?;
+-            let mut response = vec![0u8; usize::from(u16::MAX)];
+-            let received = socket.recv(&mut response).await?;
+-            response.truncate(received);
+-            Ok::<_, std::io::Error>(response)
+-        })
+-        .await
+-        .context("asis UDP query timeout")?
+-        .context("asis UDP exchange")
++        // [honk-android] Stepped UDP retransmission (400ms / 1200ms) within
++        // `self.query_timeout` so a single dropped cellular DNS packet recovers
++        // in ~450ms instead of stalling for the full 2000ms query timeout.
++        const ASIS_UDP_RETRANSMIT_OFFSETS: [std::time::Duration; 2] = [
++            std::time::Duration::from_millis(400),
++            std::time::Duration::from_millis(1200),
++        ];
++        let started = tokio::time::Instant::now();
++        let deadline = started + self.query_timeout;
++        let mut response = vec![0u8; usize::from(u16::MAX)];
++        let mut next_retry = 0usize;
++        socket.send(raw_query).await.context("asis UDP exchange")?;
++        loop {
++            let wait_until = ASIS_UDP_RETRANSMIT_OFFSETS
++                .get(next_retry)
++                .map(|offset| (started + *offset).min(deadline))
++                .unwrap_or(deadline);
++            match tokio::time::timeout_at(wait_until, socket.recv(&mut response)).await {
++                Ok(Ok(received)) => {
++                    response.truncate(received);
++                    return Ok(response);
++                }
++                Ok(Err(err)) => return Err(err).context("asis UDP exchange"),
++                Err(_)
++                    if tokio::time::Instant::now() < deadline
++                        && next_retry < ASIS_UDP_RETRANSMIT_OFFSETS.len() =>
++                {
++                    next_retry += 1;
++                    socket.send(raw_query).await.context("asis UDP exchange")?;
++                }
++                Err(_) => return Err(anyhow::anyhow!("asis UDP query timeout")),
++            }
++        }
+     }
+ 
+     async fn query_asis_tcp(
+diff --git a/crates/honk-core/src/dns/resolver.rs b/crates/honk-core/src/dns/resolver.rs
+index f714a8f..b6817d8 100644
+--- a/crates/honk-core/src/dns/resolver.rs
++++ b/crates/honk-core/src/dns/resolver.rs
+@@ -67,6 +67,16 @@ impl DnsResolver {
+     ) -> anyhow::Result<ResolvedAddr> {
+         self.service.resolve_name_for_source(domain, source).await
+     }
++
++    pub async fn resolve_for_verification(
++        &self,
++        domain: &str,
++        source: SocketAddr,
++    ) -> anyhow::Result<ResolvedAddr> {
++        self.service
++            .resolve_name_for_verification(domain, source)
++            .await
++    }
+ }
+ 
+ fn build_forwarder_from_config(config: &DnsConfig) -> anyhow::Result<Arc<DnsForwarder>> {
+diff --git a/crates/honk-core/src/dns/resolver/tests/outcomes.rs b/crates/honk-core/src/dns/resolver/tests/outcomes.rs
+index d35d5d4..bf5098c 100644
+--- a/crates/honk-core/src/dns/resolver/tests/outcomes.rs
++++ b/crates/honk-core/src/dns/resolver/tests/outcomes.rs
+@@ -622,3 +622,47 @@ async fn claimed_node_host_keeps_both_families_under_a_prefer_strategy() {
+     );
+     assert_eq!(pool.counts(), [1, 1]);
+ }
++
++#[tokio::test]
++async fn verification_uses_cached_asis_answer_without_missing_original_destination() {
++    let mut config = honk_config::parser::parse_dae_config(
++        "dns {\n routing {\n  request {\n   qname(suffix: douyin.test) -> asis\n   fallback: default\n  }\n }\n}\n",
++    )
++    .unwrap()
++    .dns;
++    config.strategy = DnsStrategy::Ipv4Only;
++    let pool = ScriptedPool::new(Reply::Failure, Reply::Failure);
++    let resolver = resolver_with_config(pool.clone(), &config);
++
++    // Seed an `AsIs` positive cache entry as if the client resolved through `asis`.
++    let raw_query = crate::dns::forwarder::build_dns_query("cdn.douyin.test", 1);
++    let query_ctx = crate::dns::query::QueryContext::parse(&raw_query).unwrap();
++    let asis_dst: std::net::SocketAddr = "43.239.172.1:53".parse().unwrap();
++    let key = crate::dns::cache::CacheKey::new(
++        &query_ctx,
++        None,
++        crate::dns::planner::RequestScope::AsIs(asis_dst),
++        crate::dns::cache::OperationKind::Resolve,
++    );
++    let wire = address_response(&raw_query, 1, 300);
++    resolver
++        .forwarder()
++        .cache_service()
++        .await
++        .put_exact(key, wire, 300, None);
++
++    // Strict source resolution still rejects `asis` without original_dst...
++    let strict_err = resolver
++        .resolve_for_source("cdn.douyin.test", "10.7.132.21:44444".parse().unwrap())
++        .await
++        .expect_err("strict resolve_for_source must reject asis");
++    assert!(strict_err.to_string().contains("original destination"));
++
++    // ...while SNI reality verification hits the cached `asis` answer in 0ms.
++    let verified = resolver
++        .resolve_for_verification("cdn.douyin.test", "10.7.132.21:44444".parse().unwrap())
++        .await
++        .expect("verification must resolve from cached asis entry");
++    assert_eq!(verified.ipv4, ["192.0.2.10".parse::<IpAddr>().unwrap()]);
++    assert_eq!(pool.counts(), [0, 0]);
++}
 diff --git a/crates/honk-core/src/dns/response.rs b/crates/honk-core/src/dns/response.rs
 index bae92db..ed9f3f4 100644
 --- a/crates/honk-core/src/dns/response.rs
@@ -364,8 +581,201 @@ index e5321d9..dac7b50 100644
 +    assert_eq!(&rendered[0..2], &[0x43, 0x21]);
 +    assert_eq!(u16::from_be_bytes([rendered[6], rendered[7]]), 1);
 +}
+diff --git a/crates/honk-core/src/dns/service/name_resolution.rs b/crates/honk-core/src/dns/service/name_resolution.rs
+index e128eac..a73f911 100644
+--- a/crates/honk-core/src/dns/service/name_resolution.rs
++++ b/crates/honk-core/src/dns/service/name_resolution.rs
+@@ -310,6 +310,104 @@ impl DnsService {
+         Ok(resolved)
+     }
+ 
++    /// [honk-android] Resolve a sniffed SNI domain for `dial_mode: domain`
++    /// reality verification. Keeps `resolve_name_for_source`'s strict
++    /// `MissingOriginalDestination` contract intact while preventing `asis`
++    /// domains from failing 100% of reality checks and flooding DNS logs with
++    /// bogus 0ms `SERVFAIL` entries.
++    pub(crate) async fn resolve_name_for_verification(
++        &self,
++        domain: &str,
++        source: SocketAddr,
++    ) -> anyhow::Result<ResolvedAddr> {
++        let domain = normalize_domain(domain)?;
++        if let Ok(ip) = domain.parse::<IpAddr>() {
++            return Ok(literal(ip));
++        }
++
++        let lease = self
++            .provider()
++            .map(|provider| provider.try_acquire())
++            .transpose()?;
++        let forwarder = lease.as_ref().map_or_else(
++            || self.forwarder(),
++            |lease| Arc::clone(lease.runtime().forwarder()),
++        );
++        let check_v4 = forwarder.strategy != DnsStrategy::Ipv6Only;
++        let check_v6 = forwarder.strategy != DnsStrategy::Ipv4Only;
++        let routes_to_asis = (check_v4
++            && matches!(
++                forwarder
++                    .routing
++                    .select_request_with_source(&domain, 1, Some(source.ip()))
++                    .0,
++                crate::dns::routing::DnsRequestDecision::AsIs
++            ))
++            || (check_v6
++                && matches!(
++                    forwarder
++                        .routing
++                        .select_request_with_source(&domain, 28, Some(source.ip()))
++                        .0,
++                    crate::dns::routing::DnsRequestDecision::AsIs
++                ));
++
++        if !routes_to_asis {
++            drop(lease);
++            return self.resolve_name_for_source(&domain, source).await;
++        }
++
++        if forwarder.cache_enabled
++            && let Some((mut ipv4, mut ipv6, min_ttl)) =
++                forwarder.cache_service().await.lookup_asis_ips(&domain)
++        {
++            if !check_v4 {
++                ipv4.clear();
++            }
++            if !check_v6 {
++                ipv6.clear();
++            }
++            if !ipv4.is_empty() || !ipv6.is_empty() {
++                debug!(
++                    lookup_kind = "verification_asis_cache",
++                    ipv4_present = !ipv4.is_empty(),
++                    ipv6_present = !ipv6.is_empty(),
++                    "DNS verified via cached asis answer"
++                );
++                return Ok(ResolvedAddr {
++                    ipv4,
++                    ipv6,
++                    min_ttl,
++                });
++            }
++        }
++
++        drop(lease);
++        let addresses = honk_outbound::bootstrap::resolve(&domain)
++            .await
++            .map_err(|source| NameResolutionError::Bootstrap {
++                domain: domain.clone(),
++                source: source.into(),
++            })?;
++        let mut ipv4 = Vec::new();
++        let mut ipv6 = Vec::new();
++        for addr in addresses {
++            match addr {
++                IpAddr::V4(_) if check_v4 => ipv4.push(addr),
++                IpAddr::V6(_) if check_v6 => ipv6.push(addr),
++                _ => {}
++            }
++        }
++        if ipv4.is_empty() && ipv6.is_empty() {
++            return Err(NameResolutionError::NoAddresses { domain }.into());
++        }
++        Ok(ResolvedAddr {
++            ipv4,
++            ipv6,
++            min_ttl: 60,
++        })
++    }
++
+     pub(crate) async fn resolve_name_with_fallback<F, Fut>(
+         &self,
+         domain: &str,
+diff --git a/crates/honk-core/src/dns/transport/doh.rs b/crates/honk-core/src/dns/transport/doh.rs
+index c8a5ffe..d885c87 100644
+--- a/crates/honk-core/src/dns/transport/doh.rs
++++ b/crates/honk-core/src/dns/transport/doh.rs
+@@ -305,6 +305,11 @@ fn h2_error(
+     anyhow::Error::msg(context)
+ }
+ 
++/// [honk-android] Periodic HTTP/2 PING keepalive so cellular CGNAT idle drops
++/// are detected proactively instead of stalling the next DoH query for >5s.
++const DOH_H2_PING_INTERVAL: Duration = Duration::from_secs(25);
++const DOH_H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
++
+ async fn spawn_h2<S>(
+     tls: S,
+     active_tasks: Arc<AtomicUsize>,
+@@ -313,17 +318,61 @@ async fn spawn_h2<S>(
+ where
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+-    let (sender, conn) = handshake(tls)
++    let (sender, mut conn) = handshake(tls)
+         .await
+         .map_err(|error| h2_error("HTTP/2 handshake", error, carrier_failure.as_deref()))?;
++    let ping_pong = conn.ping_pong();
+     let driver = OwnedTask::spawn(
+         async move {
+-            if let Err(error) = conn.await {
+-                debug!(
+-                    error = %error,
+-                    transport = "doh",
+-                    "dns transport driver stopped"
++            let keepalive = async {
++                let Some(mut ping_pong) = ping_pong else {
++                    std::future::pending::<()>().await;
++                    return;
++                };
++                let mut interval = tokio::time::interval_at(
++                    tokio::time::Instant::now() + DOH_H2_PING_INTERVAL,
++                    DOH_H2_PING_INTERVAL,
+                 );
++                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++                loop {
++                    interval.tick().await;
++                    match tokio::time::timeout(
++                        DOH_H2_PING_TIMEOUT,
++                        ping_pong.ping(h2::Ping::opaque()),
++                    )
++                    .await
++                    {
++                        Ok(Ok(_pong)) => {}
++                        Ok(Err(error)) => {
++                            debug!(
++                                error = %error,
++                                transport = "doh",
++                                "DoH HTTP/2 keepalive PING failed; closing session"
++                            );
++                            break;
++                        }
++                        Err(_) => {
++                            debug!(
++                                timeout_secs = DOH_H2_PING_TIMEOUT.as_secs(),
++                                transport = "doh",
++                                "DoH HTTP/2 keepalive PING timed out; closing stale session"
++                            );
++                            break;
++                        }
++                    }
++                }
++            };
++            tokio::select! {
++                result = conn => {
++                    if let Err(error) = result {
++                        debug!(
++                            error = %error,
++                            transport = "doh",
++                            "dns transport driver stopped"
++                        );
++                    }
++                }
++                () = keepalive => {}
+             }
+         },
+         active_tasks,
 diff --git a/crates/honk-core/src/ebpf/interface.rs b/crates/honk-core/src/ebpf/interface.rs
-index 4901b24..53a0de4 100644
+index 4901b24..fccb2cb 100644
 --- a/crates/honk-core/src/ebpf/interface.rs
 +++ b/crates/honk-core/src/ebpf/interface.rs
 @@ -217,17 +217,68 @@ pub(crate) struct InterfacePlan {
@@ -452,10 +862,16 @@ index 4901b24..53a0de4 100644
          let mut closed = Vec::new();
          for gone in self.remove {
              if let Some(at) = owned.iter().position(|(b, ..)| b.key() == gone) {
-@@ -319,6 +373,17 @@ pub(crate) fn read_topology(need_default_route: bool) -> anyhow::Result<Topology
+@@ -318,7 +372,22 @@ pub(crate) fn dump_links() -> io::Result<Vec<LinkSnapshot>> {
+ pub(crate) fn read_topology(need_default_route: bool) -> anyhow::Result<Topology> {
      let links = dump_links().context("dump links")?;
      let default_route = if need_default_route {
++        // [honk-android] Prefer UDP socket probe (kernel evaluates Android
++        // netd's active `ip rule 31000` default network) before falling back to
++        // fib_trie table scanning (which blindly picks the lowest ifindex when
++        // Wi-Fi and cellular coexist).
          default_route(std::fs::read_to_string("/proc/thread-self/net/route"))?
++            .or_else(honk_config::config::default_route_interface_by_socket_probe)
 +            .or_else(|| {
 +                let trie = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
 +                    .or_else(|_| std::fs::read_to_string("/proc/net/fib_trie"))
@@ -466,7 +882,6 @@ index 4901b24..53a0de4 100644
 +                    .find(|l| l.ifindex.get() == ifindex)
 +                    .map(|l| l.name.clone())
 +            })
-+            .or_else(honk_config::config::default_route_interface_by_socket_probe)
      } else {
          None
      };
@@ -1130,6 +1545,35 @@ index dd3fbca..ad0f00e 100644
  pub(super) fn commit_program_batch(
      batch: super::programs::TcProgramBatch,
      mut publish: impl FnMut(PreparedTcProgram) -> anyhow::Result<()>,
+diff --git a/crates/honk-core/src/ebpf/real/iface_watch.rs b/crates/honk-core/src/ebpf/real/iface_watch.rs
+index 625e037..5a8c26b 100644
+--- a/crates/honk-core/src/ebpf/real/iface_watch.rs
++++ b/crates/honk-core/src/ebpf/real/iface_watch.rs
+@@ -30,16 +30,23 @@ use crate::ebpf::interface::{self, ApplyReport, BindingSnapshot, InterfacePlan,
+ use crate::netlink::{RTM_DELLINK, RTM_NEWLINK};
+ 
+ // A captive-portal login may add only a default route to an already-up link.
++// [honk-android] Subscribe to IPv4/IPv6 policy rule updates (`RTMGRP_IPV4_RULE`
++// = 1<<(8-1) = 0x80, `RTMGRP_IPV6_RULE` = 1<<(19-1) = 0x40000) so Android netd
++// default-network switches (`ip rule 31000`) wake the watcher immediately.
+ const RTMGRP_LINK_MASK: u32 = 1;
+ const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+ const RTMGRP_IPV4_ROUTE: u32 = 0x40;
++const RTMGRP_IPV4_RULE: u32 = 0x80;
+ const RTMGRP_IPV6_IFADDR: u32 = 0x100;
+ const RTMGRP_IPV6_ROUTE: u32 = 0x400;
++const RTMGRP_IPV6_RULE: u32 = 0x40000;
+ const RTMGRP_NETWORK_MASK: u32 = RTMGRP_LINK_MASK
+     | RTMGRP_IPV4_IFADDR
+     | RTMGRP_IPV4_ROUTE
++    | RTMGRP_IPV4_RULE
+     | RTMGRP_IPV6_IFADDR
+-    | RTMGRP_IPV6_ROUTE;
++    | RTMGRP_IPV6_ROUTE
++    | RTMGRP_IPV6_RULE;
+ // Events are a wakeup hint only — reconcile re-reads ground truth — but a
+ // dropped datagram would stall a pending interface forever, so a slow ticker
+ // backstops the subscription (and is the only trigger without one).
 diff --git a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs b/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
 index 9965f81..1b13733 100644
 --- a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
@@ -2615,1714 +3059,6 @@ index ecff621..4673c58 100644
              Some(WriteRefusal::WritesDisabled)
          } else if source.contains_api_secret {
              Some(WriteRefusal::ListenerSecretSource)
-diff --git a/crates/honk-core/src/native_api/core_update.rs b/crates/honk-core/src/native_api/core_update.rs
-new file mode 100644
-index 0000000..dc7b830
---- /dev/null
-+++ b/crates/honk-core/src/native_api/core_update.rs
-@@ -0,0 +1,1261 @@
-+//! Core self-check and atomic binary update against `Wcoom/honk-android` GitHub Releases.
-+
-+use std::fs::OpenOptions;
-+use std::io::Write as _;
-+use std::path::{Path, PathBuf};
-+use std::sync::Arc;
-+use std::sync::atomic::{AtomicBool, Ordering};
-+use std::time::{Duration, SystemTime};
-+
-+use axum::Json;
-+use axum::extract::Request;
-+use axum::http::{StatusCode, Uri};
-+use axum::response::{IntoResponse, Response};
-+use honk_outbound::group::ScoreContinuation;
-+use parking_lot::Mutex;
-+use reqwest::Url;
-+use serde::{Deserialize, Serialize};
-+use serde_json::{Value, json};
-+use sha2::{Digest, Sha256};
-+use tokio::time::Instant;
-+
-+use super::{
-+    ApiError, ErrorCode, NativeState, body, error, parse_query, timestamp, types::RequestId,
-+};
-+use crate::download_route::{self, Detour, Failed, Outbounds};
-+use crate::marked_http::{self, Deadline, Reply};
-+
-+pub(super) const GITHUB_REPO: &str = "Wcoom/honk-android";
-+const DEFAULT_API_LATEST_URL: &str =
-+    "https://api.github.com/repos/Wcoom/honk-android/releases/latest";
-+const DEFAULT_WEB_LATEST_URL: &str = "https://github.com/Wcoom/honk-android/releases/latest";
-+const DEFAULT_DOWNLOAD_BASE_URL: &str =
-+    "https://github.com/Wcoom/honk-android/releases/download";
-+const DEFAULT_ASSET_NAME: &str = "honk-android-arm64";
-+const CHECKSUM_FILE_NAME: &str = "SHA256SUMS.txt";
-+
-+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
-+const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(15);
-+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
-+const MAX_API_JSON_BYTES: usize = 512 * 1024;
-+const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
-+const MAX_CORE_BINARY_BYTES: usize = 128 * 1024 * 1024;
-+const MAX_REDIRECTS: usize = 5;
-+
-+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
-+const ELF_CLASS_64: u8 = 2;
-+const ELF_DATA_LSB: u8 = 1;
-+const EM_AARCH64: u16 = 0x00b7;
-+
-+#[derive(Clone, Debug)]
-+pub(crate) struct CoreUpdateConfig {
-+    pub(crate) repo: &'static str,
-+    pub(crate) api_latest_url: String,
-+    pub(crate) web_latest_url: String,
-+    pub(crate) download_base_url: String,
-+    pub(crate) asset_name: &'static str,
-+    pub(crate) expected_elf_machine: Option<u16>,
-+    pub(crate) verify_exec: bool,
-+    pub(crate) skip_restart: bool,
-+    pub(crate) target_path_override: Option<PathBuf>,
-+}
-+
-+impl Default for CoreUpdateConfig {
-+    fn default() -> Self {
-+        Self {
-+            repo: GITHUB_REPO,
-+            api_latest_url: DEFAULT_API_LATEST_URL.to_owned(),
-+            web_latest_url: DEFAULT_WEB_LATEST_URL.to_owned(),
-+            download_base_url: DEFAULT_DOWNLOAD_BASE_URL.to_owned(),
-+            asset_name: DEFAULT_ASSET_NAME,
-+            expected_elf_machine: current_expected_elf_machine(),
-+            verify_exec: true,
-+            skip_restart: false,
-+            target_path_override: None,
-+        }
-+    }
-+}
-+
-+fn current_expected_elf_machine() -> Option<u16> {
-+    if cfg!(target_arch = "aarch64") {
-+        Some(EM_AARCH64)
-+    } else {
-+        None
-+    }
-+}
-+
-+fn current_arch_supported() -> bool {
-+    cfg!(target_arch = "aarch64")
-+}
-+
-+#[derive(Clone, Debug, Serialize)]
-+struct CachedError {
-+    code: &'static str,
-+    message: String,
-+}
-+
-+#[derive(Clone, Debug)]
-+struct ReleaseMetadata {
-+    source: &'static str,
-+    tag_name: String,
-+    release_url: Option<String>,
-+    published_at: Option<String>,
-+    notes: Option<String>,
-+    asset_url: String,
-+    checksum_url: Option<String>,
-+    asset_size: Option<u64>,
-+    asset_sha256: Option<String>,
-+}
-+
-+#[derive(Default)]
-+struct CachedCheck {
-+    checked_at: Option<SystemTime>,
-+    latest: Option<ReleaseMetadata>,
-+    last_error: Option<CachedError>,
-+    installed_version: Option<String>,
-+}
-+
-+pub(crate) struct CoreUpdateService {
-+    config: CoreUpdateConfig,
-+    cache: Mutex<CachedCheck>,
-+    check_lock: tokio::sync::Mutex<()>,
-+    apply_lock: tokio::sync::Mutex<()>,
-+    applying: AtomicBool,
-+}
-+
-+impl Default for CoreUpdateService {
-+    fn default() -> Self {
-+        Self::with_config(CoreUpdateConfig::default())
-+    }
-+}
-+
-+impl CoreUpdateService {
-+    pub(crate) fn with_config(config: CoreUpdateConfig) -> Self {
-+        Self {
-+            config,
-+            cache: Mutex::new(CachedCheck::default()),
-+            check_lock: tokio::sync::Mutex::new(()),
-+            apply_lock: tokio::sync::Mutex::new(()),
-+            applying: AtomicBool::new(false),
-+        }
-+    }
-+
-+    pub(super) fn capability(&self, admin_authorized: bool) -> Value {
-+        let (_, can_apply, reason) = self.inspect_target(admin_authorized);
-+        json!({
-+            "available": true,
-+            "can_apply": can_apply,
-+            "cannot_apply_reason": reason,
-+            "repo": self.config.repo,
-+            "asset": self.config.asset_name,
-+            "target": crate::TARGET,
-+        })
-+    }
-+
-+    fn inspect_target(&self, admin_authorized: bool) -> (Option<PathBuf>, bool, Option<&'static str>) {
-+        let exe = self
-+            .config
-+            .target_path_override
-+            .clone()
-+            .or_else(resolve_current_executable_path);
-+        let Some(exe_path) = exe else {
-+            return (None, false, Some("executable_unavailable"));
-+        };
-+        if !admin_authorized {
-+            return (Some(exe_path), false, Some("admin_authorization_required"));
-+        }
-+        if self.config.target_path_override.is_none() && !current_arch_supported() {
-+            return (Some(exe_path), false, Some("unsupported_target"));
-+        }
-+        let Some(parent) = exe_path.parent() else {
-+            return (Some(exe_path), false, Some("executable_dir_unavailable"));
-+        };
-+        if !dir_is_writable(parent) {
-+            return (Some(exe_path), false, Some("executable_dir_read_only"));
-+        }
-+        (Some(exe_path), true, None)
-+    }
-+
-+    fn status_json(&self, state: &NativeState) -> Value {
-+        let admin = state.settings.admin_authorized();
-+        let (exe_path, can_apply, cannot_apply_reason) = self.inspect_target(admin);
-+        let applying = self.applying.load(Ordering::Acquire);
-+        let cache = self.cache.lock();
-+        let active_version = cache
-+            .installed_version
-+            .as_deref()
-+            .unwrap_or(crate::VERSION)
-+            .to_owned();
-+        let latest = cache.latest.as_ref();
-+        let has_update = latest
-+            .is_some_and(|rel| version_is_newer(&active_version, &rel.tag_name));
-+        json!({
-+            "observed_at": timestamp(SystemTime::now()),
-+            "repo": self.config.repo,
-+            "current_version": crate::VERSION,
-+            "current_revision": (!crate::REVISION.is_empty()).then_some(crate::REVISION),
-+            "target": crate::TARGET,
-+            "asset_name": self.config.asset_name,
-+            "executable_path": exe_path.as_ref().map(|p| p.display().to_string()),
-+            "can_apply": can_apply,
-+            "cannot_apply_reason": cannot_apply_reason,
-+            "applying": applying,
-+            "checked_at": cache.checked_at.map(timestamp),
-+            "source": latest.map(|rel| rel.source),
-+            "latest_version": latest.map(|rel| rel.tag_name.as_str()),
-+            "has_update": has_update,
-+            "release_url": latest.and_then(|rel| rel.release_url.as_deref()),
-+            "published_at": latest.and_then(|rel| rel.published_at.as_deref()),
-+            "notes": latest.and_then(|rel| rel.notes.as_deref()),
-+            "asset_size_bytes": latest.and_then(|rel| rel.asset_size.map(|n| n.to_string())),
-+            "asset_sha256": latest.and_then(|rel| rel.asset_sha256.as_deref()),
-+            "last_error": cache.last_error.as_ref(),
-+        })
-+    }
-+
-+    async fn check_latest(&self, state: &NativeState) -> Result<ReleaseMetadata, UpdateFailure> {
-+        let _guard = self.check_lock.lock().await;
-+        let result = fetch_latest_release(state, &self.config).await;
-+        let mut cache = self.cache.lock();
-+        cache.checked_at = Some(SystemTime::now());
-+        match &result {
-+            Ok(metadata) => {
-+                cache.latest = Some(metadata.clone());
-+                cache.last_error = None;
-+            }
-+            Err(failure) => {
-+                cache.last_error = Some(CachedError {
-+                    code: failure.stage,
-+                    message: failure.detail.clone(),
-+                });
-+            }
-+        }
-+        result
-+    }
-+}
-+
-+#[derive(Deserialize)]
-+#[serde(deny_unknown_fields)]
-+struct ApplyBody {
-+    #[serde(default)]
-+    force: bool,
-+}
-+
-+pub(super) async fn get(
-+    state: &NativeState,
-+    uri: &Uri,
-+    id: &RequestId,
-+) -> Result<Response, ApiError> {
-+    let query = parse_query(uri, &["refresh"], id)?;
-+    let refresh = match query.get("refresh").map(String::as_str) {
-+        None | Some("0" | "false") => false,
-+        Some("1" | "true") => true,
-+        Some(_) => {
-+            return Err(error(
-+                StatusCode::BAD_REQUEST,
-+                ErrorCode::InvalidRequest,
-+                "Invalid query parameters",
-+                id,
-+            ));
-+        }
-+    };
-+    if refresh {
-+        state
-+            .core_update
-+            .check_latest(state)
-+            .await
-+            .map_err(|failure| failure.into_api_error())?;
-+    }
-+    Ok(Json(state.core_update.status_json(state)).into_response())
-+}
-+
-+pub(super) async fn apply(
-+    state: &Arc<NativeState>,
-+    request: Request,
-+    id: &RequestId,
-+) -> Result<Response, ApiError> {
-+    parse_query(request.uri(), &[], id)?;
-+    if !state.settings.admin_authorized() {
-+        return Err(ApiError::new(
-+            StatusCode::FORBIDDEN,
-+            ErrorCode::PermissionDenied,
-+            "Core updates require administrative authorization",
-+            None,
-+        ));
-+    }
-+    let bytes = body::buffered(request.into_body()).await;
-+    let params = if bytes.is_empty() {
-+        ApplyBody { force: false }
-+    } else {
-+        body::decode(&bytes, || {
-+            ApiError::new(
-+                StatusCode::BAD_REQUEST,
-+                ErrorCode::InvalidRequest,
-+                "Invalid core update request body",
-+                None,
-+            )
-+        })?
-+    };
-+
-+    let (exe_path, can_apply, cannot_apply_reason) =
-+        state.core_update.inspect_target(state.settings.admin_authorized());
-+    let Some(exe_path) = exe_path.filter(|_| can_apply) else {
-+        return Err(ApiError::new(
-+            StatusCode::CONFLICT,
-+            ErrorCode::StateConflict,
-+            "Core self-update cannot be applied in this environment",
-+            None,
-+        )
-+        .with_details(json!({"reason": cannot_apply_reason.unwrap_or("unavailable")})));
-+    };
-+
-+    let Ok(_apply_guard) = state.core_update.apply_lock.try_lock() else {
-+        return Err(ApiError::new(
-+            StatusCode::CONFLICT,
-+            ErrorCode::StateConflict,
-+            "A core update is already in progress",
-+            None,
-+        ));
-+    };
-+
-+    struct ApplyingReset<'a>(&'a AtomicBool);
-+    impl Drop for ApplyingReset<'_> {
-+        fn drop(&mut self) {
-+            self.0.store(false, Ordering::Release);
-+        }
-+    }
-+    state.core_update.applying.store(true, Ordering::Release);
-+    let _applying_reset = ApplyingReset(&state.core_update.applying);
-+
-+    let metadata = state
-+        .core_update
-+        .check_latest(state)
-+        .await
-+        .map_err(|failure| failure.into_api_error())?;
-+
-+    let has_update = version_is_newer(crate::VERSION, &metadata.tag_name);
-+    if !has_update && !params.force {
-+        return Ok(Json(json!({
-+            "status": "up_to_date",
-+            "restarting": false,
-+            "current_version": crate::VERSION,
-+            "latest_version": metadata.tag_name,
-+            "has_update": false,
-+            "release_url": metadata.release_url,
-+        }))
-+        .into_response());
-+    }
-+
-+    let expected_sha256 = resolve_expected_sha256(state, &state.core_update.config, &metadata)
-+        .await
-+        .map_err(|failure| failure.into_api_error())?;
-+
-+    let downloaded = download_release_asset(state, &metadata.asset_url)
-+        .await
-+        .map_err(|failure| failure.into_api_error())?;
-+
-+    let actual_sha256 = sha256_hex(&downloaded);
-+    if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
-+        return Err(UpdateFailure::new(
-+            "checksum_mismatch",
-+            format!("expected {expected_sha256}, got {actual_sha256}"),
-+        )
-+        .into_api_error());
-+    }
-+
-+    validate_elf_binary(&downloaded, state.core_update.config.expected_elf_machine)
-+        .map_err(|failure| failure.into_api_error())?;
-+
-+    let staged_path = stage_path_for(&exe_path)?;
-+    struct StagedCleanup(Option<PathBuf>);
-+    impl Drop for StagedCleanup {
-+        fn drop(&mut self) {
-+            if let Some(path) = self.0.take() {
-+                let _ = std::fs::remove_file(path);
-+            }
-+        }
-+    }
-+    let mut cleanup = StagedCleanup(Some(staged_path.clone()));
-+
-+    let exe_clone = exe_path.clone();
-+    let staged_clone = staged_path.clone();
-+    let verify_exec = state.core_update.config.verify_exec;
-+    let payload_len = downloaded.len();
-+    tokio::task::spawn_blocking(move || -> Result<(), UpdateFailure> {
-+        write_staged_executable(&staged_clone, &downloaded)?;
-+        drop(downloaded);
-+        if verify_exec {
-+            verify_staged_binary(&staged_clone)?;
-+        }
-+        preserve_owner_if_root(&exe_clone, &staged_clone);
-+        std::fs::rename(&staged_clone, &exe_clone).map_err(|error| {
-+            UpdateFailure::new(
-+                "install_failed",
-+                format!("atomic replace {} failed: {error}", exe_clone.display()),
-+            )
-+        })?;
-+        sync_parent_dir(&exe_clone);
-+        Ok(())
-+    })
-+    .await
-+    .map_err(|error| UpdateFailure::new("install_failed", error.to_string()).into_api_error())?
-+    .map_err(|failure| failure.into_api_error())?;
-+
-+    cleanup.0 = None;
-+    {
-+        let mut cache = state.core_update.cache.lock();
-+        cache.installed_version = Some(metadata.tag_name.clone());
-+        if let Some(rel) = cache.latest.as_mut() {
-+            rel.asset_sha256.get_or_insert_with(|| actual_sha256.clone());
-+        }
-+    }
-+
-+    let restarting = !state.core_update.config.skip_restart;
-+    if restarting {
-+        let restart_exe = exe_path.clone();
-+        tokio::spawn(async move {
-+            tokio::time::sleep(Duration::from_millis(300)).await;
-+            if let Err(error) = restart_self(&restart_exe) {
-+                tracing::error!(%error, "failed to launch updated honk-core process");
-+            }
-+        });
-+    }
-+
-+    Ok(Json(json!({
-+        "status": if restarting { "restarting" } else { "updated" },
-+        "restarting": restarting,
-+        "previous_version": crate::VERSION,
-+        "installed_version": metadata.tag_name,
-+        "sha256": actual_sha256,
-+        "bytes": payload_len.to_string(),
-+        "release_url": metadata.release_url,
-+    }))
-+    .into_response())
-+}
-+
-+#[derive(Debug)]
-+struct UpdateFailure {
-+    stage: &'static str,
-+    detail: String,
-+}
-+
-+impl UpdateFailure {
-+    fn new(stage: &'static str, detail: impl Into<String>) -> Self {
-+        Self {
-+            stage,
-+            detail: detail.into(),
-+        }
-+    }
-+
-+    fn into_api_error(self) -> ApiError {
-+        let (status, code, msg): (StatusCode, ErrorCode, &'static str) = match self.stage {
-+            "checksum_mismatch" | "checksum_unavailable" | "invalid_binary" | "asset_missing"
-+            | "no_release_found" => (
-+                StatusCode::BAD_GATEWAY,
-+                ErrorCode::TemporarilyUnavailable,
-+                "Core update release validation failed",
-+            ),
-+            "install_failed" | "self_check_failed" => (
-+                StatusCode::INTERNAL_SERVER_ERROR,
-+                ErrorCode::TemporarilyUnavailable,
-+                "Failed to install updated core binary",
-+            ),
-+            _ => (
-+                StatusCode::SERVICE_UNAVAILABLE,
-+                ErrorCode::TemporarilyUnavailable,
-+                "Failed to fetch core update information",
-+            ),
-+        };
-+        ApiError::new(status, code, msg, None)
-+            .with_details(json!({"stage": self.stage, "reason": self.detail}))
-+    }
-+}
-+
-+#[derive(Deserialize)]
-+struct GithubRelease {
-+    tag_name: String,
-+    html_url: Option<String>,
-+    published_at: Option<String>,
-+    body: Option<String>,
-+    #[serde(default)]
-+    draft: bool,
-+    #[serde(default)]
-+    prerelease: bool,
-+    #[serde(default)]
-+    assets: Vec<GithubAsset>,
-+}
-+
-+#[derive(Deserialize)]
-+struct GithubAsset {
-+    name: String,
-+    size: Option<u64>,
-+    digest: Option<String>,
-+    browser_download_url: String,
-+}
-+
-+async fn fetch_latest_release(
-+    state: &NativeState,
-+    config: &CoreUpdateConfig,
-+) -> Result<ReleaseMetadata, UpdateFailure> {
-+    let mut headers = http::HeaderMap::new();
-+    headers.insert(
-+        http::header::USER_AGENT,
-+        format!("honk-core/{}", crate::VERSION)
-+            .parse()
-+            .expect("valid header"),
-+    );
-+    headers.insert(
-+        http::header::ACCEPT,
-+        "application/vnd.github+json".parse().expect("valid header"),
-+    );
-+
-+    let api_url = Url::parse(&config.api_latest_url)
-+        .map_err(|e| UpdateFailure::new("invalid_url", e.to_string()))?;
-+    let api_reply = fetch_with_fallback(
-+        state,
-+        &api_url,
-+        &headers,
-+        Instant::now() + CHECK_TIMEOUT,
-+        MAX_API_JSON_BYTES,
-+        true,
-+        false,
-+    )
-+    .await;
-+
-+    match api_reply {
-+        Ok(reply) if reply.status == StatusCode::OK => {
-+            let release: GithubRelease = serde_json::from_slice(&reply.body)
-+                .map_err(|e| UpdateFailure::new("invalid_response", e.to_string()))?;
-+            if release.draft || release.tag_name.trim().is_empty() {
-+                return Err(UpdateFailure::new("no_release_found", "no published release"));
-+            }
-+            let asset = release
-+                .assets
-+                .iter()
-+                .find(|a| a.name == config.asset_name)
-+                .ok_or_else(|| {
-+                    UpdateFailure::new(
-+                        "asset_missing",
-+                        format!("release {} lacks asset {}", release.tag_name, config.asset_name),
-+                    )
-+                })?;
-+            let checksum_url = release
-+                .assets
-+                .iter()
-+                .find(|a| a.name == CHECKSUM_FILE_NAME)
-+                .map(|a| a.browser_download_url.clone())
-+                .or_else(|| {
-+                    Some(format!(
-+                        "{}/{}/{}",
-+                        config.download_base_url.trim_end_matches('/'),
-+                        release.tag_name,
-+                        CHECKSUM_FILE_NAME
-+                    ))
-+                });
-+            let mut sha256 = asset
-+                .digest
-+                .as_deref()
-+                .and_then(|d| d.strip_prefix("sha256:"))
-+                .filter(|hex| is_valid_sha256_hex(hex))
-+                .map(str::to_ascii_lowercase);
-+            if sha256.is_none()
-+                && let Some(ref sum_url) = checksum_url
-+                && let Ok(parsed_sum) =
-+                    fetch_sha256_from_sums(state, sum_url, config.asset_name).await
-+            {
-+                sha256 = Some(parsed_sum);
-+            }
-+            let _ = release.prerelease;
-+            return Ok(ReleaseMetadata {
-+                source: "github_api",
-+                tag_name: release.tag_name,
-+                release_url: release.html_url,
-+                published_at: release.published_at,
-+                notes: release.body,
-+                asset_url: asset.browser_download_url.clone(),
-+                checksum_url,
-+                asset_size: asset.size,
-+                asset_sha256: sha256,
-+            });
-+        }
-+        Ok(reply)
-+            if matches!(
-+                reply.status,
-+                StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
-+            ) =>
-+        {
-+            tracing::info!(
-+                status = reply.status.as_u16(),
-+                "GitHub API rate-limited; falling back to releases/latest redirect"
-+            );
-+        }
-+        Ok(reply) if reply.status == StatusCode::NOT_FOUND => {
-+            return Err(UpdateFailure::new(
-+                "no_release_found",
-+                "GitHub release endpoint returned 404",
-+            ));
-+        }
-+        Ok(reply) => {
-+            return Err(UpdateFailure::new(
-+                download_route::status_stage(reply.status),
-+                format!("HTTP {}", reply.status),
-+            ));
-+        }
-+        Err(err) => return Err(err),
-+    }
-+
-+    fetch_latest_via_web_redirect(state, config).await
-+}
-+
-+async fn fetch_latest_via_web_redirect(
-+    state: &NativeState,
-+    config: &CoreUpdateConfig,
-+) -> Result<ReleaseMetadata, UpdateFailure> {
-+    let mut headers = http::HeaderMap::new();
-+    headers.insert(
-+        http::header::USER_AGENT,
-+        format!("honk-core/{}", crate::VERSION)
-+            .parse()
-+            .expect("valid header"),
-+    );
-+    let web_url = Url::parse(&config.web_latest_url)
-+        .map_err(|e| UpdateFailure::new("invalid_url", e.to_string()))?;
-+    let reply = fetch_with_fallback(
-+        state,
-+        &web_url,
-+        &headers,
-+        Instant::now() + CHECK_TIMEOUT,
-+        64 * 1024,
-+        false,
-+        true,
-+    )
-+    .await?;
-+
-+    if !marked_http::followed_redirect(reply.status) {
-+        return Err(UpdateFailure::new(
-+            "http_status_rejected",
-+            format!("expected redirect from releases/latest, got {}", reply.status),
-+        ));
-+    }
-+    let location = reply
-+        .location
-+        .as_ref()
-+        .and_then(|v| v.to_str().ok())
-+        .ok_or_else(|| UpdateFailure::new("no_release_found", "redirect without Location"))?;
-+    let next = web_url
-+        .join(location)
-+        .map_err(|e| UpdateFailure::new("invalid_response", e.to_string()))?;
-+    let tag_name = extract_tag_from_release_url(next.as_str()).ok_or_else(|| {
-+        UpdateFailure::new(
-+            "no_release_found",
-+            format!("no release tag in redirect target {}", next),
-+        )
-+    })?;
-+    let base = config.download_base_url.trim_end_matches('/');
-+    let checksum_url = format!("{base}/{tag_name}/{CHECKSUM_FILE_NAME}");
-+    let sha256 = fetch_sha256_from_sums(state, &checksum_url, config.asset_name)
-+        .await
-+        .ok();
-+    Ok(ReleaseMetadata {
-+        source: "github_web",
-+        tag_name: tag_name.clone(),
-+        release_url: Some(next.into()),
-+        published_at: None,
-+        notes: None,
-+        asset_url: format!("{base}/{tag_name}/{}", config.asset_name),
-+        checksum_url: Some(checksum_url),
-+        asset_size: None,
-+        asset_sha256: sha256,
-+    })
-+}
-+
-+fn extract_tag_from_release_url(url: &str) -> Option<String> {
-+    let (_, after) = url.split_once("/releases/tag/")?;
-+    let tag = after.split(['?', '#']).next()?.trim_matches('/');
-+    (!tag.is_empty()).then(|| tag.to_owned())
-+}
-+
-+async fn resolve_expected_sha256(
-+    state: &NativeState,
-+    config: &CoreUpdateConfig,
-+    metadata: &ReleaseMetadata,
-+) -> Result<String, UpdateFailure> {
-+    let from_sums = match metadata.checksum_url.as_deref() {
-+        Some(url) => match fetch_sha256_from_sums(state, url, config.asset_name).await {
-+            Ok(hex) => Some(hex),
-+            Err(err) if metadata.asset_sha256.is_some() => {
-+                tracing::debug!(error = ?err, "SHA256SUMS.txt fetch failed; using API digest");
-+                None
-+            }
-+            Err(err) => return Err(err),
-+        },
-+        None => None,
-+    };
-+
-+    match (from_sums, metadata.asset_sha256.as_deref()) {
-+        (Some(sum), Some(api)) => {
-+            if !sum.eq_ignore_ascii_case(api) {
-+                return Err(UpdateFailure::new(
-+                    "checksum_mismatch",
-+                    "SHA256SUMS.txt disagrees with release asset digest",
-+                ));
-+            }
-+            Ok(sum)
-+        }
-+        (Some(sum), None) => Ok(sum),
-+        (None, Some(api)) => Ok(api.to_ascii_lowercase()),
-+        (None, None) => Err(UpdateFailure::new(
-+            "checksum_unavailable",
-+            "release provides neither SHA256SUMS.txt nor asset digest",
-+        )),
-+    }
-+}
-+
-+async fn fetch_sha256_from_sums(
-+    state: &NativeState,
-+    url: &str,
-+    asset_name: &str,
-+) -> Result<String, UpdateFailure> {
-+    let parsed = Url::parse(url).map_err(|e| UpdateFailure::new("invalid_url", e.to_string()))?;
-+    let mut headers = http::HeaderMap::new();
-+    headers.insert(
-+        http::header::USER_AGENT,
-+        format!("honk-core/{}", crate::VERSION)
-+            .parse()
-+            .expect("valid header"),
-+    );
-+    let reply = fetch_with_fallback(
-+        state,
-+        &parsed,
-+        &headers,
-+        Instant::now() + CHECKSUM_TIMEOUT,
-+        MAX_CHECKSUM_BYTES,
-+        true,
-+        false,
-+    )
-+    .await?;
-+    if reply.status != StatusCode::OK {
-+        return Err(UpdateFailure::new(
-+            "checksum_unavailable",
-+            format!("checksum file returned HTTP {}", reply.status),
-+        ));
-+    }
-+    let text = std::str::from_utf8(&reply.body)
-+        .map_err(|_| UpdateFailure::new("checksum_unavailable", "checksum file is not UTF-8"))?;
-+    parse_sha256sums_for_asset(text, asset_name).ok_or_else(|| {
-+        UpdateFailure::new(
-+            "checksum_unavailable",
-+            format!("no SHA-256 entry for {asset_name}"),
-+        )
-+    })
-+}
-+
-+async fn download_release_asset(
-+    state: &NativeState,
-+    url: &str,
-+) -> Result<Arc<[u8]>, UpdateFailure> {
-+    let parsed = Url::parse(url).map_err(|e| UpdateFailure::new("invalid_url", e.to_string()))?;
-+    let mut headers = http::HeaderMap::new();
-+    headers.insert(
-+        http::header::USER_AGENT,
-+        format!("honk-core/{}", crate::VERSION)
-+            .parse()
-+            .expect("valid header"),
-+    );
-+    let started = Instant::now();
-+    let deadline = Deadline {
-+        headers: started + DOWNLOAD_IDLE_TIMEOUT,
-+        idle: Some((DOWNLOAD_IDLE_TIMEOUT, started + DOWNLOAD_TOTAL_TIMEOUT)),
-+    };
-+    let reply = fetch_with_fallback(
-+        state,
-+        &parsed,
-+        &headers,
-+        deadline,
-+        MAX_CORE_BINARY_BYTES,
-+        true,
-+        false,
-+    )
-+    .await?;
-+    if reply.status != StatusCode::OK {
-+        return Err(UpdateFailure::new(
-+            download_route::status_stage(reply.status),
-+            format!("download returned HTTP {}", reply.status),
-+        ));
-+    }
-+    Ok(reply.body)
-+}
-+
-+async fn fetch_with_fallback(
-+    state: &NativeState,
-+    initial_url: &Url,
-+    base_headers: &http::HeaderMap,
-+    deadline: impl Into<Deadline>,
-+    max_bytes: usize,
-+    follow_redirects: bool,
-+    allow_error_status_body: bool,
-+) -> Result<Reply, UpdateFailure> {
-+    let deadline = deadline.into();
-+    let outbounds = Outbounds {
-+        router: &state.traffic_router,
-+        config: &state.config,
-+        group_manager: &state.group_manager,
-+        proxy_registry: &state.proxy_registry,
-+        runtime_registry: &state.runtime_registry,
-+    };
-+    let mut url = initial_url.clone();
-+    let mut headers = base_headers.clone();
-+    let mut continuation: Option<ScoreContinuation> = None;
-+
-+    let mut redirect_count = 0usize;
-+    loop {
-+        let req = download_route::Request {
-+            url: &url,
-+            headers: &headers,
-+            wants_body: if allow_error_status_body {
-+                |status, headers| {
-+                    !(marked_http::followed_redirect(status)
-+                        && headers.contains_key(http::header::LOCATION))
-+                }
-+            } else {
-+                |status, headers| {
-+                    status.is_success()
-+                        && !(marked_http::followed_redirect(status)
-+                            && headers.contains_key(http::header::LOCATION))
-+                }
-+            },
-+            deadline,
-+            max_bytes,
-+            bootstrap: None,
-+        };
-+        let reply = match outbounds
-+            .fetch(
-+                Detour::Routing,
-+                "core_update.download",
-+                "core update",
-+                &req,
-+                &mut continuation,
-+            )
-+            .await
-+        {
-+            Ok((reply, _, _)) => reply,
-+            Err(Failed::Route(_)) | Err(Failed::Stage(_, Some(_))) => {
-+                // Group has no usable node or proxied dial failed; try direct once.
-+                download_route::fetch_direct(&req)
-+                    .await
-+                    .map_err(|stage| UpdateFailure::new(stage, format!("fetch failed at {stage}")))?
-+            }
-+            Err(Failed::Stage(stage, None)) => {
-+                return Err(UpdateFailure::new(stage, format!("fetch failed at {stage}")));
-+            }
-+        };
-+
-+        if follow_redirects
-+            && marked_http::followed_redirect(reply.status)
-+            && let Some(location) = reply.location.as_ref().and_then(|v| v.to_str().ok())
-+        {
-+            if redirect_count >= MAX_REDIRECTS {
-+                return Err(UpdateFailure::new(
-+                    "too_many_redirects",
-+                    "exceeded redirect limit",
-+                ));
-+            }
-+            redirect_count += 1;
-+            let next = url
-+                .join(location)
-+                .map_err(|e| UpdateFailure::new("invalid_redirect", e.to_string()))?;
-+            if !matches!(next.scheme(), "https" | "http") {
-+                return Err(UpdateFailure::new(
-+                    "invalid_redirect",
-+                    "unsupported redirect scheme",
-+                ));
-+            }
-+            if next.origin() != url.origin() {
-+                headers.remove(http::header::AUTHORIZATION);
-+                headers.remove(http::header::COOKIE);
-+            }
-+            url = next;
-+            continue;
-+        }
-+        return Ok(reply);
-+    }
-+}
-+
-+fn is_valid_sha256_hex(hex: &str) -> bool {
-+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-+}
-+
-+fn sha256_hex(bytes: &[u8]) -> String {
-+    let digest = Sha256::digest(bytes);
-+    let mut hex = String::with_capacity(64);
-+    for byte in digest {
-+        use std::fmt::Write as _;
-+        let _ = write!(hex, "{byte:02x}");
-+    }
-+    hex
-+}
-+
-+pub(crate) fn parse_sha256sums_for_asset(text: &str, asset_name: &str) -> Option<String> {
-+    for line in text.lines() {
-+        let trimmed = line.trim();
-+        if trimmed.is_empty() || trimmed.starts_with('#') {
-+            continue;
-+        }
-+        let mut parts = trimmed.splitn(2, char::is_whitespace);
-+        let Some(hex) = parts.next() else { continue };
-+        let Some(rest) = parts.next() else { continue };
-+        if !is_valid_sha256_hex(hex) {
-+            continue;
-+        }
-+        let candidate = rest.trim_start().trim_start_matches('*').trim();
-+        let file_name = Path::new(candidate)
-+            .file_name()
-+            .and_then(|n| n.to_str())
-+            .unwrap_or(candidate);
-+        if candidate == asset_name || file_name == asset_name {
-+            return Some(hex.to_ascii_lowercase());
-+        }
-+    }
-+    None
-+}
-+
-+#[derive(Debug, PartialEq, Eq)]
-+struct ParsedVersion {
-+    core: [u64; 3],
-+    prerelease: Vec<String>,
-+    is_post_tag_dev: bool,
-+}
-+
-+fn parse_version(raw: &str) -> Option<ParsedVersion> {
-+    let trimmed = raw.trim();
-+    let trimmed = trimmed
-+        .strip_prefix('v')
-+        .or_else(|| trimmed.strip_prefix('V'))
-+        .unwrap_or(trimmed);
-+    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
-+    let (core_str, suffix) = match no_build.split_once('-') {
-+        Some((core, rest)) => (core, Some(rest)),
-+        None => (no_build, None),
-+    };
-+    let mut nums = core_str.split('.');
-+    let major = nums.next()?.parse::<u64>().ok()?;
-+    let minor = nums.next().unwrap_or("0").parse::<u64>().ok()?;
-+    let patch = nums.next().unwrap_or("0").parse::<u64>().ok()?;
-+    if nums.next().is_some() {
-+        return None;
-+    }
-+
-+    let mut is_post_tag_dev = false;
-+    let mut prerelease = Vec::new();
-+    if let Some(rest) = suffix {
-+        if is_git_describe_suffix(rest) {
-+            is_post_tag_dev = true;
-+        } else if !rest.is_empty() {
-+            prerelease = rest.split('.').map(str::to_string).collect();
-+        }
-+    }
-+    Some(ParsedVersion {
-+        core: [major, minor, patch],
-+        prerelease,
-+        is_post_tag_dev,
-+    })
-+}
-+
-+fn is_git_describe_suffix(suffix: &str) -> bool {
-+    let mut parts = suffix.split('-');
-+    let Some(commits) = parts.next() else { return false };
-+    let Some(hash_part) = parts.next() else { return false };
-+    let third = parts.next();
-+    if let Some(extra) = third
-+        && extra != "dirty"
-+    {
-+        return false;
-+    }
-+    if parts.next().is_some() {
-+        return false;
-+    }
-+    !commits.is_empty()
-+        && commits.bytes().all(|b| b.is_ascii_digit())
-+        && hash_part
-+            .strip_prefix('g')
-+            .is_some_and(|hex| hex.len() >= 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-+}
-+
-+fn compare_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
-+    use std::cmp::Ordering;
-+    match (a.is_empty(), b.is_empty()) {
-+        (true, true) => Ordering::Equal,
-+        (true, false) => Ordering::Greater,
-+        (false, true) => Ordering::Less,
-+        (false, false) => {
-+            for (pa, pb) in a.iter().zip(b.iter()) {
-+                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
-+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
-+                    (Ok(_), Err(_)) => Ordering::Less,
-+                    (Err(_), Ok(_)) => Ordering::Greater,
-+                    (Err(_), Err(_)) => pa.cmp(pb),
-+                };
-+                if ord != Ordering::Equal {
-+                    return ord;
-+                }
-+            }
-+            a.len().cmp(&b.len())
-+        }
-+    }
-+}
-+
-+pub(crate) fn version_is_newer(current: &str, latest: &str) -> bool {
-+    if current.trim() == latest.trim() {
-+        return false;
-+    }
-+    let (Some(cur), Some(lat)) = (parse_version(current), parse_version(latest)) else {
-+        return false;
-+    };
-+    if lat.core != cur.core {
-+        return lat.core > cur.core;
-+    }
-+    if cur.is_post_tag_dev && lat.prerelease.is_empty() && !lat.is_post_tag_dev {
-+        // Post-tag git describe build (e.g. v1.0.5-3-gabc) already includes tag v1.0.5.
-+        return false;
-+    }
-+    compare_prerelease(&lat.prerelease, &cur.prerelease) == std::cmp::Ordering::Greater
-+}
-+
-+fn validate_elf_binary(
-+    bytes: &[u8],
-+    expected_machine: Option<u16>,
-+) -> Result<(), UpdateFailure> {
-+    if bytes.len() < 64
-+        || &bytes[0..4] != ELF_MAGIC
-+        || bytes[4] != ELF_CLASS_64
-+        || bytes[5] != ELF_DATA_LSB
-+    {
-+        return Err(UpdateFailure::new(
-+            "invalid_binary",
-+            "downloaded file is not a valid 64-bit little-endian ELF executable",
-+        ));
-+    }
-+    if let Some(expected) = expected_machine {
-+        let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
-+        if machine != expected {
-+            return Err(UpdateFailure::new(
-+                "invalid_binary",
-+                format!("unexpected ELF machine architecture: 0x{machine:04x}"),
-+            ));
-+        }
-+    }
-+    Ok(())
-+}
-+
-+fn resolve_current_executable_path() -> Option<PathBuf> {
-+    let exe = std::env::current_exe().ok()?;
-+    let text = exe.to_string_lossy();
-+    let cleaned = text
-+        .strip_suffix(" (deleted)")
-+        .map(PathBuf::from)
-+        .unwrap_or(exe);
-+    cleaned.is_absolute().then_some(cleaned)
-+}
-+
-+fn dir_is_writable(dir: &Path) -> bool {
-+    use std::ffi::CString;
-+    use std::os::unix::ffi::OsStrExt as _;
-+    let Ok(cstr) = CString::new(dir.as_os_str().as_bytes()) else {
-+        return false;
-+    };
-+    // SAFETY: NUL-terminated path passed to POSIX access(2).
-+    unsafe { libc::access(cstr.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
-+}
-+
-+fn stage_path_for(exe_path: &Path) -> Result<PathBuf, ApiError> {
-+    let parent = exe_path.parent().ok_or_else(|| {
-+        UpdateFailure::new("install_failed", "executable has no parent directory").into_api_error()
-+    })?;
-+    let name = exe_path
-+        .file_name()
-+        .and_then(|n| n.to_str())
-+        .unwrap_or("honk");
-+    Ok(parent.join(format!(".{name}.update.{}", std::process::id())))
-+}
-+
-+fn write_staged_executable(staged: &Path, bytes: &[u8]) -> Result<(), UpdateFailure> {
-+    use std::os::unix::fs::OpenOptionsExt as _;
-+    let mut file = OpenOptions::new()
-+        .write(true)
-+        .create(true)
-+        .truncate(true)
-+        .mode(0o755)
-+        .open(staged)
-+        .map_err(|error| {
-+            UpdateFailure::new(
-+                "install_failed",
-+                format!("create staged binary {} failed: {error}", staged.display()),
-+            )
-+        })?;
-+    file.write_all(bytes).map_err(|error| {
-+        UpdateFailure::new(
-+            "install_failed",
-+            format!("write staged binary failed: {error}"),
-+        )
-+    })?;
-+    file.sync_all().map_err(|error| {
-+        UpdateFailure::new(
-+            "install_failed",
-+            format!("fsync staged binary failed: {error}"),
-+        )
-+    })?;
-+    Ok(())
-+}
-+
-+fn verify_staged_binary(staged: &Path) -> Result<(), UpdateFailure> {
-+    let output = std::process::Command::new(staged)
-+        .arg("--version")
-+        .output()
-+        .map_err(|error| {
-+            UpdateFailure::new(
-+                "self_check_failed",
-+                format!("staged --version exec failed: {error}"),
-+            )
-+        })?;
-+    if !output.status.success() {
-+        return Err(UpdateFailure::new(
-+            "self_check_failed",
-+            format!("staged --version exited with {}", output.status),
-+        ));
-+    }
-+    Ok(())
-+}
-+
-+fn preserve_owner_if_root(existing: &Path, staged: &Path) {
-+    use std::os::unix::fs::MetadataExt as _;
-+    // SAFETY: geteuid has no preconditions.
-+    if unsafe { libc::geteuid() } != 0 {
-+        return;
-+    }
-+    let Ok(meta) = std::fs::metadata(existing) else {
-+        return;
-+    };
-+    let Ok(cstr) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
-+        staged.as_os_str(),
-+    )) else {
-+        return;
-+    };
-+    // SAFETY: NUL-terminated path passed to chown(2).
-+    unsafe {
-+        libc::chown(cstr.as_ptr(), meta.uid(), meta.gid());
-+    }
-+}
-+
-+fn sync_parent_dir(exe_path: &Path) {
-+    if let Some(parent) = exe_path.parent()
-+        && let Ok(dir) = std::fs::File::open(parent)
-+    {
-+        let _ = dir.sync_all();
-+    }
-+}
-+
-+fn open_max_fd_limit() -> libc::c_int {
-+    let mut rlim = libc::rlimit {
-+        rlim_cur: 0,
-+        rlim_max: 0,
-+    };
-+    // SAFETY: rlim points to valid rlimit storage.
-+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) };
-+    if rc == 0 && rlim.rlim_cur > 0 {
-+        rlim.rlim_cur.min(65536) as libc::c_int
-+    } else {
-+        4096
-+    }
-+}
-+
-+fn resolve_run_dir(exe_path: &Path) -> Option<PathBuf> {
-+    if let Some(env_run) = std::env::var_os("HONK_RUN_DIR").filter(|v| !v.is_empty()) {
-+        return Some(PathBuf::from(env_run));
-+    }
-+    exe_path
-+        .parent()
-+        .and_then(Path::parent)
-+        .map(|box_dir| box_dir.join("run"))
-+        .filter(|run| run.is_dir())
-+}
-+
-+fn restart_self(exe_path: &Path) -> anyhow::Result<()> {
-+    let in_systemd = std::env::var_os("INVOCATION_ID").is_some_and(|v| !v.is_empty())
-+        && std::env::var_os("HONK_RUN_DIR").is_none_or(|v| v.is_empty());
-+    if in_systemd {
-+        tracing::info!("core updated; sending SIGTERM for systemd restart");
-+        // SAFETY: sending SIGTERM to self triggers clean shutdown.
-+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-+        return Ok(());
-+    }
-+
-+    let args: Vec<std::ffi::OsString> = crate::startup_args()
-+        .map(|slice| slice.to_vec())
-+        .unwrap_or_else(|| std::env::args_os().skip(1).collect());
-+    let run_dir = resolve_run_dir(exe_path);
-+    let log_name = format!(
-+        "{}.log",
-+        exe_path
-+            .file_name()
-+            .and_then(|n| n.to_str())
-+            .unwrap_or("honk")
-+    );
-+    let log_stdio = run_dir
-+        .as_ref()
-+        .map(|dir| dir.join(&log_name))
-+        .filter(|path| path.is_file())
-+        .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
-+
-+    let mut cmd = std::process::Command::new(exe_path);
-+    cmd.args(&args).stdin(std::process::Stdio::null());
-+    if let Some(log_file) = log_stdio {
-+        let stderr_file = log_file.try_clone()?;
-+        cmd.stdout(std::process::Stdio::from(log_file))
-+            .stderr(std::process::Stdio::from(stderr_file));
-+    } else {
-+        cmd.stdout(std::process::Stdio::null())
-+            .stderr(std::process::Stdio::null());
-+    }
-+
-+    let max_fd = open_max_fd_limit();
-+    // SAFETY: pre_exec calls only async-signal-safe syscalls (setsid, syscall(close_range), close).
-+    unsafe {
-+        use std::os::unix::process::CommandExt as _;
-+        cmd.pre_exec(move || {
-+            let _ = libc::setsid();
-+            #[cfg(target_os = "linux")]
-+            let closed = libc::syscall(libc::SYS_close_range, 3usize, libc::c_uint::MAX as usize, 0usize);
-+            #[cfg(not(target_os = "linux"))]
-+            let closed = -1;
-+            if closed != 0 {
-+                for fd in 3..max_fd {
-+                    libc::close(fd);
-+                }
-+            }
-+            Ok(())
-+        });
-+    }
-+
-+    let child = cmd.spawn()?;
-+    if let Some(dir) = run_dir {
-+        let box_pid = dir.join("box.pid");
-+        if box_pid.is_file() {
-+            let tmp_pid = dir.join(".box.pid.update.tmp");
-+            if std::fs::write(&tmp_pid, child.id().to_string()).is_ok() {
-+                let _ = std::fs::rename(&tmp_pid, &box_pid);
-+            }
-+        }
-+    }
-+    tracing::info!(
-+        child_pid = child.id(),
-+        path = %exe_path.display(),
-+        "spawned updated honk-core successor; draining current instance"
-+    );
-+    // SAFETY: sending SIGTERM to self triggers clean shutdown and lock release.
-+    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-+    Ok(())
-+}
-+
-+#[cfg(test)]
-+mod tests;
-diff --git a/crates/honk-core/src/native_api/core_update/tests.rs b/crates/honk-core/src/native_api/core_update/tests.rs
-new file mode 100644
-index 0000000..3f8698f
---- /dev/null
-+++ b/crates/honk-core/src/native_api/core_update/tests.rs
-@@ -0,0 +1,435 @@
-+use std::net::SocketAddr;
-+use std::sync::Arc;
-+
-+use axum::body::Body;
-+use axum::http::{Method, Request, StatusCode};
-+use serde_json::{Value, json};
-+use tokio::io::{AsyncReadExt, AsyncWriteExt};
-+use tokio::net::TcpListener;
-+use tower::ServiceExt as _;
-+
-+use super::*;
-+use crate::control::ControlPlane;
-+use crate::ebpf::mock::MockEbpfBackend;
-+
-+#[test]
-+fn version_comparison_handles_semver_prereleases_and_git_describe() {
-+    assert!(version_is_newer("v1.0.5", "v1.0.6"));
-+    assert!(version_is_newer("1.0.5", "v1.0.10"));
-+    assert!(version_is_newer("v1.0.6-rc.1", "v1.0.6"));
-+    assert!(version_is_newer("v1.0.6-alpha.1", "v1.0.6-beta.1"));
-+    assert!(version_is_newer("v1.0.5-3-gabcdef", "v1.0.6"));
-+
-+    assert!(!version_is_newer("v1.0.6", "v1.0.6"));
-+    assert!(!version_is_newer("v1.0.6", "v1.0.5"));
-+    assert!(!version_is_newer("v1.0.6", "v1.0.6-rc.1"));
-+    assert!(!version_is_newer("v1.0.5-3-gabcdef", "v1.0.5"));
-+    assert!(!version_is_newer("v1.0.5-3-gabcdef-dirty", "v1.0.5"));
-+    assert!(!version_is_newer("v1.0.5", "not-a-version"));
-+}
-+
-+#[test]
-+fn sha256sums_parser_handles_standard_binary_and_path_entries() {
-+    let digest = "25b98ff911a1f686e9316be70cd27fea397ad570a245b3b514f8576669130bd5";
-+    let body = format!(
-+        "# comment\n\
-+         880f17141e87192dbed165a871335a848e99ffe29e01e7c40d93c7d6525277c1  other.tar.gz\n\
-+         {} *dist/honk-android-arm64\n",
-+        digest.to_ascii_uppercase()
-+    );
-+    assert_eq!(
-+        parse_sha256sums_for_asset(&body, "honk-android-arm64").as_deref(),
-+        Some(digest)
-+    );
-+    assert_eq!(parse_sha256sums_for_asset(&body, "missing"), None);
-+    assert_eq!(
-+        parse_sha256sums_for_asset("short  honk-android-arm64\n", "honk-android-arm64"),
-+        None
-+    );
-+}
-+
-+#[test]
-+fn elf_validator_checks_magic_class_endianness_and_machine() {
-+    let mut elf = vec![0u8; 64];
-+    elf[0..4].copy_from_slice(ELF_MAGIC);
-+    elf[4] = ELF_CLASS_64;
-+    elf[5] = ELF_DATA_LSB;
-+    elf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
-+
-+    assert!(validate_elf_binary(&elf, Some(EM_AARCH64)).is_ok());
-+    assert!(validate_elf_binary(&elf, None).is_ok());
-+
-+    let mut x86_elf = elf.clone();
-+    x86_elf[18..20].copy_from_slice(&0x003eu16.to_le_bytes());
-+    assert!(validate_elf_binary(&x86_elf, Some(EM_AARCH64)).is_err());
-+
-+    let mut elf32 = elf.clone();
-+    elf32[4] = 1;
-+    assert!(validate_elf_binary(&elf32, None).is_err());
-+    assert!(validate_elf_binary(b"not an elf", None).is_err());
-+}
-+
-+#[test]
-+fn extracts_release_tag_from_github_redirect_url() {
-+    assert_eq!(
-+        extract_tag_from_release_url(
-+            "https://github.com/Wcoom/honk-android/releases/tag/v1.0.6"
-+        )
-+        .as_deref(),
-+        Some("v1.0.6")
-+    );
-+    assert_eq!(
-+        extract_tag_from_release_url(
-+            "https://github.com/Wcoom/honk-android/releases/tag/v1.0.6/?foo=1#top"
-+        )
-+        .as_deref(),
-+        Some("v1.0.6")
-+    );
-+    assert_eq!(
-+        extract_tag_from_release_url("https://github.com/Wcoom/honk-android/releases"),
-+        None
-+    );
-+}
-+
-+fn minimal_valid_arm64_elf(marker: &[u8]) -> Vec<u8> {
-+    let mut bytes = vec![0u8; 64 + marker.len()];
-+    bytes[0..4].copy_from_slice(ELF_MAGIC);
-+    bytes[4] = ELF_CLASS_64;
-+    bytes[5] = ELF_DATA_LSB;
-+    bytes[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
-+    bytes[64..].copy_from_slice(marker);
-+    bytes
-+}
-+
-+async fn spawn_mock_http_server<F>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
-+where
-+    F: Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
-+{
-+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-+    let addr = listener.local_addr().unwrap();
-+    let handler = Arc::new(handler);
-+    let handle = tokio::spawn(async move {
-+        while let Ok((mut stream, _)) = listener.accept().await {
-+            let handler = Arc::clone(&handler);
-+            tokio::spawn(async move {
-+                let mut buf = [0u8; 4096];
-+                let n = stream.read(&mut buf).await.unwrap_or(0);
-+                let req = String::from_utf8_lossy(&buf[..n]);
-+                let target = req
-+                    .lines()
-+                    .next()
-+                    .and_then(|line| line.split_whitespace().nth(1))
-+                    .unwrap_or("/");
-+                let (status, headers, body) = handler(target);
-+                let reason = match status {
-+                    200 => "OK",
-+                    302 => "Found",
-+                    403 => "Forbidden",
-+                    404 => "Not Found",
-+                    _ => "Status",
-+                };
-+                let mut head = format!(
-+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
-+                    body.len()
-+                );
-+                for (k, v) in headers {
-+                    head.push_str(&format!("{k}: {v}\r\n"));
-+                }
-+                head.push_str("\r\n");
-+                let _ = stream.write_all(head.as_bytes()).await;
-+                let _ = stream.write_all(&body).await;
-+                let _ = stream.shutdown().await;
-+            });
-+        }
-+    });
-+    (addr, handle)
-+}
-+
-+async fn test_state_with_update_config(
-+    config: CoreUpdateConfig,
-+    secret: &str,
-+) -> (ControlPlane, Arc<NativeState>, tempfile::TempDir) {
-+    let mut cfg = honk_config::Config::default();
-+    cfg.experimental.native_api.enabled = true;
-+    cfg.experimental.native_api.secret = secret.to_owned();
-+    cfg.experimental.native_api.allow_anonymous_loopback = secret.is_empty();
-+    let dir = tempfile::tempdir().unwrap();
-+    cfg.global.data_dir = dir.path().to_string_lossy().into_owned();
-+
-+    let router = crate::routing::Router::from_config(&cfg.routing).unwrap();
-+    let proxy_registry = Arc::new(crate::proxy::ProxyRegistry::default());
-+    let dns_router = Arc::new(crate::dns::routing::DnsRouter::new(&cfg.dns.routing).unwrap());
-+    let dns_upstream_pool = Arc::new(
-+        crate::dns::upstream_pool::UpstreamPool::new(&cfg.dns.upstream, Arc::clone(&dns_router))
-+            .unwrap(),
-+    );
-+    let dns_cache = Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(64)));
-+    let dns_forwarder = Arc::new(crate::dns::forwarder::DnsForwarder::new(
-+        dns_upstream_pool.clone(),
-+        dns_cache,
-+        dns_router,
-+    ));
-+    let mut control = ControlPlane::new_with_upstream_pool(
-+        cfg,
-+        Box::new(MockEbpfBackend::new()),
-+        router,
-+        proxy_registry,
-+        dns_forwarder,
-+        dns_upstream_pool,
-+    )
-+    .unwrap();
-+    let state = Arc::new(
-+        NativeState::with_core_update_for_test(
-+            &mut control,
-+            "127.0.0.1:9527".parse().unwrap(),
-+            CoreUpdateService::with_config(config),
-+        )
-+        .await
-+        .unwrap(),
-+    );
-+    (control, state, dir)
-+}
-+
-+#[tokio::test]
-+async fn get_refresh_queries_api_and_caches_result() {
-+    let binary = minimal_valid_arm64_elf(b"honk-v99");
-+    let digest = sha256_hex(&binary);
-+    let digest_clone = digest.clone();
-+    let (addr, server) = spawn_mock_http_server(move |path| match path {
-+        "/releases/latest" => {
-+            let body = json!({
-+                "tag_name": "v99.0.0",
-+                "html_url": "https://example.invalid/releases/tag/v99.0.0",
-+                "published_at": "2026-11-24T01:00:00Z",
-+                "body": "Release highlights",
-+                "assets": [{
-+                    "name": "honk-android-arm64",
-+                    "size": binary.len(),
-+                    "digest": format!("sha256:{digest_clone}"),
-+                    "browser_download_url": "http://127.0.0.1:1/unused"
-+                }]
-+            })
-+            .to_string();
-+            (
-+                200,
-+                vec![("Content-Type".into(), "application/json".into())],
-+                body.into_bytes(),
-+            )
-+        }
-+        "/download/v99.0.0/SHA256SUMS.txt" => (404, vec![], b"missing".to_vec()),
-+        _ => (404, vec![], b"not found".to_vec()),
-+    })
-+    .await;
-+
-+    let target_dir = tempfile::tempdir().unwrap();
-+    let target_bin = target_dir.path().join("honk");
-+    std::fs::write(&target_bin, b"old-binary").unwrap();
-+
-+    let (_control, state, _data_dir) = test_state_with_update_config(
-+        CoreUpdateConfig {
-+            api_latest_url: format!("http://{addr}/releases/latest"),
-+            web_latest_url: format!("http://{addr}/web/latest"),
-+            download_base_url: format!("http://{addr}/download"),
-+            expected_elf_machine: Some(EM_AARCH64),
-+            verify_exec: false,
-+            skip_restart: true,
-+            target_path_override: Some(target_bin),
-+            ..CoreUpdateConfig::default()
-+        },
-+        "secret-token",
-+    )
-+    .await;
-+
-+    let app = crate::native_api::router(Arc::clone(&state));
-+    let unrefreshed = app
-+        .clone()
-+        .oneshot(
-+            Request::builder()
-+                .method(Method::GET)
-+                .uri("/api/v1/x-honk/core/update")
-+                .header("Host", "127.0.0.1:9527")
-+                .header("Authorization", "Bearer secret-token")
-+                .body(Body::empty())
-+                .unwrap(),
-+        )
-+        .await
-+        .unwrap();
-+    assert_eq!(unrefreshed.status(), StatusCode::OK);
-+    let body: Value = serde_json::from_slice(
-+        &axum::body::to_bytes(unrefreshed.into_body(), 16384)
-+            .await
-+            .unwrap(),
-+    )
-+    .unwrap();
-+    assert_eq!(body["current_version"], crate::VERSION);
-+    assert_eq!(body["can_apply"], true);
-+    assert_eq!(body["latest_version"], Value::Null);
-+    assert_eq!(body["has_update"], false);
-+
-+    let refreshed = app
-+        .clone()
-+        .oneshot(
-+            Request::builder()
-+                .method(Method::GET)
-+                .uri("/api/v1/x-honk/core/update?refresh=1")
-+                .header("Host", "127.0.0.1:9527")
-+                .header("Authorization", "Bearer secret-token")
-+                .body(Body::empty())
-+                .unwrap(),
-+        )
-+        .await
-+        .unwrap();
-+    assert_eq!(refreshed.status(), StatusCode::OK);
-+    let body: Value = serde_json::from_slice(
-+        &axum::body::to_bytes(refreshed.into_body(), 16384)
-+            .await
-+            .unwrap(),
-+    )
-+    .unwrap();
-+    assert_eq!(body["latest_version"], "v99.0.0");
-+    assert_eq!(body["has_update"], true);
-+    assert_eq!(body["source"], "github_api");
-+    assert_eq!(body["asset_sha256"], digest);
-+
-+    server.abort();
-+}
-+
-+#[tokio::test]
-+async fn apply_falls_back_to_web_redirect_verifies_sha256_and_replaces_binary() {
-+    let new_binary = minimal_valid_arm64_elf(b"new-v99-payload");
-+    let digest = sha256_hex(&new_binary);
-+    let sums = format!("{digest}  honk-android-arm64\n");
-+    let (addr, server) = spawn_mock_http_server(move |path| match path {
-+        "/api/latest" => (403, vec![], b"rate limit exceeded".to_vec()),
-+        "/web/latest" => (
-+            302,
-+            vec![(
-+                "Location".into(),
-+                "/Wcoom/honk-android/releases/tag/v99.1.0".into(),
-+            )],
-+            vec![],
-+        ),
-+        "/download/v99.1.0/SHA256SUMS.txt" => (200, vec![], sums.as_bytes().to_vec()),
-+        "/download/v99.1.0/honk-android-arm64" => (
-+            302,
-+            vec![("Location".into(), "/cdn/honk-v99.bin".into())],
-+            vec![],
-+        ),
-+        "/cdn/honk-v99.bin" => (200, vec![], new_binary.clone()),
-+        _ => (404, vec![], b"not found".to_vec()),
-+    })
-+    .await;
-+
-+    let target_dir = tempfile::tempdir().unwrap();
-+    let target_bin = target_dir.path().join("honk");
-+    std::fs::write(&target_bin, b"old-honk").unwrap();
-+
-+    let (_control, state, _data_dir) = test_state_with_update_config(
-+        CoreUpdateConfig {
-+            api_latest_url: format!("http://{addr}/api/latest"),
-+            web_latest_url: format!("http://{addr}/web/latest"),
-+            download_base_url: format!("http://{addr}/download"),
-+            expected_elf_machine: Some(EM_AARCH64),
-+            verify_exec: false,
-+            skip_restart: true,
-+            target_path_override: Some(target_bin.clone()),
-+            ..CoreUpdateConfig::default()
-+        },
-+        "",
-+    )
-+    .await;
-+
-+    let app = crate::native_api::router(Arc::clone(&state));
-+    let response = app
-+        .oneshot(
-+            Request::builder()
-+                .method(Method::POST)
-+                .uri("/api/v1/x-honk/core/update")
-+                .header("Host", "127.0.0.1:9527")
-+                .body(Body::empty())
-+                .unwrap(),
-+        )
-+        .await
-+        .unwrap();
-+    assert_eq!(response.status(), StatusCode::OK);
-+    let body: Value = serde_json::from_slice(
-+        &axum::body::to_bytes(response.into_body(), 16384)
-+            .await
-+            .unwrap(),
-+    )
-+    .unwrap();
-+    assert_eq!(body["status"], "updated");
-+    assert_eq!(body["installed_version"], "v99.1.0");
-+    assert_eq!(body["sha256"], digest);
-+    assert_eq!(
-+        sha256_hex(&std::fs::read(&target_bin).unwrap()),
-+        digest
-+    );
-+
-+    server.abort();
-+}
-+
-+#[tokio::test]
-+async fn apply_rejects_checksum_mismatch_without_touching_binary() {
-+    let new_binary = minimal_valid_arm64_elf(b"corrupted-payload");
-+    let wrong_digest = "0".repeat(64);
-+    let sums = format!("{wrong_digest}  honk-android-arm64\n");
-+    let (addr, server) = spawn_mock_http_server(move |path| match path {
-+        "/api/latest" => (403, vec![], b"rate limit".to_vec()),
-+        "/web/latest" => (
-+            302,
-+            vec![(
-+                "Location".into(),
-+                "/Wcoom/honk-android/releases/tag/v99.2.0".into(),
-+            )],
-+            vec![],
-+        ),
-+        "/download/v99.2.0/SHA256SUMS.txt" => (200, vec![], sums.as_bytes().to_vec()),
-+        "/download/v99.2.0/honk-android-arm64" => (200, vec![], new_binary.clone()),
-+        _ => (404, vec![], vec![]),
-+    })
-+    .await;
-+
-+    let target_dir = tempfile::tempdir().unwrap();
-+    let target_bin = target_dir.path().join("honk");
-+    std::fs::write(&target_bin, b"intact-original").unwrap();
-+
-+    let (_control, state, _data_dir) = test_state_with_update_config(
-+        CoreUpdateConfig {
-+            api_latest_url: format!("http://{addr}/api/latest"),
-+            web_latest_url: format!("http://{addr}/web/latest"),
-+            download_base_url: format!("http://{addr}/download"),
-+            expected_elf_machine: Some(EM_AARCH64),
-+            verify_exec: false,
-+            skip_restart: true,
-+            target_path_override: Some(target_bin.clone()),
-+            ..CoreUpdateConfig::default()
-+        },
-+        "",
-+    )
-+    .await;
-+
-+    let app = crate::native_api::router(Arc::clone(&state));
-+    let response = app
-+        .oneshot(
-+            Request::builder()
-+                .method(Method::POST)
-+                .uri("/api/v1/x-honk/core/update")
-+                .header("Host", "127.0.0.1:9527")
-+                .body(Body::empty())
-+                .unwrap(),
-+        )
-+        .await
-+        .unwrap();
-+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-+    let body: Value = serde_json::from_slice(
-+        &axum::body::to_bytes(response.into_body(), 16384)
-+            .await
-+            .unwrap(),
-+    )
-+    .unwrap();
-+    assert_eq!(body["error"]["details"]["stage"], "checksum_mismatch");
-+    assert_eq!(std::fs::read(&target_bin).unwrap(), b"intact-original");
-+
-+    server.abort();
-+}
 diff --git a/crates/honk-core/src/native_api/handlers.rs b/crates/honk-core/src/native_api/handlers.rs
 index 38f2181..9636b07 100644
 --- a/crates/honk-core/src/native_api/handlers.rs
@@ -5219,7 +3955,7 @@ index 61379e6..23a3856 100644
      redirect_entry.ifindex = unsafe { (*raw_skb(ctx)).ifindex };
      redirect_entry.from_wan = from_wan;
 diff --git a/crates/honk-ebpf/src/contrack.rs b/crates/honk-ebpf/src/contrack.rs
-index 8d7680c..156808f 100644
+index 8d7680c..4656317 100644
 --- a/crates/honk-ebpf/src/contrack.rs
 +++ b/crates/honk-ebpf/src/contrack.rs
 @@ -15,7 +15,6 @@ use crate::{
@@ -5248,7 +3984,40 @@ index 8d7680c..156808f 100644
      dst.dst_ip = key.src_ip;
      dst.src_ip = key.dst_ip;
      dst.dst_port = key.src_port;
-@@ -252,7 +251,23 @@ fn conntrack_output() -> Option<*mut ConnState> {
+@@ -214,6 +213,32 @@ pub fn tuple_unavailable(key: &TuplesKey) -> bool {
+     available_tuple_lifecycle(key, None).is_err()
+ }
+ 
++/// [honk-android] WAN-egress non-TCP availability check: preserves fail-closed
++/// refusal for retiring, Preparing, Aborted, and expired proxy tuples, while
++/// letting expired native-direct offload entries fall through to UDP routing so
++/// long-lived `direct(must)` QUIC/UDP sockets are not blackholed for up to 60s
++/// while waiting for janitor cleanup.
++#[inline(always)]
++pub fn wan_egress_non_tcp_unavailable(key: &TuplesKey) -> bool {
++    if tuple_retiring(key) {
++        return true;
++    }
++    let Some(state) = crate::flow::conn_lifecycle(key) else {
++        return false;
++    };
++    let now = unsafe { bpf_ktime_get_ns() };
++    let expired = state.state == UdpDecisionState::Aborted as u8
++        || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS;
++    if expired {
++        send_flow_expired(key, state.incarnation);
++        if state.is_offload && state.state == UdpDecisionState::None as u8 {
++            return false;
++        }
++        return true;
++    }
++    key.l4proto == crate::transport::IPPROTO_UDP && state.state == UdpDecisionState::Preparing as u8
++}
++
+ #[inline(always)]
+ pub(crate) fn available_tuple_lifecycle(
+     key: &TuplesKey,
+@@ -252,7 +277,23 @@ fn conntrack_output() -> Option<*mut ConnState> {
      // Keep array keys on stack, away from overridable zero-valued globals.
      let mut zero = 0u32;
      unsafe { core::ptr::write_volatile(&mut zero, 0) };
@@ -5322,7 +4091,7 @@ index 53a5f76..25e93a4 100644
      };
      if handoff.incarnation != incarnation
 diff --git a/crates/honk-ebpf/src/contrack/udp.rs b/crates/honk-ebpf/src/contrack/udp.rs
-index 8ce1cf8..63e9c90 100644
+index 8ce1cf8..cac13aa 100644
 --- a/crates/honk-ebpf/src/contrack/udp.rs
 +++ b/crates/honk-ebpf/src/contrack/udp.rs
 @@ -32,16 +32,62 @@ pub fn claim_udp_preparing(key: &TuplesKey, mac: &[u8; 6]) -> Option<u64> {
@@ -5401,13 +4170,17 @@ index 8ce1cf8..63e9c90 100644
      conn.state = state as u8;
      conn.decision_token = decision_token;
      conn.incarnation = incarnation;
-@@ -292,13 +338,13 @@ fn __mark_udp_seen(
+@@ -292,13 +338,17 @@ fn __mark_udp_seen(
      let Some(output) = conntrack_output() else {
          return core::ptr::null_mut();
      };
 -    let mac = if args.has_mac() { args.mac } else { [0; 6] };
 -    let Some(incarnation) = claim_udp_preparing(key, &mac) else {
-+    let mac = if args.has_mac() { Some(&args.mac) } else { None };
++    let mac = if args.has_mac() {
++        Some(&args.mac)
++    } else {
++        None
++    };
 +    let Some(incarnation) = claim_udp_preparing_in(key, mac, output) else {
          return core::ptr::null_mut();
      };
@@ -5418,15 +4191,30 @@ index 8ce1cf8..63e9c90 100644
      let new_state = unsafe { &mut *output };
      new_state.is_wan_ingress_direction = (is_wan_ingress_direction != 0) as u8;
      new_state.state = UdpDecisionState::None as u8;
+@@ -388,7 +438,14 @@ pub fn observe_reverse_udp(key: &TuplesKey) {
+ #[inline(always)]
+ pub fn reverse_udp_available(key: &TuplesKey, learn: bool) -> bool {
+     match lookup_udp_available(key) {
+-        Err(()) => false,
++        Err(()) => {
++            // [honk-android] An expired native-direct offload entry has zero
++            // userspace proxy/handoff state; allow its replies through while
++            // janitor retires the stale map slot instead of dropping packets.
++            !tuple_retiring(key)
++                && crate::flow::conn_lifecycle(key)
++                    .is_some_and(|lc| lc.is_offload && lc.state == UdpDecisionState::None as u8)
++        }
+         Ok(Some(_)) => true,
+         Ok(None) => {
+             if learn {
 diff --git a/crates/honk-ebpf/src/egress.rs b/crates/honk-ebpf/src/egress.rs
-index fcd9b3d..f8c51b3 100644
+index fcd9b3d..be2336f 100644
 --- a/crates/honk-ebpf/src/egress.rs
 +++ b/crates/honk-ebpf/src/egress.rs
-@@ -215,6 +215,89 @@ pub fn do_tproxy_lan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -215,6 +215,85 @@ pub fn do_tproxy_lan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      Ok(TC_ACT_UNSPEC)
  }
  
-+
 +/// [honk-android] 把 handoff 条目写成"全新快照"，全程逐字段 volatile 直写。
 +///
 +/// 为什么不用 `write_bytes` / 结构体整体赋值：
@@ -5472,10 +4260,7 @@ index fcd9b3d..f8c51b3 100644
 +        core::ptr::write_volatile(pad_ptr, 0u8);
 +        core::ptr::write_volatile(pad_ptr.add(1), 0u8);
 +        core::ptr::write_volatile(pad_ptr.add(2), 0u8);
-+        core::ptr::write_volatile(
-+            core::ptr::addr_of_mut!((*r).decision_token),
-+            decision_token,
-+        );
++        core::ptr::write_volatile(core::ptr::addr_of_mut!((*r).decision_token), decision_token);
 +        // [u8;6] / [u8;16]：展开成定长 store，不调 memcpy
 +        let mac_ptr = core::ptr::addr_of_mut!((*r).mac) as *mut u8;
 +        for i in 0..6 {
@@ -5512,7 +4297,7 @@ index fcd9b3d..f8c51b3 100644
  /// WAN egress TCP handler: route new connections and cache the decision;
  /// for established flows, reuse the cached routing.
  #[inline(always)]
-@@ -239,7 +322,7 @@ fn do_tproxy_wan_egress_tcp(
+@@ -239,7 +318,7 @@ fn do_tproxy_wan_egress_tcp(
      let mut handoff_pname: Option<&[u8; TASK_COMM_LEN]> = None;
      let mut handoff_pid: u32 = 0;
  
@@ -5521,7 +4306,20 @@ index fcd9b3d..f8c51b3 100644
  
      if fresh_publication {
          let proto = ctx.skb.protocol() as u16;
-@@ -438,22 +521,29 @@ fn do_tproxy_wan_egress_tcp(
+@@ -381,8 +460,10 @@ fn do_tproxy_wan_egress_tcp(
+     // Egress runs after route lookup: a nonzero direct mark needs a fresh
+     // userspace dial, including terminal DNS rules.
+     if outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must) {
+-        ctx.set_mark(mark);
+-        return Err(TC_ACT_OK);
++        // [honk-android] Preserve existing skb->mark (e.g. Qualcomm's
++        // qcom_qos_filter_POSTROUTING QoS mark on rmnet_data+) and return
++        // TC_ACT_UNSPEC so downstream TCX/clsact classifiers still run.
++        return Err(TC_ACT_UNSPEC);
+     } else if outbound == OUTBOUND_BLOCK {
+         return Err(TC_ACT_SHOT);
+     }
+@@ -438,22 +519,29 @@ fn do_tproxy_wan_egress_tcp(
              return Err(TC_ACT_SHOT);
          };
          // WAN inlining shares its bounded stack with the conntrack subprograms.
@@ -5566,7 +4364,19 @@ index fcd9b3d..f8c51b3 100644
          crate::auxiliary::publish_handoff(&tuples.five, unsafe { &mut *scratch }, true)
              .map_err(|_| TC_ACT_SHOT)?;
          if !crate::contrack::tcp::commit_tcp_intercept(
-@@ -552,26 +642,28 @@ fn fast_path_decision(
+@@ -490,8 +578,9 @@ fn fast_path_decision(
+ ) -> Verdict {
+     let dns = tuples.five.dst_port == 53;
+     if outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must) {
+-        ctx.set_mark(mark);
+-        return Err(TC_ACT_OK);
++        // [honk-android] Preserve existing skb->mark (e.g. Qualcomm's QoS mark
++        // on rmnet_data+) and return TC_ACT_UNSPEC so downstream hooks run.
++        return Err(TC_ACT_UNSPEC);
+     } else if outbound == OUTBOUND_BLOCK {
+         return Err(TC_ACT_SHOT);
+     }
+@@ -552,26 +641,28 @@ fn fast_path_decision(
                  increment_bpf_stat(BpfStatsKey::RoutingHandoffInsertFailure);
                  return Err(TC_ACT_SHOT);
              };
@@ -5611,7 +4421,7 @@ index fcd9b3d..f8c51b3 100644
              if let Err(error) =
                  crate::auxiliary::publish_handoff(&tuples.five, unsafe { &mut *scratch }, false)
              {
-@@ -595,13 +687,17 @@ fn do_tproxy_wan_egress_udp(
+@@ -595,13 +686,17 @@ fn do_tproxy_wan_egress_udp(
      let tuples = &pkt.tuples;
      let ethh = &pkt.ethh;
      let dns = tuples.five.dst_port == 53;
@@ -5633,7 +4443,7 @@ index fcd9b3d..f8c51b3 100644
  
      let proto = ctx.skb.protocol() as u16;
      let ip_version = if proto == ETH_P_IP.to_be() {
-@@ -642,107 +738,95 @@ fn do_tproxy_wan_egress_udp(
+@@ -642,107 +737,105 @@ fn do_tproxy_wan_egress_udp(
              handoff_pname = Some(&conn_state.pname);
              handoff_pid = conn_state.pid;
              decision_token = conn_state.decision_token;
@@ -5800,13 +4610,23 @@ index fcd9b3d..f8c51b3 100644
 +                routing_meta_flags,
 +            );
 +            if state.is_none() {
-+                if crate::maps::tuple_retiring(&tuples.five)
-+                    || crate::maps::CONN_STATE_MAP.get_ptr(&tuples.five).is_some()
-+                {
++                if crate::maps::tuple_retiring(&tuples.five) {
 +                    return Err(TC_ACT_SHOT);
 +                }
-+                if outbound == OUTBOUND_DIRECT && mark == 0 {
-+                    return Err(TC_ACT_UNSPEC);
++                if outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must) {
++                    // [honk-android] Allow native-direct UDP traffic through
++                    // while an expired offload slot awaits janitor retirement
++                    // (offload entries have zero userspace proxy/handoff state).
++                    if let Some(lc) = crate::flow::conn_lifecycle(&tuples.five)
++                        && lc.is_offload
++                        && lc.state == UdpDecisionState::None as u8
++                    {
++                        return Err(TC_ACT_UNSPEC);
++                    }
++                    if crate::maps::CONN_STATE_MAP.get_ptr(&tuples.five).is_none() {
++                        return Err(TC_ACT_UNSPEC);
++                    }
++                    return Err(TC_ACT_SHOT);
 +                }
                  return Err(TC_ACT_SHOT);
              }
@@ -5820,7 +4640,7 @@ index fcd9b3d..f8c51b3 100644
      }
  
      fast_path_decision(
-@@ -759,7 +843,7 @@ fn do_tproxy_wan_egress_udp(
+@@ -759,7 +852,7 @@ fn do_tproxy_wan_egress_udp(
          decision_token,
          routing_generation,
          trace_id,
@@ -5829,7 +4649,7 @@ index fcd9b3d..f8c51b3 100644
          pkt.incarnation,
      )
  }
-@@ -767,6 +851,9 @@ fn do_tproxy_wan_egress_udp(
+@@ -767,6 +860,9 @@ fn do_tproxy_wan_egress_udp(
  /// WAN egress entry point: parse the packet first so the verifier accepts
  /// direct `__sk_buff` field access, skip non-localhost traffic, then dispatch
  /// to the TCP or UDP handler.
@@ -5839,8 +4659,31 @@ index fcd9b3d..f8c51b3 100644
  #[inline(always)]
  fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      let scratch_key: u32 = 0;
-@@ -840,18 +927,86 @@ fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
-     if pkt.l4proto != IPPROTO_TCP && crate::contrack::tuple_unavailable(&pkt.tuples.five) {
+@@ -836,22 +932,108 @@ fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+     {
+         return Err(TC_ACT_OK);
+     }
++    // [honk-android] Qualcomm's `qcom_qos_reset_POSTROUTING` wipes `skb->mark`
++    // on `rmnet_data+` before TC egress, defeating the `skb->mark` check above.
++    // Check the originating socket's `sk_mark` (untouched by iptables MARK) and
++    // `control_plane_pid` before `wan_egress_non_tcp_unavailable` / TCP
++    // conntrack so honk's own outbound sockets are never dropped or
++    // self-hijacked into `dae0`.
++    let sk = unsafe { (*raw_skb(ctx)).__bindgen_anon_2.sk };
++    if crate::routing::bpf_sock_is_honk_bypass(sk) {
++        return Err(TC_ACT_UNSPEC);
++    }
++    if param.control_plane_pid != 0
++        && let Some(pid_pname) = socket_identity::lookup(ctx)
++        && pid_pname.pid == param.control_plane_pid
++    {
++        return Err(TC_ACT_UNSPEC);
++    }
+     // TCP fence/expiry refusal happens inside conntrack and its post-miss check.
+-    if pkt.l4proto != IPPROTO_TCP && crate::contrack::tuple_unavailable(&pkt.tuples.five) {
++    if pkt.l4proto != IPPROTO_TCP
++        && crate::contrack::wan_egress_non_tcp_unavailable(&pkt.tuples.five)
++    {
          return Err(TC_ACT_SHOT);
      }
 +    match pkt.l4proto {
@@ -5931,7 +4774,7 @@ index fcd9b3d..f8c51b3 100644
      }
  }
  
-@@ -876,13 +1031,13 @@ pub fn lan_egress_l3(ctx: *mut __sk_buff) -> i32 {
+@@ -876,13 +1058,13 @@ pub fn lan_egress_l3(ctx: *mut __sk_buff) -> i32 {
  #[unsafe(no_mangle)]
  #[unsafe(link_section = "classifier")]
  pub fn wan_egress_l2(ctx: *mut __sk_buff) -> i32 {
@@ -5972,7 +4815,7 @@ index f06c4b7..8fb946a 100644
      };
      event.timestamp = now;
 diff --git a/crates/honk-ebpf/src/flow.rs b/crates/honk-ebpf/src/flow.rs
-index 0a450a3..924e1a3 100644
+index 0a450a3..4dcf0b8 100644
 --- a/crates/honk-ebpf/src/flow.rs
 +++ b/crates/honk-ebpf/src/flow.rs
 @@ -5,7 +5,7 @@ use honk_ebpf_common::{
@@ -5984,7 +4827,25 @@ index 0a450a3..924e1a3 100644
  
  /// Copy only fixed-size, eight-byte-aligned payloads without emitting memcpy under a lock.
  #[inline(always)]
-@@ -161,3 +161,23 @@ pub fn redirect_incarnation(key: &RedirectTuple) -> Option<u64> {
+@@ -64,6 +64,7 @@ pub struct ConnLifecycle {
+     pub incarnation: u64,
+     pub last_seen_ns: u64,
+     pub state: u8,
++    pub is_offload: bool,
+ }
+ 
+ pub struct AuxiliaryIdentity {
+@@ -80,6 +81,9 @@ pub fn conn_lifecycle(key: &TuplesKey) -> Option<ConnLifecycle> {
+             incarnation: (&raw const (*value).incarnation).read_volatile(),
+             last_seen_ns: (&raw const (*value).last_seen_ns).read_volatile(),
+             state: (&raw const (*value).state).read_volatile(),
++            is_offload: (&raw const (*value).meta.raw).read_volatile()
++                & honk_ebpf_common::ROUTING_META_FLAG_OFFLOAD
++                != 0,
+         })
+     })
+ }
+@@ -161,3 +165,25 @@ pub fn redirect_incarnation(key: &RedirectTuple) -> Option<u64> {
          })
      })
  }
@@ -5995,7 +4856,8 @@ index 0a450a3..924e1a3 100644
 +pub fn redirect_identity_for_tuples(key: &TuplesKey) -> Option<AuxiliaryIdentity> {
 +    let mut zero = 0u32;
 +    unsafe { core::ptr::write_volatile(&mut zero, 0) };
-+    let scratch = UDP_DECISION_SCRATCH_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })?;
++    let scratch =
++        UDP_DECISION_SCRATCH_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })?;
 +    unsafe { RedirectTuple::write_from_tuples(&raw mut (*scratch).redirect_key, key) };
 +    redirect_identity(unsafe { &*(&raw const (*scratch).redirect_key) })
 +}
@@ -6004,7 +4866,8 @@ index 0a450a3..924e1a3 100644
 +pub fn redirect_incarnation_for_tuples(key: &TuplesKey) -> Option<u64> {
 +    let mut zero = 0u32;
 +    unsafe { core::ptr::write_volatile(&mut zero, 0) };
-+    let scratch = UDP_DECISION_SCRATCH_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })?;
++    let scratch =
++        UDP_DECISION_SCRATCH_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })?;
 +    unsafe { RedirectTuple::write_from_tuples(&raw mut (*scratch).redirect_key, key) };
 +    redirect_incarnation(unsafe { &*(&raw const (*scratch).redirect_key) })
 +}
@@ -6033,7 +4896,7 @@ index 934a226..3d55539 100644
 +    unsafe { honk_fragment_record(verdict) }
 +}
 diff --git a/crates/honk-ebpf/src/ingress.rs b/crates/honk-ebpf/src/ingress.rs
-index 5053942..e3a9ce0 100644
+index 5053942..2961c21 100644
 --- a/crates/honk-ebpf/src/ingress.rs
 +++ b/crates/honk-ebpf/src/ingress.rs
 @@ -132,7 +132,7 @@ fn redirect_lan_packet_to_control_plane(
@@ -6059,18 +4922,20 @@ index 5053942..e3a9ce0 100644
          policy,
          decision_token,
          incarnation,
-@@ -172,8 +173,8 @@ fn redirect_lan_packet_to_control_plane(
+@@ -172,8 +173,10 @@ fn redirect_lan_packet_to_control_plane(
              return Err(TC_ACT_SHOT);
          };
          let scratch = unsafe { &mut *scratch };
 -        scratch.redirect_key = redirect_tuple;
 -        unsafe { ptr::write_bytes(&mut scratch.redirect, 0, 1) };
-+        unsafe { RedirectTuple::write_from_tuples(&raw mut scratch.redirect_key, &pkt.tuples.five) };
++        unsafe {
++            RedirectTuple::write_from_tuples(&raw mut scratch.redirect_key, &pkt.tuples.five)
++        };
 +        unsafe { honk_ebpf_common::conn::zero_in_place_volatile(&mut scratch.redirect as *mut _) };
          scratch.redirect.ifindex = unsafe { (*raw_skb(ctx)).ifindex };
          scratch.redirect.smac.copy_from_slice(&pkt.ethh.src_addr);
          scratch.redirect.dmac.copy_from_slice(&pkt.ethh.dst_addr);
-@@ -232,12 +233,26 @@ fn client_reply_entry(pkt: &ParsedPacket, mut key: RedirectTuple) -> Option<Redi
+@@ -232,12 +235,26 @@ fn client_reply_entry(pkt: &ParsedPacket, mut key: RedirectTuple) -> Option<Redi
  }
  
  /// Publish all token-bound auxiliary state before exposing Pending to followers.
@@ -6097,7 +4962,7 @@ index 5053942..e3a9ce0 100644
  ) -> Verdict {
      let routing_meta = RoutingMeta {
          raw: routing_meta_raw,
-@@ -250,7 +265,7 @@ fn stage_udp_decision(
+@@ -250,7 +267,7 @@ fn stage_udp_decision(
          return Err(TC_ACT_SHOT);
      };
      unsafe {
@@ -6106,7 +4971,7 @@ index 5053942..e3a9ce0 100644
      }
      let scratch = unsafe { &mut *scratch_ptr };
      let Some(decision_token) = crate::contrack::udp::allocate_udp_decision_token(&pkt.tuples.five)
-@@ -265,7 +280,7 @@ fn stage_udp_decision(
+@@ -265,7 +282,7 @@ fn stage_udp_decision(
          false,
      );
      let now = unsafe { bpf_ktime_get_ns() };
@@ -6115,7 +4980,7 @@ index 5053942..e3a9ce0 100644
  
      scratch.redirect.ifindex = unsafe { (*raw_skb(ctx)).ifindex };
      scratch.redirect.smac.copy_from_slice(&pkt.ethh.src_addr);
-@@ -433,33 +448,36 @@ fn pass_through_classified(ctx: &TcContext) -> Verdict {
+@@ -433,33 +450,36 @@ fn pass_through_classified(ctx: &TcContext) -> Verdict {
  /// ambiguous FIB result stays on the transparent routing path.
  #[inline(always)]
  fn wildcard_socket_destination_is_local(ctx: &TcContext, pkt: &ParsedPacket) -> bool {
@@ -6168,7 +5033,7 @@ index 5053942..e3a9ce0 100644
              mem::size_of::<BpfFibLookup>() as i32,
              0,
          )
-@@ -467,10 +485,29 @@ fn wildcard_socket_destination_is_local(ctx: &TcContext, pkt: &ParsedPacket) ->
+@@ -467,10 +487,29 @@ fn wildcard_socket_destination_is_local(ctx: &TcContext, pkt: &ParsedPacket) ->
      result == BPF_FIB_LKUP_RET_NOT_FWDED as c_long
  }
  
@@ -6201,7 +5066,7 @@ index 5053942..e3a9ce0 100644
      let scratch_key: u32 = 0;
      let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(scratch_key) {
          Some(ptr) => unsafe { &mut *ptr },
-@@ -526,8 +563,35 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -526,8 +565,35 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      {
          return Err(TC_ACT_SHOT);
      }
@@ -6238,7 +5103,7 @@ index 5053942..e3a9ce0 100644
          // Before any conn/aux element exists, so a rejected flood leaves no state behind.
          if crate::new_flow_limit::exceeded(&pkt.tuples.five.src_ip) {
              return Err(TC_ACT_SHOT);
-@@ -538,7 +602,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -538,7 +604,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          pkt.incarnation = tcp_publisher.incarnation;
      }
  
@@ -6247,7 +5112,7 @@ index 5053942..e3a9ce0 100644
          let tcp_state = crate::contrack::tcp::mark_tcp_seen(
              &pkt.tuples.five,
              &pkt.tcph,
-@@ -569,7 +633,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -569,7 +635,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
  
          let outbound = unsafe { tcp_state.meta.data.outbound };
          let mark = unsafe { tcp_state.meta.data.mark };
@@ -6255,7 +5120,7 @@ index 5053942..e3a9ce0 100644
          let must = unsafe { tcp_state.meta.data.must };
          if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
              return Err(TC_ACT_SHOT);
-@@ -601,86 +664,228 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -601,87 +666,228 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      if PARAM.load().padding2 & 1 != 0 {
          info!(ctx, target: "honk", "lan new flow: l4proto={} sport={} dport={}", pkt.l4proto, pkt.tuples.five.src_port, pkt.tuples.five.dst_port);
      }
@@ -6519,16 +5384,17 @@ index 5053942..e3a9ce0 100644
          let param = PARAM.load();
 -        if let Some(probe) =
 -            sk::probe_udp_socket(ctx, &mut tuple, tuple_size, param.dae_netns_id as u64)
+-            && !probe.is_dae_socket
 +        if let Some(probe) = sk::probe_udp_socket(
 +            ctx,
 +            unsafe { &mut *tuple },
 +            tuple_size,
 +            param.dae_netns_id as u64,
-+        )
-             && !probe.is_dae_socket
++        ) && !probe.is_dae_socket
              && (!probe.is_wildcard || wildcard_socket_destination_is_local(ctx, pkt))
          {
-@@ -694,17 +899,37 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+             // No routing witness is consumed after this local-service exit.
+@@ -694,17 +900,37 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          }
      }
  
@@ -6572,7 +5438,7 @@ index 5053942..e3a9ce0 100644
          {
              pkt.incarnation = incarnation;
          } else if let Some(state) = crate::contrack::udp::lookup_udp_seen(&pkt.tuples.five) {
-@@ -714,11 +939,13 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -714,11 +940,13 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          }
      }
  
@@ -6589,7 +5455,7 @@ index 5053942..e3a9ce0 100644
      let route_mac = if link_h_len == ETH_HLEN {
          Some(&pkt.ethh.src_addr)
      } else {
-@@ -728,7 +955,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -728,7 +956,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          &mut pkt.routing_input,
          &pkt.tuples,
          route_mac,
@@ -6598,7 +5464,7 @@ index 5053942..e3a9ce0 100644
          ip_version,
          false,
      );
-@@ -741,7 +968,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -741,7 +969,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          Ok(result) => result,
          Err(_error) => {
              error!(ctx, target: "honk", "lan_ingress route fail: {}", _error);
@@ -6607,7 +5473,7 @@ index 5053942..e3a9ce0 100644
                  crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
              }
              return Err(TC_ACT_SHOT);
-@@ -754,9 +981,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -754,9 +982,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      let must = decision.must as u8;
      let domain_final = decision.domain_final != 0;
  
@@ -6617,7 +5483,7 @@ index 5053942..e3a9ce0 100644
      let offload_direct = pkt.tuples.five.dst_port != 53
          && must == 0
          && outbound != OUTBOUND_BLOCK
-@@ -771,38 +995,12 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -771,38 +996,12 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      };
  
      pkt.trace_id = 0;
@@ -6660,7 +5526,7 @@ index 5053942..e3a9ce0 100644
          let unresolved_direct = outbound == OUTBOUND_DIRECT && !offload_direct;
          let control_plane_routing = outbound == OUTBOUND_CONTROL_PLANE_ROUTING;
          let preliminary_proxy = outbound != OUTBOUND_DIRECT
-@@ -820,18 +1018,21 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -820,18 +1019,21 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
  
          if stage_required && flags & DATAPATH_FLAG_NFQ_ENABLED != 0 {
              let current_nfq_flags = crate::maps::datapath_flags();
@@ -6690,7 +5556,7 @@ index 5053942..e3a9ce0 100644
          }
  
          if !offload_direct && !(outbound == OUTBOUND_DIRECT && must != 0) {
-@@ -865,16 +1066,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -865,16 +1067,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          }
      }
  
@@ -6707,7 +5573,7 @@ index 5053942..e3a9ce0 100644
      if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
          return Err(TC_ACT_SHOT);
      }
-@@ -886,14 +1077,8 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -886,14 +1078,8 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          ctx.skb.set_mark(mark | CLASSIFIED_MARK);
          return Err(TC_ACT_OK);
      }
@@ -6724,7 +5590,7 @@ index 5053942..e3a9ce0 100644
      }
      // Direct bypasses the health gate; block and proxy outbounds do not.
      if outbound != OUTBOUND_DIRECT
-@@ -902,7 +1087,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -902,7 +1088,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          return Err(TC_ACT_SHOT);
      }
      let redirect_must = if outbound == OUTBOUND_BLOCK { 0 } else { must };
@@ -6733,7 +5599,7 @@ index 5053942..e3a9ce0 100644
          // Non-host Ethernet traffic may be bridged without inet prerouting, even before
          // an interface watcher has installed the destination port's egress fence.
          if link_h_len != 0 && unsafe { (*raw_skb(ctx)).pkt_type } != 0 {
-@@ -916,7 +1101,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -916,7 +1102,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
              return Err(TC_ACT_SHOT);
          }
      }
@@ -6742,7 +5608,7 @@ index 5053942..e3a9ce0 100644
          ctx,
          link_h_len,
          pkt,
-@@ -924,13 +1109,24 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -924,13 +1110,24 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
              crate::contrack::build_routing_meta(meta_outbound, mark, redirect_must, pkt.tuples.dscp)
                  .raw
          },
@@ -6770,7 +5636,82 @@ index 5053942..e3a9ce0 100644
  }
  
  // #[inline(never)]: shared by wan_ingress_l2/l3. Shallow call chain
-@@ -1144,15 +1340,15 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
+@@ -979,6 +1176,14 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+             return Err(TC_ACT_UNSPEC);
+         }
+ 
++        // [honk-android] Do not reverse-learn honk's own outbound UDP sockets
++        // into CONN_STATE_MAP on wan_ingress: they bypass wan_egress, so
++        // recording them pollutes CONN_STATE_MAP and triggers TC_ACT_SHOT after
++        // the 120s UDP timeout.
++        if wan_ingress_udp_is_honk_socket(ctx, pkt) {
++            return Err(TC_ACT_UNSPEC);
++        }
++
+         let mut reversed_key: TuplesKey = unsafe { mem::zeroed() };
+         crate::contrack::copy_reversed_tuples(&pkt.tuples.five, &mut reversed_key);
+         if !crate::contrack::udp::reverse_udp_available(&reversed_key, true) {
+@@ -989,6 +1194,59 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+     Ok(TC_ACT_UNSPEC)
+ }
+ 
++/// [honk-android] Probe whether a WAN-ingress UDP packet is destined for one of
++/// honk's own outbound sockets (carrying bypass_mark or CLASSIFIED_MARK).
++/// Kept out-of-line so the 40-byte `bpf_sock_tuple` does not inflate
++/// `do_tproxy_wan_ingress`'s stack frame.
++#[inline(never)]
++fn wan_ingress_udp_is_honk_socket(ctx: &TcContext, pkt: &crate::transport::ParsedPacket) -> bool {
++    let mut tuple_buf = core::mem::MaybeUninit::<bpf_sock_tuple>::uninit();
++    let tuple = tuple_buf.as_mut_ptr();
++    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(tuple) };
++    let tuple_size = if ctx.skb.protocol() as u16 == ETH_P_IP.to_be() {
++        unsafe {
++            (*tuple).__bindgen_anon_1.ipv4.daddr = pkt.tuples.five.dst_ip.u6_addr32[3];
++            (*tuple).__bindgen_anon_1.ipv4.saddr = pkt.tuples.five.src_ip.u6_addr32[3];
++            (*tuple).__bindgen_anon_1.ipv4.dport = pkt.tuples.five.dst_port.to_be();
++            (*tuple).__bindgen_anon_1.ipv4.sport = pkt.tuples.five.src_port.to_be();
++        }
++        mem::size_of::<bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1>() as u32
++    } else if sk::IPV6_SOCKETS_AVAILABLE.load() != 0 {
++        unsafe {
++            core::ptr::copy_nonoverlapping(
++                pkt.tuples.five.dst_ip.u6_addr32.as_ptr(),
++                (*tuple).__bindgen_anon_1.ipv6.daddr.as_mut_ptr(),
++                4,
++            );
++            core::ptr::copy_nonoverlapping(
++                pkt.tuples.five.src_ip.u6_addr32.as_ptr(),
++                (*tuple).__bindgen_anon_1.ipv6.saddr.as_mut_ptr(),
++                4,
++            );
++            (*tuple).__bindgen_anon_1.ipv6.dport = pkt.tuples.five.dst_port.to_be();
++            (*tuple).__bindgen_anon_1.ipv6.sport = pkt.tuples.five.src_port.to_be();
++        }
++        mem::size_of::<bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2>() as u32
++    } else {
++        return false;
++    };
++    let sk = unsafe {
++        aya_ebpf_bindings::helpers::bpf_sk_lookup_udp(
++            raw_skb(ctx) as *mut _,
++            tuple,
++            tuple_size,
++            u64::MAX, // BPF_F_CURRENT_NETNS
++            0,
++        )
++    };
++    if sk.is_null() {
++        return false;
++    }
++    let is_honk = crate::routing::bpf_sock_is_honk_bypass(sk as *const _);
++    unsafe { aya_ebpf_bindings::helpers::bpf_sk_release(sk as *mut core::ffi::c_void) };
++    is_honk
++}
++
+ // #[inline(never)]: standalone program, no deep call chain.
+ #[inline(never)]
+ fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
+@@ -1144,15 +1402,15 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
  #[unsafe(no_mangle)]
  #[unsafe(link_section = "classifier")]
  pub fn lan_ingress_l2(ctx: *mut __sk_buff) -> i32 {
@@ -7101,6 +6042,46 @@ index 3a05487..2c1eab2 100644
      input.src_ip = *tuples.five.src_ip.as_bytes();
      input.dst_ip = *tuples.five.dst_ip.as_bytes();
      input.src_port = tuples.five.src_port as u32;
+diff --git a/crates/honk-ebpf/src/routing.rs b/crates/honk-ebpf/src/routing.rs
+index b21a3cd..7513ad2 100644
+--- a/crates/honk-ebpf/src/routing.rs
++++ b/crates/honk-ebpf/src/routing.rs
+@@ -1,8 +1,26 @@
+ use aya_ebpf::bindings::bpf_sock;
+ use aya_ebpf::helpers::bpf_sk_fullsock;
++use honk_ebpf_common::{CLASSIFIED_MARK, SKB_MARK_RESERVED_MASK};
+ 
+ #[inline(always)]
+ pub fn bpf_sock_is_dae_socket(sock: *const bpf_sock) -> bool {
++    let dae_mark = crate::maps::PARAM.load().dae_socket_mark;
++    if dae_mark == 0 || sock.is_null() {
++        return false;
++    }
++    let fullsock = unsafe { bpf_sk_fullsock(sock as *mut _) };
++    if fullsock.is_null() {
++        return false;
++    }
++    unsafe { (*fullsock).mark == dae_mark }
++}
++
++/// [honk-android] Returns true when the originating fullsock carries honk's
++/// bypass mark or CLASSIFIED_MARK. Unlike `skb->mark`, `sk->sk_mark` is not
++/// overwritten by Qualcomm's `qcom_qos_reset_POSTROUTING` mangle rule on
++/// `rmnet_data+`.
++#[inline(always)]
++pub fn bpf_sock_is_honk_bypass(sock: *const bpf_sock) -> bool {
+     if sock.is_null() {
+         return false;
+     }
+@@ -10,5 +28,7 @@ pub fn bpf_sock_is_dae_socket(sock: *const bpf_sock) -> bool {
+     if fullsock.is_null() {
+         return false;
+     }
+-    unsafe { (*fullsock).mark == crate::maps::PARAM.load().dae_socket_mark }
++    let sk_mark = unsafe { (*fullsock).mark };
++    let dae_mark = crate::maps::PARAM.load().dae_socket_mark;
++    (dae_mark != 0 && sk_mark == dae_mark) || (sk_mark & SKB_MARK_RESERVED_MASK) == CLASSIFIED_MARK
+ }
 diff --git a/crates/honk-ebpf/src/tcp_binding.rs b/crates/honk-ebpf/src/tcp_binding.rs
 index b960466..609c53a 100644
 --- a/crates/honk-ebpf/src/tcp_binding.rs
@@ -7325,7 +6306,7 @@ index f3f8510..61fb9c7 100644
      out.listener_l4proto = tctx.listener_l4proto;
      out.is_fragmented = tctx.is_fragmented;
 diff --git a/crates/honk-outbound/src/bootstrap.rs b/crates/honk-outbound/src/bootstrap.rs
-index 827bac6..758154d 100644
+index 827bac6..e6b39e0 100644
 --- a/crates/honk-outbound/src/bootstrap.rs
 +++ b/crates/honk-outbound/src/bootstrap.rs
 @@ -27,7 +27,7 @@ use wire::{
@@ -7369,11 +6350,41 @@ index 827bac6..758154d 100644
  /// Snapshot the process-wide resolver for compatibility callers that do not
  /// already own a configuration generation.
  pub fn global() -> Option<BootstrapResolver> {
-@@ -214,6 +232,26 @@ where
+@@ -200,10 +218,28 @@ where
+         });
+     }
+     let mut configured_error: Option<io::Error> = None;
++    let fallback = global_fallback().filter(|fb| Some(*fb) != resolver);
++    let primary_deadline = match (deadline, fallback.is_some()) {
++        (Some(dl), true) => {
++            let now = tokio::time::Instant::now();
++            let remaining = dl.saturating_duration_since(now);
++            // [honk-android] Reserve ~40% of a bounded deadline for
++            // `fallback_resolver` so `QUERY_TIMEOUT` (3s) on a dead primary
++            // cannot starve fallback when callers pass 2s-3s budgets.
++            if remaining > Duration::from_millis(600) {
++                Some(now + remaining.mul_f32(0.6).min(QUERY_TIMEOUT))
++            } else {
++                Some(dl)
++            }
++        }
++        _ => deadline,
++    };
+     if let Some(resolver) = resolver {
+         let result = {
+             let _guard = admit().await?;
+-            resolver.query_records(host, families, deadline).await
++            resolver
++                .query_records(host, families, primary_deadline)
++                .await
+         };
+         match result {
+             Ok(records) if !records.ips.is_empty() => return Ok(records),
+@@ -214,6 +250,26 @@ where
              }
          }
      }
-+    if let Some(fallback) = global_fallback().filter(|fb| Some(*fb) != resolver) {
++    if let Some(fallback) = fallback {
 +        if let Some(err) = deadline_expired_error(deadline, &mut configured_error) {
 +            return Err(err);
 +        }
@@ -7397,7 +6408,7 @@ index 827bac6..758154d 100644
          let mut addrs = hosts_addresses(&contents, host);
          addrs.retain(|ip| families.matches(*ip));
 diff --git a/crates/honk-outbound/src/bootstrap/tests.rs b/crates/honk-outbound/src/bootstrap/tests.rs
-index 6a5878c..bd4fe61 100644
+index 6a5878c..46e235c 100644
 --- a/crates/honk-outbound/src/bootstrap/tests.rs
 +++ b/crates/honk-outbound/src/bootstrap/tests.rs
 @@ -596,6 +596,26 @@ fn system_hosts_matches_aliases_and_address_families() {
@@ -7427,3 +6438,42 @@ index 6a5878c..bd4fe61 100644
  fn v4(d: u8) -> IpAddr {
      IpAddr::V4(Ipv4Addr::new(192, 0, 2, d))
  }
+@@ -773,3 +793,38 @@ async fn bootstrap_deadlines_bound_tcp_upgrade_and_skip_expired_fallback() {
+     let fut = res_udp(addr, QueryFamilies::Ipv4Only, ms(250));
+     assert!(fut.await.unwrap_err().kind() == io::ErrorKind::TimedOut && t0.elapsed() < ms(900));
+ }
++
++#[tokio::test]
++async fn fallback_resolver_runs_within_bounded_2s_deadline() {
++    if run_global_test_in_child(
++        "bootstrap::tests::fallback_resolver_runs_within_bounded_2s_deadline",
++    ) {
++        return;
++    }
++    let silent_primary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let fallback_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let fallback_addr = fallback_udp.local_addr().unwrap();
++    let want: IpAddr = "203.0.113.77".parse().unwrap();
++    tokio::spawn(async move {
++        let mut buf = [0u8; 512];
++        if let Ok((n, peer)) = fallback_udp.recv_from(&mut buf).await {
++            let reply = addr_response(&buf[..n], &[want]);
++            let _ = fallback_udp.send_to(&reply, peer).await;
++        }
++    });
++
++    let primary =
++        BootstrapResolver::parse(&format!("udp://{}", silent_primary.local_addr().unwrap()));
++    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback_addr}")));
++    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
++    let res = resolve_records_with_admission(
++        primary,
++        "fallback.test",
++        QueryFamilies::Ipv4Only,
++        dl,
++        || std::future::ready(Ok(())),
++    )
++    .await
++    .expect("fallback resolver must not be starved within a 2s deadline");
++    assert_eq!(res.ips, vec![want]);
++}

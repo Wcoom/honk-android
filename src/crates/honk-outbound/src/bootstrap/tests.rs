@@ -793,3 +793,38 @@ async fn bootstrap_deadlines_bound_tcp_upgrade_and_skip_expired_fallback() {
     let fut = res_udp(addr, QueryFamilies::Ipv4Only, ms(250));
     assert!(fut.await.unwrap_err().kind() == io::ErrorKind::TimedOut && t0.elapsed() < ms(900));
 }
+
+#[tokio::test]
+async fn fallback_resolver_runs_within_bounded_2s_deadline() {
+    if run_global_test_in_child(
+        "bootstrap::tests::fallback_resolver_runs_within_bounded_2s_deadline",
+    ) {
+        return;
+    }
+    let silent_primary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fallback_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fallback_addr = fallback_udp.local_addr().unwrap();
+    let want: IpAddr = "203.0.113.77".parse().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        if let Ok((n, peer)) = fallback_udp.recv_from(&mut buf).await {
+            let reply = addr_response(&buf[..n], &[want]);
+            let _ = fallback_udp.send_to(&reply, peer).await;
+        }
+    });
+
+    let primary =
+        BootstrapResolver::parse(&format!("udp://{}", silent_primary.local_addr().unwrap()));
+    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback_addr}")));
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    let res = resolve_records_with_admission(
+        primary,
+        "fallback.test",
+        QueryFamilies::Ipv4Only,
+        dl,
+        || std::future::ready(Ok(())),
+    )
+    .await
+    .expect("fallback resolver must not be starved within a 2s deadline");
+    assert_eq!(res.ips, vec![want]);
+}
