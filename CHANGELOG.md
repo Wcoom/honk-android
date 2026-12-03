@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.0.13 (2026-12-03)
+
+### 修复 LAN UDP 强制直连过期丢包、非 Android 兼容性与仓库/CI 全量基线（Closes #4）
+- **LAN UDP `direct(must)` / 原生直连过期续传（`crates/honk-ebpf`）**：
+  - 在 `ConnLifecycle` 中将判断扩展为 `is_native_direct`（同时覆盖 `ROUTING_META_FLAG_OFFLOAD` 与 `OUTBOUND_DIRECT && must != 0`），新增 `contrack::udp::is_expired_native_direct_udp()` 并在 `ingress.rs`（`lan_ingress_udp_pre` / `do_tproxy_lan_ingress_udp_route`）、`egress.rs`、`contrack.rs` 与 `reverse_udp_available()` 中统一复用；
+  - 对非退役中、无用户态代理/暂存状态的已过期原生直连 UDP（IPv4/IPv6）条目，跳过本地 socket 探测并按现行策略重评：仍命中原生直连则直接放行，若策略变更或处于退役围栏则保持 fail-closed。
+- **eBPF 未定义行为、非 Android cgroup 冲突与冻结根表错误链修复**：
+  - 修复 `crates/honk-ebpf/src/route.rs` `honk_normalize_process_name()` 在清零前调用 `MaybeUninit::uninit().assume_init()` 的 Rust UB 与 `invalid_value` 警告（改为先 `zero_in_place_volatile(state.as_mut_ptr())` 再 `assume_init()`；全链栈深保持 `wan_egress 416B` / `lan_ingress 352B` / `wan_ingress 288B`、零 `memset`/`memcpy`）；
+  - `crates/honk-core/src/ebpf/real/attach.rs` 新增 `is_android_runtime()`，将 Android legacy cgroup hook 迁移严格限定在 Android 运行时执行，避免标准 Linux 上绕过其他程序独占的 `sock_ops` 等 cgroup 钩子；
+  - `crates/honk-core/src/ebpf/real/routing.rs` 仅在 `used_btf` 返回 `EINVAL` 时回退无 BTF 描述符，并通过 `anyhow::Error::new(fallback_err).context(...)` 透传原始 `aya::maps::MapError`（如冻结路由根表时的 `EPERM`）。
+- **配置模板升级为内核原生 `direct(must)` 直连**：
+  - 更新 [`config/config.example.dae`](./config/config.example.dae)，将国内直连域名、大陆 App 与国内 GeoIP 全面升级为 `&& !dport(53) -> direct(must)`（走 eBPF 内核原生直连、零用户态转发开销，同时保留透明 DNS 接管），并将 `dport(853) -> DNS连接` 置于国内 GeoIP 之前避免 Android 私人 DNS 穿透；同步纳入抖音/字节系 CDN UDP DNS 解析优化。
+- **测试、补丁与根级 GitHub Actions CI 全绿**：
+  - 对齐 5 项 WAN 测试的原生直通预期为 `TC_ACT_UNSPEC`，修正 `honk-ebpf-common` NFQUEUE 标记测试对 `DNS_DIRECT_MARK_KIND` 与裸 `DAE_BYPASS_MARK` 的校验，`webui/tools/notices.test.mjs` 归一化 CRLF；
+  - 新增根级 `.gitattributes` 强制脚本/补丁/`NOTICE` 使用 LF；重新生成并通过正/反向校验 [`patches/honk-android.patch`](./patches/honk-android.patch) 与 [`patches/boxctl-honk.patch`](./patches/boxctl-honk.patch)；新增根级 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)（4/4 任务全绿通过）。
+
 ## v1.0.12 (2026-12-03)
 
 ### 修复高通蜂窝 eBPF 旁路、直连 DNS / SNI 核验可靠性与 Android 切网缺陷

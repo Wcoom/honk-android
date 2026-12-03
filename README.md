@@ -34,11 +34,11 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `honk-android-release-v1.0.12-arm64.tar.gz` | 完整正式版一体包（含二进制、重构纯 Rust 托管后端共存版 APK、配置模板、指南、AI Skill、补丁与校验和） |
-| `honk-android-arm64` | 静态链接 `aarch64-unknown-linux-musl` 的 `honk-core`（支持 GKI 6.1+ / 6.6+，基于上游 `8b0687bc`，含高通蜂窝 `sk->sk_mark` 旁路与直连 `TC_ACT_UNSPEC` 修复、`direct(must)` UDP 120s 过期放行、`asis` SNI 核验去 `0ms SERVFAIL`、DoH H2 PING 保活、Android `ip rule` 切网监听、独立 cgroup 内存遥测、核心在线更新与 Doona `2e43b66` 前端） |
+| `honk-android-release-v1.0.13-arm64.tar.gz` | 完整正式版一体包（含二进制、重构纯 Rust 托管后端共存版 APK、原生 `direct(must)` 配置模板、指南、AI Skill、补丁与校验和） |
+| `honk-android-arm64` | 静态链接 `aarch64-unknown-linux-musl` 的 `honk-core`（支持 GKI 6.1+ / 6.6+，基于上游 `8b0687bc`，含高通蜂窝 `sk->sk_mark` 旁路与直连 `TC_ACT_UNSPEC` 修复、WAN/LAN 原生 `direct(must)` UDP 过期续传、`MaybeUninit` UB 与非 Android cgroup 门控修复、`asis` SNI 核验去 `0ms SERVFAIL`、DoH H2 PING 保活、Android `ip rule` 切网监听、独立 cgroup 内存遥测、核心在线更新与 Doona `2e43b66` 前端） |
 | `boxctl-android-arm64` | 纯 Rust 静态编译 `boxctl`（适配 `honk` / `meow` 核心、`ebpf` 模式、`network-match` 策略、`boot` 自启、独立 `/honk` cgroup、`clashapi_history` 6 表统计与 `com.boxproxy.honk` 共存目录） |
 | `BoxProxy-honk-arm64.apk` | 基于官方新版 BoxProxy (`26.11.30.925e14a` / `v274`) 前后端分离纯 Rust 托管后端版（零 UI 改动，内嵌 `libboxproxyd.so` + `classes2.dex` + 纯 Rust `boxctl`/`boxbpf`），独立包名 **`com.boxproxy.honk`**（`BoxProxy Honk`），同签名证书支持 `adb install -r` 免卸载覆盖升级并与官方原版共存 |
-| `config.example.dae` | 脱敏后的 Android 全功能 7 源融合分流配置模板（含去广告、WebRTC 防泄漏、大陆 App/域名/IPv4+IPv6 直连及 `Wcoom/honk-rules-dat` 云端自动拉取） |
+| `config.example.dae` | 脱敏后的 Android 全功能 7 源融合分流配置模板（国内域名/App/IP 全面采用 `direct(must) && !dport(53)` 内核原生直连，前置 `dport(853)` 防私人 DNS 穿透，含去广告、WebRTC 防泄漏、抖音 CDN UDP DNS 优化及 `Wcoom/honk-rules-dat` 云端自动拉取） |
 | `SHA256SUMS.txt` | 所有发布产物的 SHA-256 校验值 |
 
 ---
