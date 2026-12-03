@@ -231,7 +231,7 @@ pub fn wan_egress_non_tcp_unavailable(key: &TuplesKey) -> bool {
         || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS;
     if expired {
         send_flow_expired(key, state.incarnation);
-        if state.is_offload && state.state == UdpDecisionState::None as u8 {
+        if state.is_native_direct && state.state == UdpDecisionState::None as u8 {
             return false;
         }
         return true;

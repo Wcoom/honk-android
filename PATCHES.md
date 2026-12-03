@@ -76,7 +76,10 @@
   - 新增 `bpf_sock_is_honk_bypass(sk)` 检查源 socket 的 `sk->sk_mark`（不被高通 `qcom_qos_reset_POSTROUTING` 抹除），并在 `do_tproxy_wan_egress` 前置结合 `control_plane_pid` 放行 `honk` 自身出站 TCP/UDP，消除高通蜂窝口 `SO_MARK` 击穿引发的 UDP 误杀与 TCP 端口复用自劫持死锁。
   - `do_tproxy_wan_ingress` 新增 `wan_ingress_udp_is_honk_socket()`（`#[inline(never)]`，`BPF_F_CURRENT_NETNS`），过滤 `honk` 自身出站 UDP 套接字，阻止反向污染 `CONN_STATE_MAP` 导致 120s 过期后双向 `TC_ACT_SHOT`。
   - `do_tproxy_wan_egress_tcp` 与 `fast_path_decision` 在 `OUTBOUND_DIRECT && mark == 0 && (!dns || must)` 时不再调用 `ctx.set_mark(0)` 且改返 `TC_ACT_UNSPEC`，保留高通 `qcom_qos_filter_POSTROUTING` QoS 标记及下游 TCX/clsact 钩子执行。
-  - 在 `ConnLifecycle` 中暴露 `is_offload`，新增 `wan_egress_non_tcp_unavailable()` 并在 `egress.rs` / `reverse_udp_available()` 中对无用户态代理状态的已过期 `ROUTING_META_FLAG_OFFLOAD`（`direct(must)`）UDP 条目放行，消除 120s 空闲过期后长达 60s 的 `TC_ACT_SHOT` 丢包窗口。
+  - 在 `ConnLifecycle` 中暴露 `is_native_direct`（覆盖 `ROUTING_META_FLAG_OFFLOAD` 与 `direct(must)`），新增 `wan_egress_non_tcp_unavailable()` 与 `is_expired_native_direct_udp()` 并在 `egress.rs` / `ingress.rs`（`lan_ingress_udp_pre` 与 `do_tproxy_lan_ingress_udp_route`）/ `reverse_udp_available()` 中对无用户态代理状态的已过期原生直连 UDP 条目重新按现行策略放行（策略切换或退役中仍 fail-closed），同时消除 WAN 与 LAN 侧 120s 空闲过期后长达 60s 的 `TC_ACT_SHOT` 丢包窗口。
+  - 修复 `route.rs` `honk_normalize_process_name()` 在清零前调用 `MaybeUninit::uninit().assume_init()` 导致的 Rust UB 与 `invalid_value` 警告（改为先 `zero_in_place_volatile(state.as_mut_ptr())` 再 `assume_init()`）。
+  - `attach.rs` 的 `upgrade_android_cgroup_legacy_hooks()` 改为经 `is_android_runtime()` 仅在 Android 运行时执行，避免在标准 Linux 宿主机/VM 上静默迁移其他程序独占的 `sock_ops` 等 cgroup 钩子。
+  - `routing.rs` `publish_routing_descriptor()` 仅在 `used_btf` 返回 `EINVAL` 时回退无 BTF 数组，并通过 `anyhow::Error::new(fallback_err).context(...)` 保留底层 `aya::maps::MapError`（如冻结路由根表时的 `EPERM`）。
 - `crates/honk-core/src/{dns/cache/store.rs,dns/service/name_resolution.rs,dns/resolver.rs,control/connection/routing.rs}`：
   - 新增 `DnsCacheService::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()`，供 `dial_mode: domain` 的 `verify_domain_reality()`（TCP 与 UDP/QUIC）使用：命中 `asis` 规则时优先复用新鲜正缓存，未命中时回退至 `bootstrap_resolver`/`fallback_resolver`，在不破坏 `resolve_for_source()` 严格语义的前提下彻底消除 55%+ 的 `0ms SERVFAIL` 与错误负缓存。
 - `crates/honk-core/src/dns/{forwarder/exchange.rs,transport/doh.rs}` 与 `crates/honk-outbound/src/bootstrap.rs`：

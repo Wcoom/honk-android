@@ -278,6 +278,25 @@ pub(crate) fn lookup_udp_available(key: &TuplesKey) -> Result<Option<&'static mu
     }
 }
 
+/// [honk-android] Returns true when `key` points to a non-retiring, expired
+/// native-direct (offload or `direct(must)`) UDP entry with no userspace proxy
+/// or staging state. Callers may re-evaluate the live policy instead of
+/// blackholing packets while awaiting janitor reclamation.
+#[inline(always)]
+pub(crate) fn is_expired_native_direct_udp(key: &TuplesKey) -> bool {
+    if tuple_retiring(key) {
+        return false;
+    }
+    let Some(lc) = crate::flow::conn_lifecycle(key) else {
+        return false;
+    };
+    if !lc.is_native_direct || lc.state != UdpDecisionState::None as u8 {
+        return false;
+    }
+    let now = unsafe { bpf_ktime_get_ns() };
+    now.saturating_sub(lc.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS
+}
+
 /// Queued decisions keep a userspace-owned clock until their final state is published.
 #[inline(always)]
 pub fn renew_udp_reply(
@@ -439,12 +458,11 @@ pub fn observe_reverse_udp(key: &TuplesKey) {
 pub fn reverse_udp_available(key: &TuplesKey, learn: bool) -> bool {
     match lookup_udp_available(key) {
         Err(()) => {
-            // [honk-android] An expired native-direct offload entry has zero
-            // userspace proxy/handoff state; allow its replies through while
-            // janitor retires the stale map slot instead of dropping packets.
-            !tuple_retiring(key)
-                && crate::flow::conn_lifecycle(key)
-                    .is_some_and(|lc| lc.is_offload && lc.state == UdpDecisionState::None as u8)
+            // [honk-android] An expired native-direct (offload or `direct(must)`)
+            // entry has zero userspace proxy/handoff state; allow its replies
+            // through while janitor retires the stale map slot instead of
+            // dropping packets.
+            is_expired_native_direct_udp(key)
         }
         Ok(Some(_)) => true,
         Ok(None) => {

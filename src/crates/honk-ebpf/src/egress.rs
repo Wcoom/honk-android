@@ -821,10 +821,7 @@ fn do_tproxy_wan_egress_udp(
                     // [honk-android] Allow native-direct UDP traffic through
                     // while an expired offload slot awaits janitor retirement
                     // (offload entries have zero userspace proxy/handoff state).
-                    if let Some(lc) = crate::flow::conn_lifecycle(&tuples.five)
-                        && lc.is_offload
-                        && lc.state == UdpDecisionState::None as u8
-                    {
+                    if crate::contrack::udp::is_expired_native_direct_udp(&tuples.five) {
                         return Err(TC_ACT_UNSPEC);
                     }
                     if crate::maps::CONN_STATE_MAP.get_ptr(&tuples.five).is_none() {

@@ -90,7 +90,7 @@ function packageList(root, names = ['zeta', '@scope/beta', 'nolicence', '@react-
 }
 
 it('ships every licence file NOTICE cites', () => {
-  const cited = citedLicenses(readFileSync(join(ROOT, 'NOTICE'), 'utf8'));
+  const cited = citedLicenses(readFileSync(join(ROOT, 'NOTICE'), 'utf8').replace(/\r\n/g, '\n'));
   expect(cited.length).toBeGreaterThan(0);
   expect(cited.filter(path => !PROGRAM_LICENSES.some(id => path === `LICENSES/${id}.txt`))).toEqual([]);
   expect(PROGRAM_LICENSES.filter(id => !existsSync(join(ROOT, 'LICENSES', `${id}.txt`)))).toEqual([]);
@@ -102,7 +102,7 @@ it.each([
   ['CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/legalcode'],
   ['CC BY-SA 4.0', 'https://creativecommons.org/licenses/by-sa/4.0/legalcode']
 ])('NOTICE links %s by its URI', (name, uri) => {
-  const notice = readFileSync(join(ROOT, 'NOTICE'), 'utf8');
+  const notice = readFileSync(join(ROOT, 'NOTICE'), 'utf8').replace(/\r\n/g, '\n');
   expect(notice).toContain(`licensed under ${name}:\n${uri}\n`);
   expect(PROGRAM_LICENSES.filter(id => id.startsWith('CC'))).toEqual([]);
 });

@@ -840,10 +840,20 @@ fn lan_ingress_udp_pre(ctx: &TcContext) -> Verdict {
     if !short_lived_udp {
         // Refusal is not a miss: expired/Preparing tuples never reach probing
         // or new-flow publication.
-        if let Some(state) =
-            crate::contrack::udp::lookup_udp_available(&pkt.tuples.five).map_err(|_| TC_ACT_SHOT)?
-        {
-            return cached_udp_decision(ctx, 0, pkt, state);
+        // [honk-android] Exception: an expired native-direct (offload or
+        // `direct(must)`) UDP entry has zero userspace proxy/handoff state;
+        // let it proceed directly to `lan_ingress_udp_route` (bypassing local
+        // socket probing) to re-evaluate the live direct policy instead of
+        // blackholing packets while awaiting janitor reclamation.
+        match crate::contrack::udp::lookup_udp_available(&pkt.tuples.five) {
+            Ok(Some(state)) => return cached_udp_decision(ctx, 0, pkt, state),
+            Ok(None) => {}
+            Err(()) => {
+                if crate::contrack::udp::is_expired_native_direct_udp(&pkt.tuples.five) {
+                    return Ok(LAN_CONTINUE_UDP_ROUTE as c_long);
+                }
+                return Err(TC_ACT_SHOT);
+            }
         }
     }
 
@@ -928,6 +938,7 @@ fn do_tproxy_lan_ingress_udp_route(ctx: &TcContext, link_h_len: u32) -> Verdict 
     }
 
     let short_lived_udp = crate::contrack::is_short_lived_udp_traffic(&pkt.tuples.five);
+    let mut expired_native_direct_reuse = false;
     if !short_lived_udp {
         if let Some(incarnation) =
             crate::contrack::udp::claim_udp_preparing_scratch(&pkt.tuples.five, &pkt.ethh.src_addr)
@@ -935,6 +946,8 @@ fn do_tproxy_lan_ingress_udp_route(ctx: &TcContext, link_h_len: u32) -> Verdict 
             pkt.incarnation = incarnation;
         } else if let Some(state) = crate::contrack::udp::lookup_udp_seen(&pkt.tuples.five) {
             return cached_udp_decision(ctx, link_h_len, pkt, state);
+        } else if crate::contrack::udp::is_expired_native_direct_udp(&pkt.tuples.five) {
+            expired_native_direct_reuse = true;
         } else {
             return Err(TC_ACT_SHOT);
         }
@@ -969,7 +982,7 @@ fn do_tproxy_lan_ingress_udp_route(ctx: &TcContext, link_h_len: u32) -> Verdict 
         Ok(result) => result,
         Err(_error) => {
             error!(ctx, target: "honk", "lan_ingress route fail: {}", _error);
-            if !short_lived_udp {
+            if !short_lived_udp && !expired_native_direct_reuse {
                 crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
             }
             return Err(TC_ACT_SHOT);
@@ -994,6 +1007,18 @@ fn do_tproxy_lan_ingress_udp_route(ctx: &TcContext, link_h_len: u32) -> Verdict 
     } else {
         decision.handoff_outbound()
     };
+
+    if expired_native_direct_reuse {
+        // [honk-android] Re-evaluated against the live policy without mutating
+        // the expired conntrack slot: pass through only if still native-direct,
+        // otherwise fail closed until janitor retires the slot.
+        if (outbound == OUTBOUND_DIRECT && must != 0) || offload_direct {
+            crate::stats::count_tx(ctx, meta_outbound);
+            ctx.skb.set_mark(mark | CLASSIFIED_MARK);
+            return Err(TC_ACT_OK);
+        }
+        return Err(TC_ACT_SHOT);
+    }
 
     pkt.trace_id = 0;
     if short_lived_udp {

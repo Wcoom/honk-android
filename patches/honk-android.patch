@@ -1,3 +1,283 @@
+diff --git a/curr/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..ccdd2f2
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,274 @@
++# AGENTS.md — honk
++
++Agent guide to understanding, building, testing, and modifying honk. Repository layout/conventions last verified against the tree on 2026-08-09.
++
++A rule is in force only while it is in context: re-read this file and the routed rules file when a conversation grows long or context is trimmed. Claims rest on current code and command output, not on memory or resemblance.
++
++<!-- task-routing:start -->
++## Task routing
++
++| Doing | Read first |
++|---|---|
++| any change | this file; also `.agents/skills/honk-change/SKILL.md` (the loop every PR here follows) |
++| honk-config, honk-tool, `doc/*/reference`, `dialect.md`, or a core/outbound consumer of `Config`, `Node`, `derive_id`, group filters, DNS routing | `.agents/rules/configuration.md`; skill [`honk-config-change`](.agents/skills/honk-config-change/SKILL.md) |
++| outbound protocols and transports (gRPC, XHTTP, VLESS runtime, shared UDP sources), TCP/UDP connection establishment | `.agents/rules/outbound.md` |
++| group policy, Score, health or traffic feedback into Score | `.agents/rules/score.md` |
++| native API server, observation (`crate::observe`), log targets | `.agents/rules/native-api.md` |
++| kernel/userspace ABI, marks, netns, NFQUEUE, token states, or any item under Runtime invariants | `.agents/rules/datapath.md` |
++| real-kernel or eBPF work, `crates/honk-ebpf*`, `crates/honk-core/src/ebpf/`, mock-eBPF development | `.agents/rules/real-ebpf.md`; skill [`honk-real-ebpf-tests`](.agents/skills/honk-real-ebpf-tests/SKILL.md) |
++| placing or finding tests, benchmarks | `.agents/rules/test-locations.md` |
++| releases, CI workflows | `.agents/rules/release.md`; skill [`honk-release`](.agents/skills/honk-release/SKILL.md) |
++| deployment, security-sensitive paths | `.agents/rules/deployment.md`, `.agents/rules/security.md` |
++| reviewing a change | `.agents/rules/review.md` |
++| REALITY / xtls interop verification against live servers | `.agents/rules/maintainer-lab.md` (the maintainer's lab; not required for contributions) |
++<!-- task-routing:end -->
++
++Maintaining this guide: a rule that binds every change goes in this file; a subsystem's reference goes in its `.agents/rules/` file, in the section it belongs to. A new rules file gets a row in the routing table, and every file the table sends the reader to exists. `.agents/tools/` describes the one-time extraction and is not re-run on later edits. The CI mechanical review drops its documentation reminder when either `AGENTS.md` or `.agents/rules/` changes alongside code. Success signal for an edit here: the CI `docs` job (`lychee --offline --include-fragments` over `*.md`, `.agents/**/*.md`, `doc/**/*.md`, `changes/*.md`) passes.
++
++## Project overview
++
++`honk` is a Rust transparent-proxy engine for Linux, **inspired by** [dae](https://github.com/daeuniverse/dae) (eBPF datapath and configuration surface) and [sing-box](https://github.com/SagerNet/sing-box) (outbound groups, multi-protocol dialers, Clash-compatible API). It is not a line-for-line port of either: the kernel path uses TC hooks with a restricted native-BPF routing policy compiled from userspace, while the userspace outbound/control stack follows sing-box-oriented designs.
++
++- `honk-core` intercepts via TC redirect and userspace proxy relay. Ambiguous LAN UDP uses default-on NFQUEUE 320 when prerequisites pass (`global.nfqueue_enable: false` disables; see `.agents/rules/configuration.md`). Its owned nftables table/chain installs no global `iptables` TPROXY rules.
++- `honk-config` provides shared types/parsers for original dae `{ section { ... } }`, the primary and only documented config syntax.
++- Status: **experimental alpha**. Expect breaking changes.
++- License: **GPL-3.0-only**. Repository: <https://github.com/daeuniverse/honk>
++- Docs: `README.md` / `README.zh.md` (bilingual overview, feature checklist, TODO list); matching `doc/en/` / `doc/zh/` / `doc/zh-TW/` trees under `doc/`, indexed by `doc/README.md`. Each has `configuration.md`, `design/` (overview/datapath/routing/nfqueue/control-plane/dns/outbound/groups), `reference/` (global/nodes/groups/routing/dns/subscription/assets/experimental/api/cli), and `operations/` runbooks; per-release configuration changes that affect an existing configuration live in `doc/migration/{en,zh}/<tag>.md` (one file per release tag). Lab benchmark tooling, evidence, and bilingual docs live only on `bench`.
++
++## Repository layout
++
++```text
++.
++├── Cargo.toml / Cargo.lock   # Workspace manifest (release + release-musl profiles)
++├── Justfile                  # Day-to-day dev tasks (build, test, run, debug via clash API, cleanup)
++├── README.md / README.zh.md  # Bilingual project overview
++├── AGENTS.md                 # This file
++├── .agents/                  # rules/ (subsystem reference), skills/ (task skills), tools/ (the split scripts); see Task routing
++├── LICENSE                   # GPL-3.0-only
++├── config.dae                # Full-featured example config (production-leaning)
++├── config.min.dae            # Minimal example (good for --mock-ebpf dev)
++├── example.dae               # Annotated example (Chinese comments)
++├── doc/                      # en/ + zh/ doc trees: guide, design/, reference/, operations/; migration/{en,zh}/<tag>.md
++├── ci/                       # musl-builder.Dockerfile + build-musl.sh (alpine:3.24 static musl builds), fetch-doona.sh, CI gates and smoke scripts
++├── .github/workflows/        # release.yml: tag-triggered test + native x86_64/aarch64 builds + GitHub Release
++└── crates/
++    ├── honk-config           # Config schema + dae-syntax parser + share links (workspace member)
++    ├── honk-ebpf-common      # no_std shared eBPF/userspace types (workspace member)
++    ├── honk-nfqueue          # Raw-netlink NFQUEUE 320 + owned nftables table/chain (workspace member)
++    ├── honk-outbound         # Proxy handlers, groups, health checks (workspace member)
++    ├── honk-core             # eBPF proxy engine, library + `honk-core` binary (workspace member)
++    ├── honk-tool             # `honk-tool` CLI toolbox: `sub` subscription/node probing (workspace member)
++    └── honk-ebpf             # Kernel eBPF programs (EXCLUDED from workspace, own Cargo.lock)
++```
++
++Notable absences (referenced by older docs but **not in this tree**): `Makefile`, `scripts/`, `plan.md`, `run_tests.sh`, `test-honk.sh`, `log/`, and the vendored reference checkouts (`honk/`, `outbound/`, `sing-box/`; these paths are `.gitignore`d). The old `run` / `deploy` / `docker*` recipes were removed with those missing files; use `run-debug`, `run-dae`, and `deploy-vyos`. Those recipes called `scripts/debug-local.sh` / `scripts/deploy-gateway.sh` and an earlier `Dockerfile` / `docker-compose.yml`; today's root `Dockerfile` repackages a published release (`.agents/rules/deployment.md`). `test-routing` and its dependent `test-netns` share one complete disposable-VM gate; prepare its toolchain, objects and environment through `honk-real-ebpf-tests`, which keeps root-cgroup hooks inside the VM.
++
++## Technology stack
++
++- **Language:** Rust, edition 2024 (workspace-wide, including the eBPF crate).
++- **Async runtime:** Tokio (`full`).
++- **Allocator:** default-on `jemalloc` makes **jemalloc** global in shipped `honk-core` (musl malloc is slow under contention). Static musl builds compile `tikv-jemallocator` natively in `alpine:3.24` via `ci/build-musl.sh` (Rust uses jemalloc, C/C++ such as BoringSSL uses musl `mallocng`; `-stock` uses pure `mallocng`). `tikv-jemalloc-sys` lists `musl` in `NO_BG_THREAD_TARGETS`, so runtime `background_thread` stays off and unsupported on musl. Linux `main.rs` disables THP before Tokio, builds the runtime explicitly, and dispatches the top-level future onto a worker. jemalloc returns unused pages on its own decay schedule (no worker park hook or idle sweep); tune via `_RJEM_MALLOC_CONF` (`MALLOC_CONF` is ignored because symbols are `_rjem_`-prefixed).
++- **eBPF:** userspace [aya](https://github.com/aya-rs/aya) 0.16 (optional `ebpf` feature in `honk-core`); kernel side `aya-ebpf` 0.3 targeting `bpfel-unknown-none` (nightly + `-Zbuild-std=core` + `bpf-linker`).
++- **NFQUEUE:** `honk-nfqueue` uses raw `NETLINK_NETFILTER` for one fixed queue and its nftables transaction; no libnetfilter_queue/libmnl/libnftnl or firewall subprocess.
++- **HTTP APIs:** axum 0.8 + tower-http 0.7. Default-on `clash-api` enables WebSockets; independent opt-in `native-api` (build with `--features native-api` or `native-ui`; release builds include it) owns Hyper HTTP/1.1 and observation, config, probe, DNS, lifecycle and source-owned management, with its listener disabled until configured. Limits, ownership, observation and the embedded UI: `.agents/rules/native-api.md`. Config/auth: `.agents/rules/configuration.md`, `.agents/rules/security.md`.
++- **QUIC:** quinn 0.11 (TUIC/Juicity/Hysteria2 outbounds, DoQ/DoH3 DNS); congestion `bbr` builds the fork's BBRv3 or quinn's original BBR per `HONK_QUIC_BBR` (`quic.rs::congestion_factory`), and Brutal drives the fork's rate pacer through `pacer_rate`; `h3`/`h3-quinn` for DoH3 only — Hysteria2 ships its own minimal HTTP/3+QPACK layer. Core opts into h3's third-party-backend error visibility so DNS can distinguish typed endpoint loss from deterministic H3 response errors without parsing text. Keep that version-sensitive inspection private in `dns/transport/quic.rs`; upgrades must retain its failure-scope regression.
++- **TLS:** [boring](https://github.com/cloudflare/boring) 5.2.0 + tokio-boring 5.2.0 for proxy/DNS TCP TLS and QUIC via custom `quinn_proto::crypto` in `honk-outbound/src/quic/boring.rs`; webpki-root-certs CA roots. rustls supplies loopback wire interop tests and preserves the existing platform-verifier policy for HTTP downloads only. boring-sys builds BoringSSL from source with `cmake`, C compiler, `libclang` (bindgen). Pin all three Boring crates to 5.2.0; patch boring-sys to `https://github.com/Glassyiris/boring-sys`, revision `3beb573b65ecaa69b7eefe3c2fecd074b97facd2`, branch `boring-sys-5.2`. The fork adds REALITY-required `SSL_set1_client_x25519_private_key` and `SSL_set_client_hello_fixup_cb`. Rebase it before upgrading the stack.
++- **Persistence:** rusqlite 0.40 (`bundled`) for the state db (`state.rs`, `<data_dir>/state/honk.db`): the `--store db` revisions (`native_api/store/db.rs`), the runtime-state cache tables (`state/cache.rs`), subscription bodies (`subscription/store.rs`), the password-mode administrator (`native_api/auth.rs`) and the geodata sources (`native_api/geodata/sources.rs`); each except the revisions and the geodata sources imports its pre-state-db file once.
++- **Serialization:** serde, toml 1, serde_json, serde_yaml.
++- **Logging:** tracing + tracing-subscriber (`env-filter`, `json`); also `log`. Levels: Code style guidelines; quiet targets and `RUST_LOG` precedence: `.agents/rules/native-api.md` (Logs).
++- **HTTP downloads:** marked TCP or a routed tunnel + Hyper HTTP/1 + tokio-rustls/platform verifier for subscriptions, geodata and external UI downloads (one GET in `marked_http`); reqwest 0.13 supplies URL types and API test clients. Keep platform CA roots and SAN validation, redirect credential stripping, proxy authentication precedence, body caps and cancellation-owned connection drivers.
++- **Error handling:** anyhow + thiserror 2.
++- **Misc:** socket2, ipnet, aho-corasick, lru, dashmap, parking_lot, h2 0.4 (urltest probes + DoH), tokio-tungstenite (WS transport), zip (external-UI download only), libsystemd (only `sd_notify`), nix (POSIX/Linux syscall wrappers), aes-gcm/chacha20poly1305/blake3/sha1/sha2/hmac/hkdf/md-5.
++- **Dev/test:** tempfile, tokio-test, rcgen 0.14, tokio-tungstenite, criterion 0.8 (DNS and UDP benchmarks).
++
++See [design docs](doc/en/design/overview.md).
++
++## Build and test commands
++
++### Rust workspace
++
++```bash
++cargo check
++cargo build --release                 # whole workspace (needs cmake + C compiler + libclang for boring-sys)
++cargo build --release -p honk-core    # engine (default features: clash-api, jemalloc, rprx; mock eBPF)
++cargo test --all                      # full suite (see current validation guidance below)
++```
++
++The root `rust-toolchain.toml` pins the host compiler; `crates/honk-ebpf/rust-toolchain.toml` pins the eBPF compiler and components. Real-eBPF and standalone eBPF builds: `.agents/rules/real-ebpf.md`. CI and releases consume the same files: `.agents/rules/release.md`.
++
++### Justfile (preferred for day-to-day dev)
++
++| Recipe                                                                          | Purpose                                                                                                                                                                                                                                      |
++| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
++| `build` / `check` / `lint` / `fmt` / `fmt-check`                                              | `cargo build --release` / `check` / `clippy --all --all-targets --features honk-core/native-ui,honk-core/dns-syslog,honk-core/udp-bench,honk-core/dns-bench -- -D warnings` / `fmt --all` / `fmt --all -- --check`                                                                                                                                  |
++| `test-routing` | Complete pre-provisioned floor-kernel VM gate, including compiled routing goldens and failed-publication preservation; prerequisites in `honk-real-ebpf-tests` |
++| `test` / `test-ci` / `test-core` / `test-config` / `test-ebpf` | Test suites (`test` = full workspace; `test-ci` = nextest CI profile with `honk-core/native-ui,honk-core/dns-syslog`, per-test timeouts and JUnit; `test-core` = core + outbound unit/integration tests; `test-config` = config unit/integration tests; `test-ebpf` = honk-ebpf-common only) |
++| `test-netns` | Depends on `test-routing`, sharing its single disposable-VM run of routing, real NFQUEUE/eBPF, ownership, lifecycle and exact SO_MARK tests |
++| `outbound-ci` / `outbound-ci-e2e`                                               | honk-outbound gate (`ci/outbound-ci.sh`: fmt + clippy + honk-config & honk-outbound suites; `...-e2e` adds live hy2 e2e via `HONK_HY2_SERVER=`) — run after every outbound change                                                            |
++| `dns-ci`                                                                        | DNS subsystem gate (`ci/dns-ci.sh`: fmt + clippy + honk-config + honk-core dns/control + honk-outbound suites) — run after every DNS-path change                                                                                             |
++| `build-core` / `build-core-ebpf`                                                | honk-core with `ebpf` feature                                                                                                                                                                                                                |
++| `build-musl` / `build-musl-native` / `build-musl-embedded-ui` / `build-musl-tool` | Static host-arch (`x86_64`/`aarch64`) musl builds via `ci/build-musl.sh` (`alpine:3.24`, needs `docker`/`podman`; checks zero `INTERP`/`NEEDED` and `--version`). `build-musl` takes `features` (default `ebpf,native-api`, running `build-ebpf` if `ebpf` is set); `-native` builds exact `ebpf,native-api,rprx,jemalloc`; `-embedded-ui` fetches doona unless `HONK_DOONA_DIR` is set (`ebpf,native-ui`); `-tool` builds `honk-tool` |
++| `build-ebpf`                                                                    | eBPF object standalone (nightly, `bpfel-unknown-none`) — warns when `RUSTFLAGS` is set (it overrides the crate's `--btf` rustflags) and verifies the object actually has `.BTF` (aya refuses BTF-less objects)                               |
++| `run-debug`                                                                     | Build with ebpf, clean previous state, run with `config.dae` + external object                                                                                                                                                               |
++| `run-dae`                                                                       | Run with `config.dae` + `--mock-ebpf`                                                                                                                                                                                                        |
++| `debug-status` / `debug-config` / `debug-alive` / `debug-stats` / `watch-debug` | Query the clash HTTP API on :9090 (`/version`, `/configs`, `/proxies`, `/group/{n}/delay`, `/stats`, `/connections`)                                                                                                                         |
++| `bpf-progs` / `bpf-maps`                                                        | Inspect loaded BPF programs and pinned maps                                                                                                                                                                                                  |
++| `deploy-vyos HOST=...`                                                          | musl build + scp to a VyOS router                                                                                                                                                                                                            |
++| `clean` / `clean-all`                                                           | `cargo clean` / stop honk-core, remove `dae0`/`daens`, ephemeral BPF pins and policy routes while preserving `UDP_DECISION_SEQUENCE`                                                                                                         |
++| `cycle`                                                                         | `clean-all` + `build-core`                                                                                                                                                                                                                   |
++| `watch-core`                                                                    | `cargo watch` rebuild                                                                                                                                                                                                                        |
++
++`outbound-ci` runs all-target Clippy and crate test suites in separate `rprx`-off and `rprx`-on invocations; the config suite runs once. The weekly/manual `public-vless-loopback` lane separately runs the three public ignored `vless_udp` official-peer cases, the ignored official Vision uplink Direct case and the ignored shared-source sing-box matrix with pinned executables, not the legacy external-mask test.
++
++## Current validation guidance
++
++Repository status is current command output and CI; dated pass counts are history. `just test-routing` and `just test-netns` use the same complete pre-provisioned disposable-VM gate. Prepare the `routing-test` object, toolchain and VM environment as `honk-real-ebpf-tests` documents; that skill also names the host shortcuts that do not count as running the gate.
++
++DNS syslog auditing is a default-off `dns-syslog` feature, independent of API
++features. Builds without it use zero-sized audit hooks and reject enabled audit
++at startup. Wire contract: `doc/en/design/dns-syslog.md`; implementation rules: `.agents/rules/configuration.md`.
++
++`just test-ci` requires `cargo-nextest` and selects `.config/nextest.toml`'s `ci` profile: no retries, a three-minute per-test timeout and no fail-fast. JUnit is written to `target/nextest/ci/junit.xml`; CI uploads it on failure. Plain `cargo test` remains supported.
++
++```bash
++env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
++  cargo test --workspace --no-fail-fast
++cargo clippy --workspace --all-targets --features honk-core/udp-bench,honk-core/dns-bench -- -D warnings
++```
++
++Group-policy/scorer changes should run `cargo test -p honk-config group_policy`, `cargo test -p honk-outbound group::score`, and focused core Score/Clash tests before the workspace gate (Score needs no feature flag).
++
++For UDP, run focused `honk-outbound` SOCKS5/group, `honk-nfqueue` parser/verdict/rule,
++and `honk-core` control/NFQUEUE/token-transition/endpoint/reload/warm-up/Clash `/stats`
++tests before the workspace gate. Held-packet changes also require `just test-netns`:
++only the ignored root NFQUEUE test proves real nftables/queue/verdict semantics,
++not the unprivileged suite. Deployment A/B needs real eBPF/netns/upstreams and the
++`bench` lab harness. TLS backends and the HTTP-download exception: Technology stack.
++
++`routing::tests::test_geosite_*` need `geosite.dat`/`geoip.dat`. Both tests call `use_repo_geo_assets()`, which points `DAE_LOCATION_ASSET` at the checkout root, so files at the top of the checkout are the quickest local setup; otherwise the loader falls through the documented geo asset search order, which is how CI's `/etc/dae` install works, and the tests fail for a reason unrelated to the change under test.
++Unset `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` so HTTP clients fetch loopback addresses directly.
++The maintainer's REALITY interop lab: `.agents/rules/maintainer-lab.md` (not required for contributions); it also records the REALITY lab peer's target-record limit.
++
++## Change workflow
++
++The steps live in skill `honk-change`; this section sets how deep each step goes.
++
++### Risk classes
++
++| Class | Covers | Plan | Proof | Review |
++|---|---|---|---|---|
++| Low | docs, tests only | the commit message | the checks of the touched area (link check, the changed tests run) | read your own diff |
++| Medium | config, features a human assigns, and the refactors and tests `CONTRIBUTING.md` §3 allows an agent to originate, all outside §2 | a short plan, reviewed before code | tests for the changed behaviour, plus the impact inventory | a reviewer with fresh context |
++| High | `CONTRIBUTING.md` §2 areas, any invariant named in this file (Runtime invariants and the sections it links), hot-path performance | a written plan, reviewed before code | a test that fails without the fix, every behaviour hunk ablated, and the VM gate (`just test-netns`) when the change reaches eBPF, NFQUEUE, held packets or routing | `CONTRIBUTING.md` §6 deep review |
++
++When unsure, take the higher class. `CONTRIBUTING.md` §2 changes must be originated by a human, unless the §11 domain-expert exception applies; an agent may analyze, review and suggest there. Signal: the plan and the PR's Verified section name the class and the proof that ran.
++
++### Diagnosis
++
++- **Read to the end of the path before describing a defect.** The trigger, the consequence, and the absence of a thing are each bounded by code you have not opened yet: the callee, the caller, the consumer that clamps the value, the search that would have settled it.
++- **Fix where the paths converge**, not where you first saw the failure: a guard on one loader leaves its siblings failing open.
++
++### Ablation
++
++A multi-hunk change proves each behaviour hunk: revert that hunk alone, run the covering tests and watch one fail. High ablates every behaviour hunk. Low and Medium ablate each one or list the unablated hunks in the PR's Verified section. Docs, comments and pure moves have no behaviour hunk; say so instead.
++
++### Flaky tests
++
++A flaky test is red. Fix it, or quarantine it (ignored, with a reason naming an owner and a date) in the PR that found it. CI does not retry: `.config/nextest.toml`'s `ci` profile has no retries, and it stays that way.
++
++### Checks and gates
++
++- **A check that could not run did not pass.** If a gate is missing, errors, or produces no output, say so; empty output reads exactly like a clean run.
++- A new check or gate script proves itself before it guards anything: it fails on a planted violation and fails when its selection scans nothing, as `ci/run-exact-ignored-tests.sh` and the routing-golden CI step do. Exit codes: 0 clean, 1 violation found, 2 could not run.
++
++### Performance baselines
++
++Hot-path changes (dial, relay, Shadowsocks/VLESS streams, DNS, reload) carry a before/after measurement on the same host with its load recorded. Repeat the runs before calling a difference real. Harnesses and their run rules: `.agents/rules/test-locations.md` (Benchmarks); lab and deployment harnesses live on branch `bench`.
++
++### Stop points
++
++Stop and ask before touching an area `CONTRIBUTING.md` §2 reserves, before anything leaves the machine, and before discarding work someone else may want; otherwise continue.
++
++## Code style guidelines
++
++- Rust source files carry no SPDX/copyright headers; licensing and attribution live in the root `README.md`/`LICENSE`.
++- Prefer `anyhow::Result` for application/binary code and `thiserror` for library error types.
++- Use `tracing` macros for logging; prefer structured fields (`info!(network = "tcp", outbound = %name, ...)`). Levels follow frequency × actionability: ERROR only when configured function is lost until an operator acts (committed-degraded activation, process exit, permanent subsystem death, invariant breach); WARN once per entered degraded state (fallback, ceiling, node/group unavailable, rejected candidate with the old config intact); INFO for low-rate lifecycle, operator outcomes and recovery; DEBUG for single connection/request/query outcomes and periodic maintenance. Log a failure once, at the layer that owns its stats/Score/recovery; repeat a persisting state at DEBUG, not per tick. A failure that repeats per query with no episode boundary (DNS SERVFAIL, singleflight saturation) uses `logging::warn_throttled!`: WARN at most every 10 s per site. Native `/api/v1/logs`, Clash `/logs` and the console all receive these levels.
++- Use `tokio` async/await and `tokio::select!` for long-lived loops.
++- Kernel/userspace structs belong in `honk-ebpf-common`; follow its stable `#[repr(C)]` layout and coordinated `honk-ebpf`/`honk-core` map-writer change rules.
++- Follow `cargo fmt --all` and keep `just lint` (all targets with `honk-core/native-ui,honk-core/udp-bench,honk-core/dns-bench`) and `cargo clippy --workspace --all-targets --no-default-features --features honk-core/udp-bench,honk-core/dns-bench -- -D warnings` clean.
++- Match the surrounding file's idioms; make minimal, scoped changes (no opportunistic cleanups).
++
++## Commits and pull requests
++
++- **Commits:** `type(scope): one short imperative line`: `feat|fix|refactor|perf|test|docs|style|bench(<area>)`, no body, no markdown. Each commit stands alone and leaves the tree building; multi-part work is more commits, and fixups are squashed before pushing rather than pushed.
++- **Changelog:** a PR touching `crates/`, `Cargo.toml`, `Cargo.lock`, `ci/fetch-doona.sh` or `.github/ci/pins.env` adds `changes/<branch-slug>.md`; format and exemptions are in [changes/README.md](changes/README.md). CI fails without it unless a maintainer applies the `no-changelog` label.
++- **PR bodies:** English or Simplified Chinese, one short paragraph under each of `## Problem / 问题`, `## How I fixed it / 解决方法` and `## Verified / 验证`, in that order: what is wrong, what changed, what was checked. Follow the single bilingual `.github/pull_request_template.md` and link long evidence instead of pasting it. Start the pull request body from that template, also when you open it with `gh pr create --body` or the API, which leave it empty. Keep its checklist, check only true boxes, and check exactly one of its two AI-disclosure boxes (`CONTRIBUTING.md` §5). For an outside contributor, `template-check` closes a pull request that drops a required box, does not check exactly one of the two AI boxes, or checks the unread or AI-agent box, and reopens it once the body is fixed.
++
++## Writing
++
++Applies to code comments, docs, PR and issue text.
++
++- **Lead with the result.** One point per sentence; no introduction or recap paragraphs.
++- **Claims need their line.** A consequence stated in a PR or an issue names the code producing it, or is narrowed until it can; say what you did not check. Line numbers come from `origin/main`, not your working tree.
++- **Label the unverified.** Mark anything not run or not read as such (for example `not run:` in Verified) rather than leaving it implied.
++- **Comment discipline: readable code; comments explain "why", the code says "what".** Allow module `//!` purpose/non-obvious architecture, public-item `///`, and short rationale/invariant/wire-format/upstream-parity/past-bug comments. Narrating/restating code is a defect. Ordinary logic should have near-zero comments (see `crates/honk-core/src/dns/runtime.rs`); prefer descriptive names/small functions. **Before closing each work phase, review touched comments and delete/rewrite stale behavior descriptions**; stale comments are defects.
++- **Language:** code comments and `doc/en/` docs are English; user docs are bilingual (`README.zh.md`, `doc/zh/`); update both when you change documented behavior. Chinese docs use Simplified Chinese, one script per document, with a space between Chinese and Latin letters or digits. `doc/zh-TW/` is the Traditional Chinese (Taiwan) copy of `doc/zh/` that daeuniverse.org serves; after changing `doc/zh/`, carry the same change into `doc/zh-TW/` with Taiwan wording.
++
++## Testing instructions
++
++- **A new test must fail without the change.** Remove the production hunk, run it, read the failure; a test that passes either way is not evidence. Read what already covers the behaviour first; several deliberate oddities here are pinned by one test (see Intentional designs). A deletion needs no test of its own. Multi-hunk changes: Change workflow, Ablation.
++- **Say which gates you ran and which you did not.** Running a subset is fine; reporting no limits after running a subset is not.
++- A flaky test counts as a failure: Change workflow, Flaky tests.
++- `cargo test --all`: unprivileged default workspace unit/integration suites using mock eBPF/loopback where appropriate. `just test-routing` and dependent `just test-netns` share the full isolated floor-kernel VM gate, including routing goldens, failed-publication preservation, real NFQUEUE/eBPF and guarded root-cgroup fixtures.
++- Test locations: `.agents/rules/test-locations.md`.
++- Older standalone netns/podman scripts mentioned in stale docs are absent; use the supported `just test-netns` gate above.
++
++## Intentional designs
++
++Behaviour that looks like a defect but is deliberate. Reviewers skip these unless the change alters them; a change that does alter one says so in its plan.
++
++| Behaviour | Reason | Ruling source |
++|---|---|---|
++| Direct eBPF offload traffic is not counted in stats | performance | maintainer, 2026-10-04 |
++| VLESS permits UDP/443 by default, including base Vision | users block QUIC through routing | `.agents/rules/configuration.md` |
++| VLESS Auto keeps native UDP on 53/443 without Vision instead of Single XUDP | Single XUDP measured about half the goodput and 1.9-3.3× the CPU per MB | `.agents/rules/outbound.md` (UDP transport invariant) |
++| A dead outbound drops new flows; there is no implicit `direct` fallback | fail-closed | Runtime invariants: Fail-closed on dead outbounds |
++| A group exit needs no independent direct probe; confirmed faults still gate the affected proxy or path | an exit may be reachable only through a front | [Exit liveness](doc/en/reference/groups.md#exit-liveness) |
++| Real LAN self-protection only warns; it rejects no configuration and synthesizes no rules | advisory, not a connectivity guarantee | `.agents/rules/configuration.md` (Interface modes) |
++| Native probes, geodata and shared downloads have no address or port allowlist | whoever writes the configuration or controls subscription content decides those targets; provider content is trusted configuration | `.agents/rules/configuration.md`, `.agents/rules/security.md` |
++| Listener-secret values shorter than eight bytes are neither masked nor refused | not recorded | `.agents/rules/security.md` (Native source writes) |
++| A partial multi-asset geodata replacement is reported, not rolled back | after rename the new bytes are visible, so no rollback is claimed | `.agents/rules/security.md` (Native entry management) |
++| `MALLOC_CONF` has no effect; `_RJEM_MALLOC_CONF` tunes jemalloc | the crate prefixes jemalloc symbols and the variable | Technology stack |
++| Default logs silence `quinn::endpoint` | its driver-death ERROR duplicates the failure honk reports with context | `.agents/rules/native-api.md` (Logs) |
++| `honk-core proxy <group> <node>` persists nothing; `delay` times raw TCP | local-only commands that do not talk to the running engine | `.agents/rules/configuration.md` (CLI) |
++| `just test-routing` runs the complete VM gate, same as `test-netns` | routing contains root-cgroup cases | `.agents/skills/honk-real-ebpf-tests/SKILL.md` |
++
++## Notes for agents
++
++Configuration contracts (settings, dialect, `honk-tool`): `.agents/rules/configuration.md`. Deployment and security-sensitive paths: `.agents/rules/deployment.md`, `.agents/rules/security.md`.
++
++- Choose commands for the owning crate: workspace `cargo` skips `honk-ebpf`, which has separate `Cargo.lock` and nightly-only target.
++- Before behavior changes, read `doc/en/design/overview.md` and subsystem siblings in `doc/en/design/`, plus config guide/reference `doc/en/configuration.md` / `doc/en/reference/`. Update both `doc/en/` and `doc/zh/` for behavior changes.
++- If you add or remove workspace crates, update this file and the root `Cargo.toml` `[workspace] members` list.
++- README authorship disclosure: the maintainer focuses on eBPF; most userspace subsystems were largely AI-authored with partial review. Review userspace changes accordingly.
++
++### Runtime invariants
++
++Each item is an invariant named in this file for the High risk class and `CONTRIBUTING.md` §6. Its full contract lives in the linked section, which carries the same status as text in this file; a change to any of them is High.
++
++- Datapath, full text in [`.agents/rules/datapath.md`](.agents/rules/datapath.md#runtime-invariants):
++  - **Kernel/userspace ABI:** layouts, map key sizes, marks, state transitions and statistics keys change together across `honk-ebpf-common`, `honk-ebpf`, `honk-core` and their consumers ([Kernel and userspace ABI](.agents/rules/datapath.md#kernel-and-userspace-abi)).
++  - **Bypass mark:** originated sockets and transparent listeners carry the exact effective `global.so_mark_from_dae`.
++  - **Anyfrom UDP replies:** replies keep original-destination addressing and leave transparent TPROXY listeners out of the reply path.
++  - **Netns discipline:** `daens` is entered only through scoped synchronous `daens::with_daens_netns`, with no `.await` inside.
++  - **Datapath admission:** admission opens after every internal hook, listener and queue is ready, and closes before listener teardown.
++  - **NFQUEUE readiness and ownership**, **Fragmented LAN UDP53**, **Token-checked terminal state**, **NFQUEUE lifecycle.**
++  - **must/block are final:** Clash mode override leaves `block` and `must` results in force.
++  - **Fail-closed on dead outbounds** and **group connectivity** using ordinary group-OR or routed eligibility, with the sole-TCP-leaf exception.
++  - **Internal traffic is never proxied; broadcast/multicast passes through eBPF.**
++  - **Reserved outbound indices:** `0 Direct | 1 Block | 2+ user groups | 0xFC MustRules | 0xFD ControlPlaneRouting | 0xFE OR | 0xFF AND`.
++- **UDP transport invariant** and VLESS carrier ownership: [`.agents/rules/outbound.md`](.agents/rules/outbound.md#udp-transport-invariant); gRPC and XHTTP replay no application bytes ([gRPC and XHTTP](.agents/rules/outbound.md#grpc-and-xhttp)).
++- **Node identity and group filters:** `Node::derive_id()` is the sole identity source ([configuration](.agents/rules/configuration.md#node-identity-and-group-filters)).
++- **Score** evidence, serving pool and currency: [`.agents/rules/score.md`](.agents/rules/score.md).
++- **Native observation evidence** is source evidence of what executed, not a reconstruction from current state: [`.agents/rules/native-api.md`](.agents/rules/native-api.md#observation).
 diff --git a/crates/honk-config/src/config.rs b/crates/honk-config/src/config.rs
 index 01e0749..231a2da 100644
 --- a/crates/honk-config/src/config.rs
@@ -474,27 +754,6 @@ index adbf29c..ef47c9c 100644
      }
  
      async fn query_asis_tcp(
-diff --git a/crates/honk-core/src/dns/resolver.rs b/crates/honk-core/src/dns/resolver.rs
-index f714a8f..b6817d8 100644
---- a/crates/honk-core/src/dns/resolver.rs
-+++ b/crates/honk-core/src/dns/resolver.rs
-@@ -67,6 +67,16 @@ impl DnsResolver {
-     ) -> anyhow::Result<ResolvedAddr> {
-         self.service.resolve_name_for_source(domain, source).await
-     }
-+
-+    pub async fn resolve_for_verification(
-+        &self,
-+        domain: &str,
-+        source: SocketAddr,
-+    ) -> anyhow::Result<ResolvedAddr> {
-+        self.service
-+            .resolve_name_for_verification(domain, source)
-+            .await
-+    }
- }
- 
- fn build_forwarder_from_config(config: &DnsConfig) -> anyhow::Result<Arc<DnsForwarder>> {
 diff --git a/crates/honk-core/src/dns/resolver/tests/outcomes.rs b/crates/honk-core/src/dns/resolver/tests/outcomes.rs
 index d35d5d4..bf5098c 100644
 --- a/crates/honk-core/src/dns/resolver/tests/outcomes.rs
@@ -547,19 +806,27 @@ index d35d5d4..bf5098c 100644
 +    assert_eq!(verified.ipv4, ["192.0.2.10".parse::<IpAddr>().unwrap()]);
 +    assert_eq!(pool.counts(), [0, 0]);
 +}
-diff --git a/crates/honk-core/src/dns/response.rs b/crates/honk-core/src/dns/response.rs
-index bae92db..ed9f3f4 100644
---- a/crates/honk-core/src/dns/response.rs
-+++ b/crates/honk-core/src/dns/response.rs
-@@ -240,7 +240,7 @@ fn visit_message(
-         let qclass = read_u16(response, name_end + 2)?;
-         if let Some((expected_name, expected_type, expected_class)) =
-             expected.as_mut().and_then(Iterator::next)
--            && (&name[..length] != expected_name.as_wire()
-+            && (!name[..length].eq_ignore_ascii_case(expected_name.as_wire())
-                 || qtype != expected_type.get()
-                 || qclass != expected_class.get())
-         {
+diff --git a/crates/honk-core/src/dns/resolver.rs b/crates/honk-core/src/dns/resolver.rs
+index f714a8f..b6817d8 100644
+--- a/crates/honk-core/src/dns/resolver.rs
++++ b/crates/honk-core/src/dns/resolver.rs
+@@ -67,6 +67,16 @@ impl DnsResolver {
+     ) -> anyhow::Result<ResolvedAddr> {
+         self.service.resolve_name_for_source(domain, source).await
+     }
++
++    pub async fn resolve_for_verification(
++        &self,
++        domain: &str,
++        source: SocketAddr,
++    ) -> anyhow::Result<ResolvedAddr> {
++        self.service
++            .resolve_name_for_verification(domain, source)
++            .await
++    }
+ }
+ 
+ fn build_forwarder_from_config(config: &DnsConfig) -> anyhow::Result<Arc<DnsForwarder>> {
 diff --git a/crates/honk-core/src/dns/response/tests.rs b/crates/honk-core/src/dns/response/tests.rs
 index e5321d9..dac7b50 100644
 --- a/crates/honk-core/src/dns/response/tests.rs
@@ -581,6 +848,19 @@ index e5321d9..dac7b50 100644
 +    assert_eq!(&rendered[0..2], &[0x43, 0x21]);
 +    assert_eq!(u16::from_be_bytes([rendered[6], rendered[7]]), 1);
 +}
+diff --git a/crates/honk-core/src/dns/response.rs b/crates/honk-core/src/dns/response.rs
+index bae92db..ed9f3f4 100644
+--- a/crates/honk-core/src/dns/response.rs
++++ b/crates/honk-core/src/dns/response.rs
+@@ -240,7 +240,7 @@ fn visit_message(
+         let qclass = read_u16(response, name_end + 2)?;
+         if let Some((expected_name, expected_type, expected_class)) =
+             expected.as_mut().and_then(Iterator::next)
+-            && (&name[..length] != expected_name.as_wire()
++            && (!name[..length].eq_ignore_ascii_case(expected_name.as_wire())
+                 || qtype != expected_type.get()
+                 || qclass != expected_class.get())
+         {
 diff --git a/crates/honk-core/src/dns/service/name_resolution.rs b/crates/honk-core/src/dns/service/name_resolution.rs
 index e128eac..a73f911 100644
 --- a/crates/honk-core/src/dns/service/name_resolution.rs
@@ -774,6 +1054,45 @@ index c8a5ffe..d885c87 100644
              }
          },
          active_tasks,
+diff --git a/crates/honk-core/src/ebpf/interface/tests.rs b/crates/honk-core/src/ebpf/interface/tests.rs
+index c74a3f0..84fe059 100644
+--- a/crates/honk-core/src/ebpf/interface/tests.rs
++++ b/crates/honk-core/src/ebpf/interface/tests.rs
+@@ -729,8 +729,6 @@ fn local_ip_interface_never_names_a_refused_root() {
+ 
+ #[test]
+ fn commit_replaces_existing_add_and_ignores_missing_removals() {
+-    use std::os::fd::AsRawFd;
+-
+     use Direction::{Egress, Ingress};
+     use TcProgram::{LanEgressL2, LanIngressL2, WanEgressL2, WanIngressL3};
+ 
+@@ -740,12 +738,14 @@ fn commit_replaces_existing_add_and_ignores_missing_removals() {
+         program,
+         interface: format!("v{index}"),
+     };
+-    let fd = || -> OwnedFd { std::fs::File::open("/dev/null").unwrap().into() };
++    let fd = || -> BindingHandle {
++        BindingHandle::Tcx(std::fs::File::open("/dev/null").unwrap().into())
++    };
+ 
+     let old = binding(2, Ingress, LanIngressL2);
+     let other = binding(3, Egress, LanEgressL2);
+     let mut owned = vec![(old.clone(), 10, fd()), (other.clone(), 11, fd())];
+-    let first_fd = owned[0].2.as_raw_fd();
++    let first_fd = owned[0].2.as_tcx_raw_fd();
+     let updated = binding(2, Ingress, WanIngressL3);
+     let commit = BindingCommit {
+         add: vec![(updated.clone(), 12, fd())],
+@@ -762,7 +762,7 @@ fn commit_replaces_existing_add_and_ignores_missing_removals() {
+     );
+     let closed = commit.apply_to(&mut owned);
+     assert_eq!(closed.len(), 1);
+-    assert_eq!(closed[0].as_raw_fd(), first_fd);
++    assert_eq!(closed[0].as_tcx_raw_fd(), first_fd);
+     assert_eq!(owned.len(), 2);
+     assert_eq!(owned[0].0, updated);
+     assert_eq!(owned[0].1, 12);
 diff --git a/crates/honk-core/src/ebpf/interface.rs b/crates/honk-core/src/ebpf/interface.rs
 index 4901b24..fccb2cb 100644
 --- a/crates/honk-core/src/ebpf/interface.rs
@@ -885,45 +1204,19 @@ index 4901b24..fccb2cb 100644
      } else {
          None
      };
-diff --git a/crates/honk-core/src/ebpf/interface/tests.rs b/crates/honk-core/src/ebpf/interface/tests.rs
-index c74a3f0..84fe059 100644
---- a/crates/honk-core/src/ebpf/interface/tests.rs
-+++ b/crates/honk-core/src/ebpf/interface/tests.rs
-@@ -729,8 +729,6 @@ fn local_ip_interface_never_names_a_refused_root() {
- 
- #[test]
- fn commit_replaces_existing_add_and_ignores_missing_removals() {
--    use std::os::fd::AsRawFd;
--
-     use Direction::{Egress, Ingress};
-     use TcProgram::{LanEgressL2, LanIngressL2, WanEgressL2, WanIngressL3};
- 
-@@ -740,12 +738,14 @@ fn commit_replaces_existing_add_and_ignores_missing_removals() {
-         program,
-         interface: format!("v{index}"),
-     };
--    let fd = || -> OwnedFd { std::fs::File::open("/dev/null").unwrap().into() };
-+    let fd = || -> BindingHandle {
-+        BindingHandle::Tcx(std::fs::File::open("/dev/null").unwrap().into())
-+    };
- 
-     let old = binding(2, Ingress, LanIngressL2);
-     let other = binding(3, Egress, LanEgressL2);
-     let mut owned = vec![(old.clone(), 10, fd()), (other.clone(), 11, fd())];
--    let first_fd = owned[0].2.as_raw_fd();
-+    let first_fd = owned[0].2.as_tcx_raw_fd();
-     let updated = binding(2, Ingress, WanIngressL3);
-     let commit = BindingCommit {
-         add: vec![(updated.clone(), 12, fd())],
-@@ -762,7 +762,7 @@ fn commit_replaces_existing_add_and_ignores_missing_removals() {
-     );
-     let closed = commit.apply_to(&mut owned);
-     assert_eq!(closed.len(), 1);
--    assert_eq!(closed[0].as_raw_fd(), first_fd);
-+    assert_eq!(closed[0].as_tcx_raw_fd(), first_fd);
-     assert_eq!(owned.len(), 2);
-     assert_eq!(owned[0].0, updated);
-     assert_eq!(owned[0].1, 12);
+diff --git a/crates/honk-core/src/ebpf/mock/backend.rs b/crates/honk-core/src/ebpf/mock/backend.rs
+index 8b75537..0784a5e 100644
+--- a/crates/honk-core/src/ebpf/mock/backend.rs
++++ b/crates/honk-core/src/ebpf/mock/backend.rs
+@@ -855,7 +855,7 @@ impl EbpfBackend for MockEbpfBackend {
+     fn commit_interface_bindings(
+         &mut self,
+         commit: ebpf::interface::BindingCommit,
+-    ) -> Vec<std::os::fd::OwnedFd> {
++    ) -> Vec<ebpf::interface::BindingHandle> {
+         self.binding_commits
+             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         commit.apply_to(&mut self.bound_interfaces)
 diff --git a/crates/honk-core/src/ebpf/mock.rs b/crates/honk-core/src/ebpf/mock.rs
 index 0da73f0..2fb9124 100644
 --- a/crates/honk-core/src/ebpf/mock.rs
@@ -941,19 +1234,6 @@ index 0da73f0..2fb9124 100644
      pub routing_publication_order: Vec<MockRoutingPublicationWrite>,
      #[cfg(feature = "reload-bench-counters")]
      routing_map_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
-diff --git a/crates/honk-core/src/ebpf/mock/backend.rs b/crates/honk-core/src/ebpf/mock/backend.rs
-index 8b75537..0784a5e 100644
---- a/crates/honk-core/src/ebpf/mock/backend.rs
-+++ b/crates/honk-core/src/ebpf/mock/backend.rs
-@@ -855,7 +855,7 @@ impl EbpfBackend for MockEbpfBackend {
-     fn commit_interface_bindings(
-         &mut self,
-         commit: ebpf::interface::BindingCommit,
--    ) -> Vec<std::os::fd::OwnedFd> {
-+    ) -> Vec<ebpf::interface::BindingHandle> {
-         self.binding_commits
-             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-         commit.apply_to(&mut self.bound_interfaces)
 diff --git a/crates/honk-core/src/ebpf/mod.rs b/crates/honk-core/src/ebpf/mod.rs
 index 79cbd25..c3df191 100644
 --- a/crates/honk-core/src/ebpf/mod.rs
@@ -968,7 +1248,7 @@ index 79cbd25..c3df191 100644
      /// Atomically publish a complete compiled routing plan into an inactive slot.
      /// Implementations stage every generation-owned fact map and program before
 diff --git a/crates/honk-core/src/ebpf/real/attach.rs b/crates/honk-core/src/ebpf/real/attach.rs
-index a3038f8..8fb1d2b 100644
+index a3038f8..f97a009 100644
 --- a/crates/honk-core/src/ebpf/real/attach.rs
 +++ b/crates/honk-core/src/ebpf/real/attach.rs
 @@ -34,9 +34,24 @@ impl RealEbpfBackend {
@@ -998,15 +1278,17 @@ index a3038f8..8fb1d2b 100644
              version.0,
              version.1,
              version.2
-@@ -220,6 +235,7 @@ impl RealEbpfBackend {
+@@ -220,6 +235,9 @@ impl RealEbpfBackend {
              .map_err(|error| anyhow::anyhow!("required socket identity capture: {error}"))?;
          let cgroup_file = std::fs::File::open(&cgroup_path)
              .map_err(|e| anyhow::anyhow!("open cgroup {}: {}", cgroup_path, e))?;
-+        upgrade_android_cgroup_legacy_hooks(&cgroup_file);
++        if is_android_runtime() {
++            upgrade_android_cgroup_legacy_hooks(&cgroup_file);
++        }
          let (create_name, cg_addr_names) = match pname_mode {
              process_name::PnameCaptureMode::Argv0 => (
                  "tproxy_wan_cg_sock_create",
-@@ -252,7 +268,7 @@ impl RealEbpfBackend {
+@@ -252,7 +270,7 @@ impl RealEbpfBackend {
          let link_id = p
              .attach(&cgroup_file, aya::programs::CgroupAttachMode::Single)
              .map_err(|error| {
@@ -1015,16 +1297,18 @@ index a3038f8..8fb1d2b 100644
              })?;
          cgroup_sock_links.push(p.take_link(link_id)?);
          for name in &cg_addr_names {
-@@ -268,7 +284,7 @@ impl RealEbpfBackend {
+@@ -268,7 +286,9 @@ impl RealEbpfBackend {
              let link_id = p
                  .attach(&cgroup_file, aya::programs::CgroupAttachMode::Single)
                  .map_err(|error| {
 -                    anyhow::anyhow!("required socket identity program {name} attach: {error}")
-+                    anyhow::anyhow!("required socket identity program {name} attach: {error} / debug={error:?}")
++                    anyhow::anyhow!(
++                        "required socket identity program {name} attach: {error} / debug={error:?}"
++                    )
                  })?;
              cgroup_sock_addr_links.push(p.take_link(link_id)?);
          }
-@@ -411,6 +427,16 @@ impl RealEbpfBackend {
+@@ -411,6 +431,19 @@ impl RealEbpfBackend {
          }
          let name = std::ffi::CString::new(iface)
              .map_err(|e| anyhow::anyhow!("interface name '{}': {}", iface, e))?;
@@ -1036,15 +1320,29 @@ index a3038f8..8fb1d2b 100644
 +            && let Err(err) =
 +                crate::netlink::NlSock::new().and_then(|mut nl| nl.tc_ensure_clsact(ifindex))
 +        {
-+            warn!("tc_ensure_clsact('{}', ifindex={}) failed: {}", iface, ifindex, err);
++            warn!(
++                "tc_ensure_clsact('{}', ifindex={}) failed: {}",
++                iface, ifindex, err
++            );
 +        }
          let id = p
              .attach(name.as_c_str(), dir)
              .map_err(|e| anyhow::anyhow!("attach '{}': {} (raw={:?})", prog, e, e))?;
-@@ -429,3 +455,75 @@ impl RealEbpfBackend {
+@@ -429,3 +462,97 @@ impl RealEbpfBackend {
          Self::attach_tc_at(bpf, prog, iface, aya::programs::TcAttachType::Ingress)
      }
  }
++
++/// [honk-android] Detect Android userspace at runtime (even when built as a
++/// static `aarch64-unknown-linux-musl` binary) so Android-specific legacy
++/// cgroup hook migration never runs on standard Linux hosts where an exclusive
++/// hook (e.g. `sock_ops`) must report a conflict instead of being migrated.
++fn is_android_runtime() -> bool {
++    Path::new("/system/build.prop").is_file()
++        || Path::new("/system/bin/app_process64").is_file()
++        || Path::new("/system/bin/app_process").is_file()
++        || Path::new("/apex/com.android.conscrypt/cacerts").is_dir()
++}
 +
 +/// [honk-android] Android netd pre-attaches 15 BPF programs to the root cgroup
 +/// in legacy mode (`attach_flags == 0`). The kernel refuses any `BPF_LINK_CREATE`
@@ -1053,9 +1351,7 @@ index a3038f8..8fb1d2b 100644
 +/// (`attach_flags == 0` with `prog_cnt > 0`), and if so, detach each program and
 +/// immediately re-attach the exact same program FD with `BPF_F_ALLOW_MULTI`.
 +fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
-+    use aya_obj::generated::{
-+        BPF_F_ALLOW_MULTI, bpf_attach_type::*, bpf_attr, bpf_cmd::*,
-+    };
++    use aya_obj::generated::{BPF_F_ALLOW_MULTI, bpf_attach_type::*, bpf_attr, bpf_cmd::*};
 +    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 +
 +    let cgroup_fd = cgroup_file.as_raw_fd() as u32;
@@ -1090,7 +1386,9 @@ index a3038f8..8fb1d2b 100644
 +        for &id in &prog_ids[..count] {
 +            let mut gattr: bpf_attr = unsafe { core::mem::zeroed() };
 +            gattr.__bindgen_anon_6.__bindgen_anon_1.prog_id = id;
-+            if let Ok(fd) = unsafe { super::syscall::bpf_syscall(BPF_PROG_GET_FD_BY_ID as _, &mut gattr) } {
++            if let Ok(fd) =
++                unsafe { super::syscall::bpf_syscall(BPF_PROG_GET_FD_BY_ID as _, &mut gattr) }
++            {
 +                fds.push((id, unsafe { OwnedFd::from_raw_fd(fd as i32) }));
 +            }
 +        }
@@ -1109,10 +1407,21 @@ index a3038f8..8fb1d2b 100644
 +            aattr.__bindgen_anon_5.attach_bpf_fd = prog_fd.as_raw_fd() as u32;
 +            aattr.__bindgen_anon_5.attach_type = attach_type;
 +            aattr.__bindgen_anon_5.attach_flags = BPF_F_ALLOW_MULTI;
-+            if let Err(errno) = unsafe { super::syscall::bpf_syscall(BPF_PROG_ATTACH as _, &mut aattr) } {
-+                warn!(attach_type, prog_id = *id, errno, "failed to upgrade legacy cgroup hook to multi");
++            if let Err(errno) =
++                unsafe { super::syscall::bpf_syscall(BPF_PROG_ATTACH as _, &mut aattr) }
++            {
++                warn!(
++                    attach_type,
++                    prog_id = *id,
++                    errno,
++                    "failed to upgrade legacy cgroup hook to multi"
++                );
 +            } else {
-+                info!(attach_type, prog_id = *id, "upgraded Android legacy cgroup hook to BPF_F_ALLOW_MULTI");
++                info!(
++                    attach_type,
++                    prog_id = *id,
++                    "upgraded Android legacy cgroup hook to BPF_F_ALLOW_MULTI"
++                );
 +            }
 +        }
 +    }
@@ -1545,6 +1854,29 @@ index dd3fbca..ad0f00e 100644
  pub(super) fn commit_program_batch(
      batch: super::programs::TcProgramBatch,
      mut publish: impl FnMut(PreparedTcProgram) -> anyhow::Result<()>,
+diff --git a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs b/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
+index 9965f81..1b13733 100644
+--- a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
++++ b/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
+@@ -1,6 +1,6 @@
+ use super::*;
+ use crate::degradations::{Component, Degradations};
+-use crate::ebpf::interface::{Binding, Direction, TcProgram};
++use crate::ebpf::interface::{Binding, BindingHandle, Direction, TcProgram};
+ use crate::ebpf::real::interface_state::SysctlKey;
+ use crate::ebpf::test_support::link;
+ use crate::netlink::LinkSnapshot;
+@@ -49,8 +49,8 @@ fn topology() -> Topology {
+     }
+ }
+ 
+-fn fake_fd() -> OwnedFd {
+-    std::fs::File::open("/dev/null").unwrap().into()
++fn fake_fd() -> BindingHandle {
++    BindingHandle::Tcx(std::fs::File::open("/dev/null").unwrap().into())
+ }
+ 
+ /// A kernel-free `apply` with the same contract: diff by `(ifindex,
 diff --git a/crates/honk-core/src/ebpf/real/iface_watch.rs b/crates/honk-core/src/ebpf/real/iface_watch.rs
 index 625e037..5a8c26b 100644
 --- a/crates/honk-core/src/ebpf/real/iface_watch.rs
@@ -1574,29 +1906,6 @@ index 625e037..5a8c26b 100644
  // Events are a wakeup hint only — reconcile re-reads ground truth — but a
  // dropped datagram would stall a pending interface forever, so a slow ticker
  // backstops the subscription (and is the only trigger without one).
-diff --git a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs b/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
-index 9965f81..1b13733 100644
---- a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
-+++ b/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
-@@ -1,6 +1,6 @@
- use super::*;
- use crate::degradations::{Component, Degradations};
--use crate::ebpf::interface::{Binding, Direction, TcProgram};
-+use crate::ebpf::interface::{Binding, BindingHandle, Direction, TcProgram};
- use crate::ebpf::real::interface_state::SysctlKey;
- use crate::ebpf::test_support::link;
- use crate::netlink::LinkSnapshot;
-@@ -49,8 +49,8 @@ fn topology() -> Topology {
-     }
- }
- 
--fn fake_fd() -> OwnedFd {
--    std::fs::File::open("/dev/null").unwrap().into()
-+fn fake_fd() -> BindingHandle {
-+    BindingHandle::Tcx(std::fs::File::open("/dev/null").unwrap().into())
- }
- 
- /// A kernel-free `apply` with the same contract: diff by `(ifindex,
 diff --git a/crates/honk-core/src/ebpf/real/interface_startup.rs b/crates/honk-core/src/ebpf/real/interface_startup.rs
 index 23519d5..b46b948 100644
 --- a/crates/honk-core/src/ebpf/real/interface_startup.rs
@@ -2141,8 +2450,75 @@ index dbf2d94..e184302 100644
          if let (Err(ipv4), Err(ipv6)) = (&ipv4, &ipv6) {
              anyhow::bail!("UDP receive hooks unavailable: IPv4: {ipv4:#}; IPv6: {ipv6:#}");
          }
+diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
+index acd435f..fa76f13 100644
+--- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
++++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
+@@ -173,7 +173,7 @@ fn later_fragments_of_a_redirected_or_dropped_datagram_are_dropped() {
+             );
+             assert_eq!(
+                 verdict(&backend, side, &fragment(src, dst, 444, id, true)),
+-                TC_ACT_OK,
++                pass,
+                 "{context}: accepted first fragment"
+             );
+             assert_eq!(
+diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
+index 296e0f2..b8a9ec5 100644
+--- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
++++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
+@@ -51,7 +51,9 @@ fn direct_mode_normalizes_nonmust_proxy_in_lan_and_wan_tcp_udp() {
+                 let (expected_verdict, expected_mark) = match (must, wan) {
+                     (true, _) => (TC_ACT_SHOT, None),
+                     (false, false) => (TC_ACT_OK, Some(CLASSIFIED_MARK)),
+-                    (false, true) => (TC_ACT_OK, Some(0)),
++                    // [honk-android] Native unmarked WAN direct pass-through returns
++                    // TC_ACT_UNSPEC so downstream TCX/clsact classifiers keep running.
++                    (false, true) => (TC_ACT_UNSPEC, Some(0)),
+                 };
+                 let before_handoff =
+                     flow_count::<TuplesKey, RoutingHandoffEntry>(&backend, "ROUTING_HANDOFF_MAP");
+@@ -166,11 +168,7 @@ fn rule_direct_prefix_offload_preserves_global_handoffs() {
+                                 "{context}"
+                             );
+                         } else {
+-                            let expected = if wan && protocol == IPPROTO_TCP && tcp_flags == 0x10 {
+-                                TC_ACT_UNSPEC
+-                            } else {
+-                                TC_ACT_OK
+-                            };
++                            let expected = if wan { TC_ACT_UNSPEC } else { TC_ACT_OK };
+                             assert_eq!(result.verdict, expected, "{context}");
+                             assert_eq!(
+                                 result.mark,
+diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
+index 796a853..7bfbad3 100644
+--- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
++++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
+@@ -542,7 +542,7 @@ fn marked_direct_must_wan_redirects_capture_tcp_and_udp_witnesses() {
+                     if redirected {
+                         TC_ACT_REDIRECT
+                     } else {
+-                        TC_ACT_OK
++                        TC_ACT_UNSPEC
+                     }
+                 );
+                 if redirected && port == 53 && protocol == IPPROTO_UDP {
+diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
+index 8468f86..59bb5de 100644
+--- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
++++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
+@@ -515,6 +515,8 @@ fn dns_direct_must_marks_keep_lan_native_and_reroute_wan_v4_v6_tcp_udp() {
+                 let redirected = wan && mark != 0;
+                 let expected_verdict = if redirected {
+                     TC_ACT_REDIRECT
++                } else if wan {
++                    TC_ACT_UNSPEC
+                 } else {
+                     TC_ACT_OK
+                 };
 diff --git a/crates/honk-core/src/ebpf/real/routing.rs b/crates/honk-core/src/ebpf/real/routing.rs
-index 500ad14..caa9f9a 100644
+index 500ad14..80254a7 100644
 --- a/crates/honk-core/src/ebpf/real/routing.rs
 +++ b/crates/honk-core/src/ebpf/real/routing.rs
 @@ -435,6 +435,97 @@ fn lpm_fd(map: &RoutingLpm) -> RawFd {
@@ -2243,7 +2619,7 @@ index 500ad14..caa9f9a 100644
  pub(super) fn open_routing_generation_sequence(
      pin: &Path,
  ) -> anyhow::Result<AyaArray<AyaMapData, u64>> {
-@@ -504,15 +595,38 @@ impl RealEbpfBackend {
+@@ -504,15 +595,47 @@ impl RealEbpfBackend {
          &mut self,
          value: RoutingPolicyDescriptor,
      ) -> anyhow::Result<RoutingDescriptor> {
@@ -2266,17 +2642,26 @@ index 500ad14..caa9f9a 100644
          let mut root = AyaArrayOfMaps::<_, RoutingDescriptor>::try_from(root)?;
 -        root.set(0, &descriptor, 0)?;
 -        Ok(descriptor)
++        let is_einval = |err: &aya::maps::MapError| {
++            matches!(
++                err,
++                aya::maps::MapError::SyscallError(syscall)
++                    if syscall.io_error.raw_os_error() == Some(libc::EINVAL)
++            )
++        };
 +        match root.set(0, &descriptor, 0) {
 +            Ok(()) => Ok(descriptor),
-+            Err(first_err) if used_btf => {
++            Err(first_err) if used_btf && is_einval(&first_err) => {
 +                tracing::debug!(
 +                    error = %format_args!("{first_err:#}"),
-+                    "BTF-typed routing descriptor publication failed; retrying with untyped array"
++                    "BTF-typed routing descriptor publication returned EINVAL; retrying with untyped array"
 +                );
 +                let mut fallback = RoutingDescriptor::create(1, 0)?;
 +                fallback.set(0, &value, 0)?;
 +                root.set(0, &fallback, 0).map_err(|fallback_err| {
-+                    anyhow::anyhow!("{first_err}; untyped fallback: {fallback_err}")
++                    anyhow::Error::new(fallback_err).context(format!(
++                        "routing descriptor publication failed after BTF error: {first_err}"
++                    ))
 +                })?;
 +                Ok(fallback)
 +            }
@@ -2285,7 +2670,7 @@ index 500ad14..caa9f9a 100644
      }
  
      pub(super) fn fence_routing_generation(&mut self) -> anyhow::Result<()> {
-@@ -575,6 +689,12 @@ impl RealEbpfBackend {
+@@ -575,6 +698,12 @@ impl RealEbpfBackend {
          let slot = active ^ 1;
          let slot_name = ROUTING_SLOT_NAMES[slot as usize];
          let targets = self.routing_targets(slot as usize)?;
@@ -2298,7 +2683,7 @@ index 500ad14..caa9f9a 100644
          let maps = create_maps(&plan.facts, learned_domains)?;
          let bytecode =
              crate::control::routing_matcher::codegen::emit_routing_program(plan, maps.fds())?;
-@@ -770,3 +890,50 @@ impl RealEbpfBackend {
+@@ -770,3 +899,50 @@ impl RealEbpfBackend {
  
  #[cfg(test)]
  mod tests;
@@ -2367,6 +2752,31 @@ index 07dd68c..926d447 100644
      Ok(program.take_link(link)?)
  }
  
+diff --git a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
+index 4b353a4..84c63d4 100644
+--- a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
++++ b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
+@@ -12,7 +12,7 @@ fn kernel_program(lab: &Lab, ifindex: u32, direction: Direction) -> u32 {
+         .iter()
+         .find(|h| (h.binding.ifindex.get(), h.binding.direction) == (ifindex, direction))
+         .expect("owned binding");
+-    owner::link_info(held.link.as_raw_fd()).unwrap().program_id
++    owner::link_info(held.link.as_tcx_raw_fd()).unwrap().program_id
+ }
+ 
+ #[test]
+diff --git a/crates/honk-core/src/ebpf/real/tests/bindings/lazy.rs b/crates/honk-core/src/ebpf/real/tests/bindings/lazy.rs
+index adad0a8..c940b20 100644
+--- a/crates/honk-core/src/ebpf/real/tests/bindings/lazy.rs
++++ b/crates/honk-core/src/ebpf/real/tests/bindings/lazy.rs
+@@ -84,6 +84,7 @@ fn start_with_read(
+             &names(wan),
+             &degradations,
+             read_topology,
++            false,
+         ))
+         .expect("a configured interface never fails startup");
+     let mut config = honk_config::Config::default();
 diff --git a/crates/honk-core/src/ebpf/real/tests/bindings.rs b/crates/honk-core/src/ebpf/real/tests/bindings.rs
 index a52b718..eeffcfb 100644
 --- a/crates/honk-core/src/ebpf/real/tests/bindings.rs
@@ -2407,31 +2817,6 @@ index a52b718..eeffcfb 100644
              assert_eq!(info.ifindex, ifindex, "link info is ambiguous by design");
          }
          assert!(chain(ifindex, Direction::Ingress).is_empty());
-diff --git a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
-index 4b353a4..84c63d4 100644
---- a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
-+++ b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
-@@ -12,7 +12,7 @@ fn kernel_program(lab: &Lab, ifindex: u32, direction: Direction) -> u32 {
-         .iter()
-         .find(|h| (h.binding.ifindex.get(), h.binding.direction) == (ifindex, direction))
-         .expect("owned binding");
--    owner::link_info(held.link.as_raw_fd()).unwrap().program_id
-+    owner::link_info(held.link.as_tcx_raw_fd()).unwrap().program_id
- }
- 
- #[test]
-diff --git a/crates/honk-core/src/ebpf/real/tests/bindings/lazy.rs b/crates/honk-core/src/ebpf/real/tests/bindings/lazy.rs
-index adad0a8..c940b20 100644
---- a/crates/honk-core/src/ebpf/real/tests/bindings/lazy.rs
-+++ b/crates/honk-core/src/ebpf/real/tests/bindings/lazy.rs
-@@ -84,6 +84,7 @@ fn start_with_read(
-             &names(wan),
-             &degradations,
-             read_topology,
-+            false,
-         ))
-         .expect("a configured interface never fails startup");
-     let mut config = honk_config::Config::default();
 diff --git a/crates/honk-core/src/lib.rs b/crates/honk-core/src/lib.rs
 index f556716..655cc3c 100644
 --- a/crates/honk-core/src/lib.rs
@@ -2965,78 +3350,6 @@ index 8a0ac31..fc64a11 100644
      #[cfg(all(feature = "jemalloc", target_os = "linux"))]
      disable_transparent_huge_pages()?;
  
-diff --git a/crates/honk-core/src/native_api.rs b/crates/honk-core/src/native_api.rs
-index 3f4907f..4833b33 100644
---- a/crates/honk-core/src/native_api.rs
-+++ b/crates/honk-core/src/native_api.rs
-@@ -6,6 +6,7 @@ pub(crate) mod catalog;
- pub(crate) mod config;
- mod config_write;
- mod connections;
-+mod core_update;
- mod datapath;
- pub(crate) mod dns;
- pub(crate) mod events;
-@@ -64,6 +65,7 @@ pub struct NativeState {
-     pub(crate) auth: Option<Arc<auth::Auth>>,
-     /// Stored geodata sources and the update schedule; absent without a state db.
-     pub(crate) geodata: Option<Arc<geodata::Sources>>,
-+    pub(crate) core_update: Arc<core_update::CoreUpdateService>,
-     ui: Option<ui::Ui>,
-     instance_id: String,
-     started_at: SystemTime,
-@@ -107,6 +109,43 @@ impl NativeState {
-         listen: SocketAddr,
-         started_at: SystemTime,
-         started: Instant,
-+    ) -> anyhow::Result<Self> {
-+        Self::with_observation_and_updater(
-+            control,
-+            observation,
-+            listen,
-+            started_at,
-+            started,
-+            core_update::CoreUpdateService::default(),
-+        )
-+        .await
-+    }
-+
-+    #[cfg(test)]
-+    pub(crate) async fn with_core_update_for_test(
-+        control: &mut ControlPlane,
-+        listen: SocketAddr,
-+        core_update: core_update::CoreUpdateService,
-+    ) -> anyhow::Result<Self> {
-+        let observation = observation::NativeObservation::attach(control).await;
-+        Self::with_observation_and_updater(
-+            control,
-+            observation,
-+            listen,
-+            SystemTime::now(),
-+            Instant::now(),
-+            core_update,
-+        )
-+        .await
-+    }
-+
-+    async fn with_observation_and_updater(
-+        control: &mut ControlPlane,
-+        observation: Arc<observation::NativeObservation>,
-+        listen: SocketAddr,
-+        started_at: SystemTime,
-+        started: Instant,
-+        core_update: core_update::CoreUpdateService,
-     ) -> anyhow::Result<Self> {
-         let config = control.config_handle();
-         let (settings, geodata_file, clash_secret, data_dir) = {
-@@ -177,6 +216,7 @@ impl NativeState {
-             security: security::Security::new(&settings, listen),
-             auth,
-             geodata,
-+            core_update: Arc::new(core_update),
-             ui: ui::load(&settings.ui).await?,
-             settings,
-             instance_id: observation.core.instance_id.clone(),
 diff --git a/crates/honk-core/src/native_api/config.rs b/crates/honk-core/src/native_api/config.rs
 index ecff621..4673c58 100644
 --- a/crates/honk-core/src/native_api/config.rs
@@ -3167,6 +3480,80 @@ index 7ee2138..f42e986 100644
  fn store_error(error: StoreError) -> anyhow::Error {
      anyhow!("configuration db: {error}")
  }
+diff --git a/crates/honk-core/src/native_api/telemetry/tests.rs b/crates/honk-core/src/native_api/telemetry/tests.rs
+index 001dda8..4a1e05e 100644
+--- a/crates/honk-core/src/native_api/telemetry/tests.rs
++++ b/crates/honk-core/src/native_api/telemetry/tests.rs
+@@ -376,3 +376,69 @@ async fn ebpf_bytes_sum_memlock_of_own_bpf_fds_only() {
+     }
+     assert_eq!(ebpf_bytes(proc_self), None);
+ }
++
++#[tokio::test]
++async fn memory_falls_back_to_cgroup_v1_when_cgroup2_lacks_memory() {
++    let fixture = tempfile::tempdir().unwrap();
++    let proc_self = fixture.path().join("proc");
++    let cg2_root = fixture.path().join("cg2");
++    let memcg_root = fixture.path().join("memcg");
++    let cgroup = memcg_root.join("honk");
++    std::fs::create_dir(&proc_self).unwrap();
++    std::fs::create_dir_all(&cg2_root).unwrap();
++    std::fs::create_dir_all(&cgroup).unwrap();
++    std::fs::write(proc_self.join("status"), "Name:\thonk\nVmRSS:\t8192 kB\n").unwrap();
++    std::fs::write(proc_self.join("cgroup"), "2:memory:/honk\n0::/\n").unwrap();
++    std::fs::write(
++        proc_self.join("mountinfo"),
++        format!(
++            "1 0 0:1 / {} rw - cgroup2 none rw\n2 0 0:2 / {} rw,nosuid - cgroup cgroup rw,memory\n",
++            cg2_root.display(),
++            memcg_root.display()
++        ),
++    )
++    .unwrap();
++    std::fs::write(cgroup.join("memory.usage_in_bytes"), "12582912\n").unwrap();
++    std::fs::write(cgroup.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
++    std::fs::write(cgroup.join("memory.failcnt"), "1\n").unwrap();
++    std::fs::write(
++        cgroup.join("memory.oom_control"),
++        "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n",
++    )
++    .unwrap();
++    std::fs::write(
++        cgroup.join("cgroup.procs"),
++        format!("{}\n", std::process::id()),
++    )
++    .unwrap();
++
++    let reading = read_memory(&proc_self).await;
++    let group = reading.cgroup.as_ref().expect("v1 memcg reading");
++    assert_eq!(group.scope, "service");
++    assert_eq!(group.current, Some(12582912));
++    assert_eq!(group.limit, None);
++    assert!(group.limit_readable);
++    assert_eq!(group.events, [Some(1), Some(0), Some(2)]);
++    assert_eq!(
++        reading.metrics().collect::<Vec<_>>(),
++        [
++            "process.rss_bytes",
++            "cgroup.current_bytes",
++            "cgroup.limit_bytes",
++            "cgroup.events.high",
++            "cgroup.events.oom",
++            "cgroup.events.oom_kill"
++        ]
++    );
++
++    // Numeric limit below threshold is exposed directly.
++    std::fs::write(cgroup.join("memory.limit_in_bytes"), "268435456\n").unwrap();
++    assert_eq!(
++        read_memory(&proc_self).await.cgroup.unwrap().limit,
++        Some(268435456)
++    );
++
++    // Root memcg `/` is not treated as service memory.
++    std::fs::write(proc_self.join("cgroup"), "2:memory:/\n0::/\n").unwrap();
++    assert!(read_memory(&proc_self).await.cgroup.is_none());
++}
 diff --git a/crates/honk-core/src/native_api/telemetry.rs b/crates/honk-core/src/native_api/telemetry.rs
 index c6d1cde..c6a176f 100644
 --- a/crates/honk-core/src/native_api/telemetry.rs
@@ -3315,80 +3702,6 @@ index c6d1cde..c6a176f 100644
      }
      reading
  }
-diff --git a/crates/honk-core/src/native_api/telemetry/tests.rs b/crates/honk-core/src/native_api/telemetry/tests.rs
-index 001dda8..4a1e05e 100644
---- a/crates/honk-core/src/native_api/telemetry/tests.rs
-+++ b/crates/honk-core/src/native_api/telemetry/tests.rs
-@@ -376,3 +376,69 @@ async fn ebpf_bytes_sum_memlock_of_own_bpf_fds_only() {
-     }
-     assert_eq!(ebpf_bytes(proc_self), None);
- }
-+
-+#[tokio::test]
-+async fn memory_falls_back_to_cgroup_v1_when_cgroup2_lacks_memory() {
-+    let fixture = tempfile::tempdir().unwrap();
-+    let proc_self = fixture.path().join("proc");
-+    let cg2_root = fixture.path().join("cg2");
-+    let memcg_root = fixture.path().join("memcg");
-+    let cgroup = memcg_root.join("honk");
-+    std::fs::create_dir(&proc_self).unwrap();
-+    std::fs::create_dir_all(&cg2_root).unwrap();
-+    std::fs::create_dir_all(&cgroup).unwrap();
-+    std::fs::write(proc_self.join("status"), "Name:\thonk\nVmRSS:\t8192 kB\n").unwrap();
-+    std::fs::write(proc_self.join("cgroup"), "2:memory:/honk\n0::/\n").unwrap();
-+    std::fs::write(
-+        proc_self.join("mountinfo"),
-+        format!(
-+            "1 0 0:1 / {} rw - cgroup2 none rw\n2 0 0:2 / {} rw,nosuid - cgroup cgroup rw,memory\n",
-+            cg2_root.display(),
-+            memcg_root.display()
-+        ),
-+    )
-+    .unwrap();
-+    std::fs::write(cgroup.join("memory.usage_in_bytes"), "12582912\n").unwrap();
-+    std::fs::write(cgroup.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
-+    std::fs::write(cgroup.join("memory.failcnt"), "1\n").unwrap();
-+    std::fs::write(
-+        cgroup.join("memory.oom_control"),
-+        "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n",
-+    )
-+    .unwrap();
-+    std::fs::write(
-+        cgroup.join("cgroup.procs"),
-+        format!("{}\n", std::process::id()),
-+    )
-+    .unwrap();
-+
-+    let reading = read_memory(&proc_self).await;
-+    let group = reading.cgroup.as_ref().expect("v1 memcg reading");
-+    assert_eq!(group.scope, "service");
-+    assert_eq!(group.current, Some(12582912));
-+    assert_eq!(group.limit, None);
-+    assert!(group.limit_readable);
-+    assert_eq!(group.events, [Some(1), Some(0), Some(2)]);
-+    assert_eq!(
-+        reading.metrics().collect::<Vec<_>>(),
-+        [
-+            "process.rss_bytes",
-+            "cgroup.current_bytes",
-+            "cgroup.limit_bytes",
-+            "cgroup.events.high",
-+            "cgroup.events.oom",
-+            "cgroup.events.oom_kill"
-+        ]
-+    );
-+
-+    // Numeric limit below threshold is exposed directly.
-+    std::fs::write(cgroup.join("memory.limit_in_bytes"), "268435456\n").unwrap();
-+    assert_eq!(
-+        read_memory(&proc_self).await.cgroup.unwrap().limit,
-+        Some(268435456)
-+    );
-+
-+    // Root memcg `/` is not treated as service memory.
-+    std::fs::write(proc_self.join("cgroup"), "2:memory:/\n0::/\n").unwrap();
-+    assert!(read_memory(&proc_self).await.cgroup.is_none());
-+}
 diff --git a/crates/honk-core/src/native_api/types.rs b/crates/honk-core/src/native_api/types.rs
 index 4b242ed..46f6499 100644
 --- a/crates/honk-core/src/native_api/types.rs
@@ -3409,6 +3722,78 @@ index 4b242ed..46f6499 100644
                  "runtime_mode": {"available":false},
              },
              "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES},
+diff --git a/crates/honk-core/src/native_api.rs b/crates/honk-core/src/native_api.rs
+index 3f4907f..4833b33 100644
+--- a/crates/honk-core/src/native_api.rs
++++ b/crates/honk-core/src/native_api.rs
+@@ -6,6 +6,7 @@ pub(crate) mod catalog;
+ pub(crate) mod config;
+ mod config_write;
+ mod connections;
++mod core_update;
+ mod datapath;
+ pub(crate) mod dns;
+ pub(crate) mod events;
+@@ -64,6 +65,7 @@ pub struct NativeState {
+     pub(crate) auth: Option<Arc<auth::Auth>>,
+     /// Stored geodata sources and the update schedule; absent without a state db.
+     pub(crate) geodata: Option<Arc<geodata::Sources>>,
++    pub(crate) core_update: Arc<core_update::CoreUpdateService>,
+     ui: Option<ui::Ui>,
+     instance_id: String,
+     started_at: SystemTime,
+@@ -107,6 +109,43 @@ impl NativeState {
+         listen: SocketAddr,
+         started_at: SystemTime,
+         started: Instant,
++    ) -> anyhow::Result<Self> {
++        Self::with_observation_and_updater(
++            control,
++            observation,
++            listen,
++            started_at,
++            started,
++            core_update::CoreUpdateService::default(),
++        )
++        .await
++    }
++
++    #[cfg(test)]
++    pub(crate) async fn with_core_update_for_test(
++        control: &mut ControlPlane,
++        listen: SocketAddr,
++        core_update: core_update::CoreUpdateService,
++    ) -> anyhow::Result<Self> {
++        let observation = observation::NativeObservation::attach(control).await;
++        Self::with_observation_and_updater(
++            control,
++            observation,
++            listen,
++            SystemTime::now(),
++            Instant::now(),
++            core_update,
++        )
++        .await
++    }
++
++    async fn with_observation_and_updater(
++        control: &mut ControlPlane,
++        observation: Arc<observation::NativeObservation>,
++        listen: SocketAddr,
++        started_at: SystemTime,
++        started: Instant,
++        core_update: core_update::CoreUpdateService,
+     ) -> anyhow::Result<Self> {
+         let config = control.config_handle();
+         let (settings, geodata_file, clash_secret, data_dir) = {
+@@ -177,6 +216,7 @@ impl NativeState {
+             security: security::Security::new(&settings, listen),
+             auth,
+             geodata,
++            core_update: Arc::new(core_update),
+             ui: ui::load(&settings.ui).await?,
+             settings,
+             instance_id: observation.core.instance_id.clone(),
 diff --git a/crates/honk-core/src/netlink.rs b/crates/honk-core/src/netlink.rs
 index cae0955..b36a979 100644
 --- a/crates/honk-core/src/netlink.rs
@@ -3779,131 +4164,6 @@ index cc441af..5e741aa 100644
          "runtime_mode",
      ] {
          assert!(resources.get(key).is_none(), "{key}");
-diff --git a/crates/honk-ebpf-common/src/conn.rs b/crates/honk-ebpf-common/src/conn.rs
-index 2bfd333..d6598ea 100644
---- a/crates/honk-ebpf-common/src/conn.rs
-+++ b/crates/honk-ebpf-common/src/conn.rs
-@@ -343,6 +343,60 @@ pub struct ParseTransportCtx {
-     pub frag_id: u32, // IPv4 identification or IPv6 fragment identification, host order
- }
- 
-+// [honk-android] 原地清零，必须躲开 LLVM 的 memset 内建。
-+//
-+// `zeroed()` / `write_bytes` / 逐字段字面量赋值，LLVM 都会合并成 memset，
-+// 最终是"逐字节写"的循环。6.6 的 verifier 把循环计数器当精确标量，每走一圈
-+// 就派生一个新状态（0→114 每次都不同），一个 memset 就能吃掉数十万条指令
-+// 预算，直接撞上 BPF_COMPLEXITY_LIMIT_INSNS(1M)。
-+//
-+// 用逐字段 `write_volatile`：volatile 禁止 LLVM 合并/消除，生成常量偏移的
-+// 定长 store 序列；且直接写进 &mut self，避免"构造临时值再整体移动"
-+// 又被 LLVM 变成 memcpy。
-+/// [honk-android] 按对齐字宽逐槽 `write_volatile` 原地清零，严禁触发 `memset` 循环：
-+///  * 6.6 verifier 对 `aya_ebpf::memset` 的逐字节循环不合并状态，一次 `memset(72)`
-+///    在多分支下会放大几十万条验证指令；
-+///  * 也不在栈上构造结构体字面量（节省宝贵的 512B BPF 栈）。
-+#[inline(always)]
-+pub unsafe fn zero_in_place_volatile<T>(ptr: *mut T) {
-+    let base = ptr as *mut u8;
-+    let size = core::mem::size_of::<T>();
-+    let align = core::mem::align_of::<T>();
-+    let mut off = 0usize;
-+    unsafe {
-+        if align >= 8 {
-+            while off + 8 <= size {
-+                core::ptr::write_volatile(base.add(off) as *mut u64, 0);
-+                off += 8;
-+            }
-+        }
-+        if align >= 4 {
-+            while off + 4 <= size {
-+                core::ptr::write_volatile(base.add(off) as *mut u32, 0);
-+                off += 4;
-+            }
-+        }
-+        if align >= 2 {
-+            while off + 2 <= size {
-+                core::ptr::write_volatile(base.add(off) as *mut u16, 0);
-+                off += 2;
-+            }
-+        }
-+        while off < size {
-+            core::ptr::write_volatile(base.add(off), 0);
-+            off += 1;
-+        }
-+    }
-+}
-+
-+impl ParseTransportCtx {
-+    /// 把所有字段按 volatile 语义置零。语义等价于 `self = zeroed()`。
-+    #[inline(always)]
-+    pub fn zero_in_place(&mut self) {
-+        unsafe { zero_in_place_volatile(self as *mut Self) };
-+    }
-+}
-+
- // Every field is counted, including explicit padding and the lock's u32 value.
- const _: () = {
-     use aya_ebpf_bindings::bindings::bpf_spin_lock;
-diff --git a/crates/honk-ebpf-common/src/lib.rs b/crates/honk-ebpf-common/src/lib.rs
-index 5855b2f..4ad2377 100644
---- a/crates/honk-ebpf-common/src/lib.rs
-+++ b/crates/honk-ebpf-common/src/lib.rs
-@@ -212,7 +212,10 @@ pub const fn extract_nfqueue_token(mark: u32) -> Option<u32> {
- }
- /// Socket mark bit used by the control plane to tell the eBPF datapath to
- /// pass its own traffic through without re-routing it.
--pub const DAE_BYPASS_MARK: u32 = 0x100;
-+// [honk-android] Android netd policy routing requires low 16 bits of fwmark
-+// to be 0x0 (rule 31000: fwmark 0x0/0xffff) unless a valid netId is set;
-+// 0x100 falls through to rule 32000 (unreachable). Use bit 28 (0x1000_0000).
-+pub const DAE_BYPASS_MARK: u32 = 0x1000_0000;
- pub const MAX_OUTBOUNDS: u32 = 256;
- 
- // Rust struct with a memory layout identical to the C struct.
-@@ -455,6 +458,27 @@ impl RedirectTuple {
-         }
-     }
- 
-+    /// Write directional key fields in-place with volatile stores so eBPF
-+    /// call sites avoid LLVM-emitted `memset` on `[u8; 3]` padding.
-+    #[inline(always)]
-+    pub unsafe fn write_from_tuples(dst: *mut Self, tuples: &crate::redirect_need::TuplesKey) {
-+        unsafe {
-+            let s = core::ptr::addr_of_mut!((*dst).src_ip) as *mut u64;
-+            core::ptr::write_volatile(s, tuples.src_ip.u6_addr64[0]);
-+            core::ptr::write_volatile(s.add(1), tuples.src_ip.u6_addr64[1]);
-+            let d = core::ptr::addr_of_mut!((*dst).dst_ip) as *mut u64;
-+            core::ptr::write_volatile(d, tuples.dst_ip.u6_addr64[0]);
-+            core::ptr::write_volatile(d.add(1), tuples.dst_ip.u6_addr64[1]);
-+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).src_port), tuples.src_port);
-+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).dst_port), tuples.dst_port);
-+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).l4proto), tuples.l4proto);
-+            let pad = core::ptr::addr_of_mut!((*dst).padding) as *mut u8;
-+            core::ptr::write_volatile(pad, 0);
-+            core::ptr::write_volatile(pad.add(1), 0);
-+            core::ptr::write_volatile(pad.add(2), 0);
-+        }
-+    }
-+
-     /// Build the opposite-direction key for a reply packet.
-     #[inline(always)]
-     pub const fn reverse(self) -> Self {
-diff --git a/crates/honk-ebpf-common/src/routing_policy.rs b/crates/honk-ebpf-common/src/routing_policy.rs
-index a0c8a10..f18945b 100644
---- a/crates/honk-ebpf-common/src/routing_policy.rs
-+++ b/crates/honk-ebpf-common/src/routing_policy.rs
-@@ -479,7 +479,10 @@ unsafe fn read_name_byte(input: &[u8], offset: usize) -> u8 {
- #[inline(always)]
- unsafe fn write_name_byte(output: &mut [u8; ROUTING_PROCESS_MAX_LEN], offset: usize, byte: u8) {
-     // Linux 6.12 does not bound BPF_MOD results; check before deriving the pointer.
--    let offset = unsafe { core::ptr::read_volatile(&offset) };
-+    // Masking with 0x3f after volatile reload clears register `id` aliasing so the
-+    // Linux 6.1 verifier does not propagate dead-branch bounds (`umin=48 > umax=45`)
-+    // back onto `written` across consecutive UTF-8 replacement writes.
-+    let offset = unsafe { core::ptr::read_volatile(&offset) } & 0x3f;
-     if offset < ROUTING_PROCESS_MAX_LEN {
-         unsafe { *output.as_mut_ptr().add(offset) = byte };
-     }
 diff --git a/crates/honk-ebpf/src/auxiliary.rs b/crates/honk-ebpf/src/auxiliary.rs
 index 61379e6..23a3856 100644
 --- a/crates/honk-ebpf/src/auxiliary.rs
@@ -3954,94 +4214,6 @@ index 61379e6..23a3856 100644
  
      redirect_entry.ifindex = unsafe { (*raw_skb(ctx)).ifindex };
      redirect_entry.from_wan = from_wan;
-diff --git a/crates/honk-ebpf/src/contrack.rs b/crates/honk-ebpf/src/contrack.rs
-index 8d7680c..4656317 100644
---- a/crates/honk-ebpf/src/contrack.rs
-+++ b/crates/honk-ebpf/src/contrack.rs
-@@ -15,7 +15,6 @@ use crate::{
-     },
- };
- use aya_ebpf_bindings::helpers::{bpf_ktime_get_ns, bpf_spin_lock, bpf_spin_unlock};
--use core::mem;
- use honk_ebpf_common::{
-     RoutingMeta, TASK_COMM_LEN,
-     conn::{
-@@ -75,7 +74,7 @@ impl ConntrackArgs {
-         mac: Option<&[u8; 6]>,
-         pname: Option<&[u8; TASK_COMM_LEN]>,
-     ) {
--        *self = unsafe { mem::zeroed() };
-+        unsafe { honk_ebpf_common::conn::zero_in_place_volatile(self as *mut Self) };
-         self.dscp = dscp;
-         self.pid = pid;
- 
-@@ -186,7 +185,7 @@ pub fn build_routing_meta_with_offload(
- /// preserving `l4proto`.  Zero-initialises `dst` first.
- #[inline(always)]
- pub fn copy_reversed_tuples(key: &TuplesKey, dst: &mut TuplesKey) {
--    *dst = unsafe { core::mem::zeroed() };
-+    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(dst as *mut TuplesKey) };
-     dst.dst_ip = key.src_ip;
-     dst.src_ip = key.dst_ip;
-     dst.dst_port = key.src_port;
-@@ -214,6 +213,32 @@ pub fn tuple_unavailable(key: &TuplesKey) -> bool {
-     available_tuple_lifecycle(key, None).is_err()
- }
- 
-+/// [honk-android] WAN-egress non-TCP availability check: preserves fail-closed
-+/// refusal for retiring, Preparing, Aborted, and expired proxy tuples, while
-+/// letting expired native-direct offload entries fall through to UDP routing so
-+/// long-lived `direct(must)` QUIC/UDP sockets are not blackholed for up to 60s
-+/// while waiting for janitor cleanup.
-+#[inline(always)]
-+pub fn wan_egress_non_tcp_unavailable(key: &TuplesKey) -> bool {
-+    if tuple_retiring(key) {
-+        return true;
-+    }
-+    let Some(state) = crate::flow::conn_lifecycle(key) else {
-+        return false;
-+    };
-+    let now = unsafe { bpf_ktime_get_ns() };
-+    let expired = state.state == UdpDecisionState::Aborted as u8
-+        || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS;
-+    if expired {
-+        send_flow_expired(key, state.incarnation);
-+        if state.is_offload && state.state == UdpDecisionState::None as u8 {
-+            return false;
-+        }
-+        return true;
-+    }
-+    key.l4proto == crate::transport::IPPROTO_UDP && state.state == UdpDecisionState::Preparing as u8
-+}
-+
- #[inline(always)]
- pub(crate) fn available_tuple_lifecycle(
-     key: &TuplesKey,
-@@ -252,7 +277,23 @@ fn conntrack_output() -> Option<*mut ConnState> {
-     // Keep array keys on stack, away from overridable zero-valued globals.
-     let mut zero = 0u32;
-     unsafe { core::ptr::write_volatile(&mut zero, 0) };
--    CONNTRACK_SNAPSHOT_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })
-+    CONNTRACK_SNAPSHOT_MAP
-+        .get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })
-+        .map(|slot| unsafe { &raw mut (*slot).value })
-+}
-+
-+/// [honk-android] 把 `conntrack_output()` 的指针视作一个完整的
-+/// `FlowMapValue<ConnState>`（lock 置 0），供 map insert 直接使用。
-+#[inline(always)]
-+pub(crate) fn conntrack_output_flow_value(
-+    output: *mut ConnState,
-+) -> *const honk_ebpf_common::conn::FlowMapValue<ConnState> {
-+    unsafe {
-+        let slot = (output as *mut u8).sub(8) as *mut crate::maps::ConnSnapshotSlot;
-+        (*slot).lock_val = 0;
-+        (*slot).padding = 0;
-+        slot as *const honk_ebpf_common::conn::FlowMapValue<ConnState>
-+    }
- }
- 
- #[inline(always)]
 diff --git a/crates/honk-ebpf/src/contrack/tcp.rs b/crates/honk-ebpf/src/contrack/tcp.rs
 index 53a5f76..25e93a4 100644
 --- a/crates/honk-ebpf/src/contrack/tcp.rs
@@ -4091,7 +4263,7 @@ index 53a5f76..25e93a4 100644
      };
      if handoff.incarnation != incarnation
 diff --git a/crates/honk-ebpf/src/contrack/udp.rs b/crates/honk-ebpf/src/contrack/udp.rs
-index 8ce1cf8..cac13aa 100644
+index 8ce1cf8..3643847 100644
 --- a/crates/honk-ebpf/src/contrack/udp.rs
 +++ b/crates/honk-ebpf/src/contrack/udp.rs
 @@ -32,16 +32,62 @@ pub fn claim_udp_preparing(key: &TuplesKey, mac: &[u8; 6]) -> Option<u64> {
@@ -4170,7 +4342,33 @@ index 8ce1cf8..cac13aa 100644
      conn.state = state as u8;
      conn.decision_token = decision_token;
      conn.incarnation = incarnation;
-@@ -292,13 +338,17 @@ fn __mark_udp_seen(
+@@ -232,6 +278,25 @@ pub(crate) fn lookup_udp_available(key: &TuplesKey) -> Result<Option<&'static mu
+     }
+ }
+ 
++/// [honk-android] Returns true when `key` points to a non-retiring, expired
++/// native-direct (offload or `direct(must)`) UDP entry with no userspace proxy
++/// or staging state. Callers may re-evaluate the live policy instead of
++/// blackholing packets while awaiting janitor reclamation.
++#[inline(always)]
++pub(crate) fn is_expired_native_direct_udp(key: &TuplesKey) -> bool {
++    if tuple_retiring(key) {
++        return false;
++    }
++    let Some(lc) = crate::flow::conn_lifecycle(key) else {
++        return false;
++    };
++    if !lc.is_native_direct || lc.state != UdpDecisionState::None as u8 {
++        return false;
++    }
++    let now = unsafe { bpf_ktime_get_ns() };
++    now.saturating_sub(lc.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS
++}
++
+ /// Queued decisions keep a userspace-owned clock until their final state is published.
+ #[inline(always)]
+ pub fn renew_udp_reply(
+@@ -292,13 +357,17 @@ fn __mark_udp_seen(
      let Some(output) = conntrack_output() else {
          return core::ptr::null_mut();
      };
@@ -4191,24 +4389,111 @@ index 8ce1cf8..cac13aa 100644
      let new_state = unsafe { &mut *output };
      new_state.is_wan_ingress_direction = (is_wan_ingress_direction != 0) as u8;
      new_state.state = UdpDecisionState::None as u8;
-@@ -388,7 +438,14 @@ pub fn observe_reverse_udp(key: &TuplesKey) {
+@@ -388,7 +457,13 @@ pub fn observe_reverse_udp(key: &TuplesKey) {
  #[inline(always)]
  pub fn reverse_udp_available(key: &TuplesKey, learn: bool) -> bool {
      match lookup_udp_available(key) {
 -        Err(()) => false,
 +        Err(()) => {
-+            // [honk-android] An expired native-direct offload entry has zero
-+            // userspace proxy/handoff state; allow its replies through while
-+            // janitor retires the stale map slot instead of dropping packets.
-+            !tuple_retiring(key)
-+                && crate::flow::conn_lifecycle(key)
-+                    .is_some_and(|lc| lc.is_offload && lc.state == UdpDecisionState::None as u8)
++            // [honk-android] An expired native-direct (offload or `direct(must)`)
++            // entry has zero userspace proxy/handoff state; allow its replies
++            // through while janitor retires the stale map slot instead of
++            // dropping packets.
++            is_expired_native_direct_udp(key)
 +        }
          Ok(Some(_)) => true,
          Ok(None) => {
              if learn {
+diff --git a/crates/honk-ebpf/src/contrack.rs b/crates/honk-ebpf/src/contrack.rs
+index 8d7680c..062ddf1 100644
+--- a/crates/honk-ebpf/src/contrack.rs
++++ b/crates/honk-ebpf/src/contrack.rs
+@@ -15,7 +15,6 @@ use crate::{
+     },
+ };
+ use aya_ebpf_bindings::helpers::{bpf_ktime_get_ns, bpf_spin_lock, bpf_spin_unlock};
+-use core::mem;
+ use honk_ebpf_common::{
+     RoutingMeta, TASK_COMM_LEN,
+     conn::{
+@@ -75,7 +74,7 @@ impl ConntrackArgs {
+         mac: Option<&[u8; 6]>,
+         pname: Option<&[u8; TASK_COMM_LEN]>,
+     ) {
+-        *self = unsafe { mem::zeroed() };
++        unsafe { honk_ebpf_common::conn::zero_in_place_volatile(self as *mut Self) };
+         self.dscp = dscp;
+         self.pid = pid;
+ 
+@@ -186,7 +185,7 @@ pub fn build_routing_meta_with_offload(
+ /// preserving `l4proto`.  Zero-initialises `dst` first.
+ #[inline(always)]
+ pub fn copy_reversed_tuples(key: &TuplesKey, dst: &mut TuplesKey) {
+-    *dst = unsafe { core::mem::zeroed() };
++    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(dst as *mut TuplesKey) };
+     dst.dst_ip = key.src_ip;
+     dst.src_ip = key.dst_ip;
+     dst.dst_port = key.src_port;
+@@ -214,6 +213,32 @@ pub fn tuple_unavailable(key: &TuplesKey) -> bool {
+     available_tuple_lifecycle(key, None).is_err()
+ }
+ 
++/// [honk-android] WAN-egress non-TCP availability check: preserves fail-closed
++/// refusal for retiring, Preparing, Aborted, and expired proxy tuples, while
++/// letting expired native-direct offload entries fall through to UDP routing so
++/// long-lived `direct(must)` QUIC/UDP sockets are not blackholed for up to 60s
++/// while waiting for janitor cleanup.
++#[inline(always)]
++pub fn wan_egress_non_tcp_unavailable(key: &TuplesKey) -> bool {
++    if tuple_retiring(key) {
++        return true;
++    }
++    let Some(state) = crate::flow::conn_lifecycle(key) else {
++        return false;
++    };
++    let now = unsafe { bpf_ktime_get_ns() };
++    let expired = state.state == UdpDecisionState::Aborted as u8
++        || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS;
++    if expired {
++        send_flow_expired(key, state.incarnation);
++        if state.is_native_direct && state.state == UdpDecisionState::None as u8 {
++            return false;
++        }
++        return true;
++    }
++    key.l4proto == crate::transport::IPPROTO_UDP && state.state == UdpDecisionState::Preparing as u8
++}
++
+ #[inline(always)]
+ pub(crate) fn available_tuple_lifecycle(
+     key: &TuplesKey,
+@@ -252,7 +277,23 @@ fn conntrack_output() -> Option<*mut ConnState> {
+     // Keep array keys on stack, away from overridable zero-valued globals.
+     let mut zero = 0u32;
+     unsafe { core::ptr::write_volatile(&mut zero, 0) };
+-    CONNTRACK_SNAPSHOT_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })
++    CONNTRACK_SNAPSHOT_MAP
++        .get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })
++        .map(|slot| unsafe { &raw mut (*slot).value })
++}
++
++/// [honk-android] 把 `conntrack_output()` 的指针视作一个完整的
++/// `FlowMapValue<ConnState>`（lock 置 0），供 map insert 直接使用。
++#[inline(always)]
++pub(crate) fn conntrack_output_flow_value(
++    output: *mut ConnState,
++) -> *const honk_ebpf_common::conn::FlowMapValue<ConnState> {
++    unsafe {
++        let slot = (output as *mut u8).sub(8) as *mut crate::maps::ConnSnapshotSlot;
++        (*slot).lock_val = 0;
++        (*slot).padding = 0;
++        slot as *const honk_ebpf_common::conn::FlowMapValue<ConnState>
++    }
+ }
+ 
+ #[inline(always)]
 diff --git a/crates/honk-ebpf/src/egress.rs b/crates/honk-ebpf/src/egress.rs
-index fcd9b3d..be2336f 100644
+index fcd9b3d..31bb2bd 100644
 --- a/crates/honk-ebpf/src/egress.rs
 +++ b/crates/honk-ebpf/src/egress.rs
 @@ -215,6 +215,85 @@ pub fn do_tproxy_lan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
@@ -4443,7 +4728,7 @@ index fcd9b3d..be2336f 100644
  
      let proto = ctx.skb.protocol() as u16;
      let ip_version = if proto == ETH_P_IP.to_be() {
-@@ -642,107 +737,105 @@ fn do_tproxy_wan_egress_udp(
+@@ -642,107 +737,102 @@ fn do_tproxy_wan_egress_udp(
              handoff_pname = Some(&conn_state.pname);
              handoff_pid = conn_state.pid;
              decision_token = conn_state.decision_token;
@@ -4617,10 +4902,7 @@ index fcd9b3d..be2336f 100644
 +                    // [honk-android] Allow native-direct UDP traffic through
 +                    // while an expired offload slot awaits janitor retirement
 +                    // (offload entries have zero userspace proxy/handoff state).
-+                    if let Some(lc) = crate::flow::conn_lifecycle(&tuples.five)
-+                        && lc.is_offload
-+                        && lc.state == UdpDecisionState::None as u8
-+                    {
++                    if crate::contrack::udp::is_expired_native_direct_udp(&tuples.five) {
 +                        return Err(TC_ACT_UNSPEC);
 +                    }
 +                    if crate::maps::CONN_STATE_MAP.get_ptr(&tuples.five).is_none() {
@@ -4640,7 +4922,7 @@ index fcd9b3d..be2336f 100644
      }
  
      fast_path_decision(
-@@ -759,7 +852,7 @@ fn do_tproxy_wan_egress_udp(
+@@ -759,7 +849,7 @@ fn do_tproxy_wan_egress_udp(
          decision_token,
          routing_generation,
          trace_id,
@@ -4649,7 +4931,7 @@ index fcd9b3d..be2336f 100644
          pkt.incarnation,
      )
  }
-@@ -767,6 +860,9 @@ fn do_tproxy_wan_egress_udp(
+@@ -767,6 +857,9 @@ fn do_tproxy_wan_egress_udp(
  /// WAN egress entry point: parse the packet first so the verifier accepts
  /// direct `__sk_buff` field access, skip non-localhost traffic, then dispatch
  /// to the TCP or UDP handler.
@@ -4659,7 +4941,7 @@ index fcd9b3d..be2336f 100644
  #[inline(always)]
  fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      let scratch_key: u32 = 0;
-@@ -836,22 +932,108 @@ fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -836,22 +929,108 @@ fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      {
          return Err(TC_ACT_OK);
      }
@@ -4774,7 +5056,7 @@ index fcd9b3d..be2336f 100644
      }
  }
  
-@@ -876,13 +1058,13 @@ pub fn lan_egress_l3(ctx: *mut __sk_buff) -> i32 {
+@@ -876,13 +1055,13 @@ pub fn lan_egress_l3(ctx: *mut __sk_buff) -> i32 {
  #[unsafe(no_mangle)]
  #[unsafe(link_section = "classifier")]
  pub fn wan_egress_l2(ctx: *mut __sk_buff) -> i32 {
@@ -4815,7 +5097,7 @@ index f06c4b7..8fb946a 100644
      };
      event.timestamp = now;
 diff --git a/crates/honk-ebpf/src/flow.rs b/crates/honk-ebpf/src/flow.rs
-index 0a450a3..4dcf0b8 100644
+index 0a450a3..879eb0d 100644
 --- a/crates/honk-ebpf/src/flow.rs
 +++ b/crates/honk-ebpf/src/flow.rs
 @@ -5,7 +5,7 @@ use honk_ebpf_common::{
@@ -4831,21 +5113,34 @@ index 0a450a3..4dcf0b8 100644
      pub incarnation: u64,
      pub last_seen_ns: u64,
      pub state: u8,
-+    pub is_offload: bool,
++    pub is_native_direct: bool,
  }
  
  pub struct AuxiliaryIdentity {
-@@ -80,6 +81,9 @@ pub fn conn_lifecycle(key: &TuplesKey) -> Option<ConnLifecycle> {
-             incarnation: (&raw const (*value).incarnation).read_volatile(),
-             last_seen_ns: (&raw const (*value).last_seen_ns).read_volatile(),
-             state: (&raw const (*value).state).read_volatile(),
-+            is_offload: (&raw const (*value).meta.raw).read_volatile()
-+                & honk_ebpf_common::ROUTING_META_FLAG_OFFLOAD
-+                != 0,
+@@ -76,10 +77,18 @@ pub struct AuxiliaryIdentity {
+ pub fn conn_lifecycle(key: &TuplesKey) -> Option<ConnLifecycle> {
+     let ptr = CONN_STATE_MAP.get_ptr_mut(key)?;
+     Some(unsafe {
+-        locked_read(ptr, |value| ConnLifecycle {
+-            incarnation: (&raw const (*value).incarnation).read_volatile(),
+-            last_seen_ns: (&raw const (*value).last_seen_ns).read_volatile(),
+-            state: (&raw const (*value).state).read_volatile(),
++        locked_read(ptr, |value| {
++            let meta_raw = (&raw const (*value).meta.raw).read_volatile();
++            let has_routing = (meta_raw >> 56) & 1 != 0;
++            let is_offload = meta_raw & honk_ebpf_common::ROUTING_META_FLAG_OFFLOAD != 0;
++            let is_direct_must = (meta_raw & 0xFF) as u8 == crate::route::OUTBOUND_DIRECT
++                && ((meta_raw >> 40) & 0xFF) != 0;
++            ConnLifecycle {
++                incarnation: (&raw const (*value).incarnation).read_volatile(),
++                last_seen_ns: (&raw const (*value).last_seen_ns).read_volatile(),
++                state: (&raw const (*value).state).read_volatile(),
++                is_native_direct: has_routing && (is_offload || is_direct_must),
++            }
          })
      })
  }
-@@ -161,3 +165,25 @@ pub fn redirect_incarnation(key: &RedirectTuple) -> Option<u64> {
+@@ -161,3 +170,25 @@ pub fn redirect_incarnation(key: &RedirectTuple) -> Option<u64> {
          })
      })
  }
@@ -4896,7 +5191,7 @@ index 934a226..3d55539 100644
 +    unsafe { honk_fragment_record(verdict) }
 +}
 diff --git a/crates/honk-ebpf/src/ingress.rs b/crates/honk-ebpf/src/ingress.rs
-index 5053942..2961c21 100644
+index 5053942..4308a25 100644
 --- a/crates/honk-ebpf/src/ingress.rs
 +++ b/crates/honk-ebpf/src/ingress.rs
 @@ -132,7 +132,7 @@ fn redirect_lan_packet_to_control_plane(
@@ -5120,7 +5415,7 @@ index 5053942..2961c21 100644
          let must = unsafe { tcp_state.meta.data.must };
          if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
              return Err(TC_ACT_SHOT);
-@@ -601,87 +666,228 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -601,87 +666,238 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      if PARAM.load().padding2 & 1 != 0 {
          info!(ctx, target: "honk", "lan new flow: l4proto={} sport={} dport={}", pkt.l4proto, pkt.tuples.five.src_port, pkt.tuples.five.dst_port);
      }
@@ -5234,15 +5529,29 @@ index 5053942..2961c21 100644
              return Err(TC_ACT_SHOT);
          }
 -    } else if !crate::contrack::is_short_lived_udp_traffic(&pkt.tuples.five) {
+-        // Refusal is not a miss: expired/Preparing tuples never reach probing
+-        // or new-flow publication.
+-        if let Some(state) =
+-            crate::contrack::udp::lookup_udp_available(&pkt.tuples.five).map_err(|_| TC_ACT_SHOT)?
+-        {
+-            return cached_udp_decision(ctx, link_h_len, pkt, state);
 +    } else {
 +        // Fail-closed for TCP when the conn state map is full.
 +        if (outbound == OUTBOUND_DIRECT && must != 0 || offload_direct) && mark == 0 {
 +            ctx.skb.set_mark(mark | CLASSIFIED_MARK);
 +            return Err(TC_ACT_OK);
-+        }
+         }
 +        return Err(TC_ACT_SHOT);
-+    }
-+
+     }
+ 
+-    // Only a fresh TCP publication captures the immutable accept-time handoff.
+-    // UDP tuple handoffs are refreshed only when userspace may need them;
+-    // raw must UDP53 is authoritative from its per-packet carrier.
+-    let aux_policy = if pkt.l4proto == IPPROTO_TCP {
+-        AuxPrep::Publish
+-    } else {
+-        AuxPrep::Refresh
+-    };
 +    if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
 +        return Err(TC_ACT_SHOT);
 +    }
@@ -5279,7 +5588,12 @@ index 5053942..2961c21 100644
 +        pkt.incarnation,
 +    )
 +}
-+
+ 
+-    let protocol = unsafe { (*raw_skb(ctx)).protocol as u16 };
+-    let ip_version = if protocol == ETH_P_IP.to_be() {
+-        IpVersionType::V4 as u8
+-    } else {
+-        IpVersionType::V6 as u8
 +/// Flat sibling for LAN UDP cached lookup and local non-dae socket probing.
 +/// Runs as a peer of `honk_lan_ingress_udp_route` under
 +/// `lan_ingress_dispatch` so `bpf_sock_tuple` + `BpfFibLookup` +
@@ -5302,8 +5616,8 @@ index 5053942..2961c21 100644
 +    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
 +        Some(ptr) => unsafe { &mut *ptr },
 +        None => return Err(TC_ACT_SHOT),
-+    };
-+
+     };
+ 
 +    // Per-flow log, gated by PARAM.padding2 bit 0 (userspace writes 0 → off).
 +    if PARAM.load().padding2 & 1 != 0 {
 +        info!(ctx, target: "honk", "lan new flow: l4proto={} sport={} dport={}", pkt.l4proto, pkt.tuples.five.src_port, pkt.tuples.five.dst_port);
@@ -5311,32 +5625,25 @@ index 5053942..2961c21 100644
 +
 +    let short_lived_udp = crate::contrack::is_short_lived_udp_traffic(&pkt.tuples.five);
 +    if !short_lived_udp {
-         // Refusal is not a miss: expired/Preparing tuples never reach probing
-         // or new-flow publication.
-         if let Some(state) =
-             crate::contrack::udp::lookup_udp_available(&pkt.tuples.five).map_err(|_| TC_ACT_SHOT)?
-         {
--            return cached_udp_decision(ctx, link_h_len, pkt, state);
-+            return cached_udp_decision(ctx, 0, pkt, state);
-         }
-     }
- 
--    // Only a fresh TCP publication captures the immutable accept-time handoff.
--    // UDP tuple handoffs are refreshed only when userspace may need them;
--    // raw must UDP53 is authoritative from its per-packet carrier.
--    let aux_policy = if pkt.l4proto == IPPROTO_TCP {
--        AuxPrep::Publish
--    } else {
--        AuxPrep::Refresh
--    };
--
--    let protocol = unsafe { (*raw_skb(ctx)).protocol as u16 };
--    let ip_version = if protocol == ETH_P_IP.to_be() {
--        IpVersionType::V4 as u8
--    } else {
--        IpVersionType::V6 as u8
--    };
--
++        // Refusal is not a miss: expired/Preparing tuples never reach probing
++        // or new-flow publication.
++        // [honk-android] Exception: an expired native-direct (offload or
++        // `direct(must)`) UDP entry has zero userspace proxy/handoff state;
++        // let it proceed directly to `lan_ingress_udp_route` (bypassing local
++        // socket probing) to re-evaluate the live direct policy instead of
++        // blackholing packets while awaiting janitor reclamation.
++        match crate::contrack::udp::lookup_udp_available(&pkt.tuples.five) {
++            Ok(Some(state)) => return cached_udp_decision(ctx, 0, pkt, state),
++            Ok(None) => {}
++            Err(()) => {
++                if crate::contrack::udp::is_expired_native_direct_udp(&pkt.tuples.five) {
++                    return Ok(LAN_CONTINUE_UDP_ROUTE as c_long);
++                }
++                return Err(TC_ACT_SHOT);
++            }
++        }
++    }
++
      // A local DNS listener must not short-circuit the configured traffic policy.
 -    if pkt.l4proto == IPPROTO_UDP && pkt.tuples.five.dst_port != 53 {
 +    if pkt.tuples.five.dst_port != 53 {
@@ -5394,7 +5701,7 @@ index 5053942..2961c21 100644
              && (!probe.is_wildcard || wildcard_socket_destination_is_local(ctx, pkt))
          {
              // No routing witness is consumed after this local-service exit.
-@@ -694,17 +900,37 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -694,31 +910,56 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          }
      }
  
@@ -5431,6 +5738,7 @@ index 5053942..2961c21 100644
 -        pkt.l4proto == IPPROTO_UDP && crate::contrack::is_short_lived_udp_traffic(&pkt.tuples.five);
 -    if pkt.l4proto == IPPROTO_UDP && !short_lived_udp {
 +    let short_lived_udp = crate::contrack::is_short_lived_udp_traffic(&pkt.tuples.five);
++    let mut expired_native_direct_reuse = false;
 +    if !short_lived_udp {
          if let Some(incarnation) =
 -            crate::contrack::udp::claim_udp_preparing(&pkt.tuples.five, &pkt.ethh.src_addr)
@@ -5438,7 +5746,11 @@ index 5053942..2961c21 100644
          {
              pkt.incarnation = incarnation;
          } else if let Some(state) = crate::contrack::udp::lookup_udp_seen(&pkt.tuples.five) {
-@@ -714,11 +940,13 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+             return cached_udp_decision(ctx, link_h_len, pkt, state);
++        } else if crate::contrack::udp::is_expired_native_direct_udp(&pkt.tuples.five) {
++            expired_native_direct_reuse = true;
+         } else {
+             return Err(TC_ACT_SHOT);
          }
      }
  
@@ -5455,7 +5767,7 @@ index 5053942..2961c21 100644
      let route_mac = if link_h_len == ETH_HLEN {
          Some(&pkt.ethh.src_addr)
      } else {
-@@ -728,7 +956,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -728,7 +969,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          &mut pkt.routing_input,
          &pkt.tuples,
          route_mac,
@@ -5464,16 +5776,16 @@ index 5053942..2961c21 100644
          ip_version,
          false,
      );
-@@ -741,7 +969,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -741,7 +982,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          Ok(result) => result,
          Err(_error) => {
              error!(ctx, target: "honk", "lan_ingress route fail: {}", _error);
 -            if pkt.l4proto == IPPROTO_UDP && !short_lived_udp {
-+            if !short_lived_udp {
++            if !short_lived_udp && !expired_native_direct_reuse {
                  crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
              }
              return Err(TC_ACT_SHOT);
-@@ -754,9 +982,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -754,9 +995,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      let must = decision.must as u8;
      let domain_final = decision.domain_final != 0;
  
@@ -5483,10 +5795,11 @@ index 5053942..2961c21 100644
      let offload_direct = pkt.tuples.five.dst_port != 53
          && must == 0
          && outbound != OUTBOUND_BLOCK
-@@ -771,38 +996,12 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -770,39 +1008,25 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+         decision.handoff_outbound()
      };
  
-     pkt.trace_id = 0;
+-    pkt.trace_id = 0;
 -    if (short_lived_udp || pkt.l4proto == IPPROTO_TCP)
 -        && !offload_direct
 -        && !(outbound == OUTBOUND_DIRECT && must != 0)
@@ -5499,7 +5812,19 @@ index 5053942..2961c21 100644
 -                || ROUTING_HANDOFF_MAP.get_ptr(&pkt.tuples.five).is_some());
 -        pkt.trace_id =
 -            crate::route::capture(&mut pkt.route_witness, &pkt.tuples.five, 0, ambiguous);
--    }
++    if expired_native_direct_reuse {
++        // [honk-android] Re-evaluated against the live policy without mutating
++        // the expired conntrack slot: pass through only if still native-direct,
++        // otherwise fail closed until janitor retires the slot.
++        if (outbound == OUTBOUND_DIRECT && must != 0) || offload_direct {
++            crate::stats::count_tx(ctx, meta_outbound);
++            ctx.skb.set_mark(mark | CLASSIFIED_MARK);
++            return Err(TC_ACT_OK);
++        }
++        return Err(TC_ACT_SHOT);
+     }
++
++    pkt.trace_id = 0;
      if short_lived_udp {
 -        // DNS deliberately has no UDP conn-state entry.
 -    } else if pkt.l4proto == IPPROTO_TCP {
@@ -5526,7 +5851,7 @@ index 5053942..2961c21 100644
          let unresolved_direct = outbound == OUTBOUND_DIRECT && !offload_direct;
          let control_plane_routing = outbound == OUTBOUND_CONTROL_PLANE_ROUTING;
          let preliminary_proxy = outbound != OUTBOUND_DIRECT
-@@ -820,18 +1019,21 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -820,18 +1044,21 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
  
          if stage_required && flags & DATAPATH_FLAG_NFQ_ENABLED != 0 {
              let current_nfq_flags = crate::maps::datapath_flags();
@@ -5556,7 +5881,7 @@ index 5053942..2961c21 100644
          }
  
          if !offload_direct && !(outbound == OUTBOUND_DIRECT && must != 0) {
-@@ -865,16 +1067,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -865,16 +1092,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          }
      }
  
@@ -5573,7 +5898,7 @@ index 5053942..2961c21 100644
      if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
          return Err(TC_ACT_SHOT);
      }
-@@ -886,14 +1078,8 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -886,14 +1103,8 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          ctx.skb.set_mark(mark | CLASSIFIED_MARK);
          return Err(TC_ACT_OK);
      }
@@ -5590,7 +5915,7 @@ index 5053942..2961c21 100644
      }
      // Direct bypasses the health gate; block and proxy outbounds do not.
      if outbound != OUTBOUND_DIRECT
-@@ -902,7 +1088,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -902,7 +1113,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          return Err(TC_ACT_SHOT);
      }
      let redirect_must = if outbound == OUTBOUND_BLOCK { 0 } else { must };
@@ -5599,7 +5924,7 @@ index 5053942..2961c21 100644
          // Non-host Ethernet traffic may be bridged without inet prerouting, even before
          // an interface watcher has installed the destination port's egress fence.
          if link_h_len != 0 && unsafe { (*raw_skb(ctx)).pkt_type } != 0 {
-@@ -916,7 +1102,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -916,7 +1127,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
              return Err(TC_ACT_SHOT);
          }
      }
@@ -5608,7 +5933,7 @@ index 5053942..2961c21 100644
          ctx,
          link_h_len,
          pkt,
-@@ -924,13 +1110,24 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -924,13 +1135,24 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
              crate::contrack::build_routing_meta(meta_outbound, mark, redirect_must, pkt.tuples.dscp)
                  .raw
          },
@@ -5636,7 +5961,7 @@ index 5053942..2961c21 100644
  }
  
  // #[inline(never)]: shared by wan_ingress_l2/l3. Shallow call chain
-@@ -979,6 +1176,14 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -979,6 +1201,14 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
              return Err(TC_ACT_UNSPEC);
          }
  
@@ -5651,7 +5976,7 @@ index 5053942..2961c21 100644
          let mut reversed_key: TuplesKey = unsafe { mem::zeroed() };
          crate::contrack::copy_reversed_tuples(&pkt.tuples.five, &mut reversed_key);
          if !crate::contrack::udp::reverse_udp_available(&reversed_key, true) {
-@@ -989,6 +1194,59 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -989,6 +1219,59 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      Ok(TC_ACT_UNSPEC)
  }
  
@@ -5711,7 +6036,7 @@ index 5053942..2961c21 100644
  // #[inline(never)]: standalone program, no deep call chain.
  #[inline(never)]
  fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
-@@ -1144,15 +1402,15 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
+@@ -1144,15 +1427,15 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
  #[unsafe(no_mangle)]
  #[unsafe(link_section = "classifier")]
  pub fn lan_ingress_l2(ctx: *mut __sk_buff) -> i32 {
@@ -6009,22 +6334,24 @@ index bfac271..b2b5a7e 100644
      0
  }
 diff --git a/crates/honk-ebpf/src/route.rs b/crates/honk-ebpf/src/route.rs
-index 3a05487..2c1eab2 100644
+index 3a05487..f43cf3e 100644
 --- a/crates/honk-ebpf/src/route.rs
 +++ b/crates/honk-ebpf/src/route.rs
-@@ -124,8 +124,9 @@ pub unsafe extern "C" fn honk_normalize_process_name(
+@@ -124,8 +124,11 @@ pub unsafe extern "C" fn honk_normalize_process_name(
      if input.is_null() || output.is_null() {
          return 0;
      }
 -    unsafe { (*output).fill(0) };
 -    let mut state = Default::default();
 +    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(output) };
-+    let mut state = unsafe { core::mem::MaybeUninit::uninit().assume_init() };
-+    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(&mut state as *mut _) };
++    let mut state =
++        core::mem::MaybeUninit::<honk_ebpf_common::routing_policy::ProcessNameNormalizer>::uninit();
++    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(state.as_mut_ptr()) };
++    let mut state = unsafe { state.assume_init() };
      for _ in 0..16 {
          if unsafe { honk_normalize_process_step(&mut state, input, output) } != 0 {
              break;
-@@ -160,7 +161,7 @@ fn evaluate_policy(
+@@ -160,7 +163,7 @@ fn evaluate_policy(
          {
              input.pname_len = unsafe { honk_normalize_process_name(pname, &mut input.pname) };
          } else {
@@ -6033,7 +6360,7 @@ index 3a05487..2c1eab2 100644
              input.pname_len = 0;
          }
      }
-@@ -323,7 +324,7 @@ pub fn build_input(
+@@ -323,7 +326,7 @@ pub fn build_input(
      ip_version: u8,
      is_wan: bool,
  ) {
@@ -6305,6 +6632,215 @@ index f3f8510..61fb9c7 100644
      out.l4proto = tctx.l4proto;
      out.listener_l4proto = tctx.listener_l4proto;
      out.is_fragmented = tctx.is_fragmented;
+diff --git a/crates/honk-ebpf-common/src/conn.rs b/crates/honk-ebpf-common/src/conn.rs
+index 2bfd333..d6598ea 100644
+--- a/crates/honk-ebpf-common/src/conn.rs
++++ b/crates/honk-ebpf-common/src/conn.rs
+@@ -343,6 +343,60 @@ pub struct ParseTransportCtx {
+     pub frag_id: u32, // IPv4 identification or IPv6 fragment identification, host order
+ }
+ 
++// [honk-android] 原地清零，必须躲开 LLVM 的 memset 内建。
++//
++// `zeroed()` / `write_bytes` / 逐字段字面量赋值，LLVM 都会合并成 memset，
++// 最终是"逐字节写"的循环。6.6 的 verifier 把循环计数器当精确标量，每走一圈
++// 就派生一个新状态（0→114 每次都不同），一个 memset 就能吃掉数十万条指令
++// 预算，直接撞上 BPF_COMPLEXITY_LIMIT_INSNS(1M)。
++//
++// 用逐字段 `write_volatile`：volatile 禁止 LLVM 合并/消除，生成常量偏移的
++// 定长 store 序列；且直接写进 &mut self，避免"构造临时值再整体移动"
++// 又被 LLVM 变成 memcpy。
++/// [honk-android] 按对齐字宽逐槽 `write_volatile` 原地清零，严禁触发 `memset` 循环：
++///  * 6.6 verifier 对 `aya_ebpf::memset` 的逐字节循环不合并状态，一次 `memset(72)`
++///    在多分支下会放大几十万条验证指令；
++///  * 也不在栈上构造结构体字面量（节省宝贵的 512B BPF 栈）。
++#[inline(always)]
++pub unsafe fn zero_in_place_volatile<T>(ptr: *mut T) {
++    let base = ptr as *mut u8;
++    let size = core::mem::size_of::<T>();
++    let align = core::mem::align_of::<T>();
++    let mut off = 0usize;
++    unsafe {
++        if align >= 8 {
++            while off + 8 <= size {
++                core::ptr::write_volatile(base.add(off) as *mut u64, 0);
++                off += 8;
++            }
++        }
++        if align >= 4 {
++            while off + 4 <= size {
++                core::ptr::write_volatile(base.add(off) as *mut u32, 0);
++                off += 4;
++            }
++        }
++        if align >= 2 {
++            while off + 2 <= size {
++                core::ptr::write_volatile(base.add(off) as *mut u16, 0);
++                off += 2;
++            }
++        }
++        while off < size {
++            core::ptr::write_volatile(base.add(off), 0);
++            off += 1;
++        }
++    }
++}
++
++impl ParseTransportCtx {
++    /// 把所有字段按 volatile 语义置零。语义等价于 `self = zeroed()`。
++    #[inline(always)]
++    pub fn zero_in_place(&mut self) {
++        unsafe { zero_in_place_volatile(self as *mut Self) };
++    }
++}
++
+ // Every field is counted, including explicit padding and the lock's u32 value.
+ const _: () = {
+     use aya_ebpf_bindings::bindings::bpf_spin_lock;
+diff --git a/crates/honk-ebpf-common/src/lib.rs b/crates/honk-ebpf-common/src/lib.rs
+index 5855b2f..c286535 100644
+--- a/crates/honk-ebpf-common/src/lib.rs
++++ b/crates/honk-ebpf-common/src/lib.rs
+@@ -212,7 +212,10 @@ pub const fn extract_nfqueue_token(mark: u32) -> Option<u32> {
+ }
+ /// Socket mark bit used by the control plane to tell the eBPF datapath to
+ /// pass its own traffic through without re-routing it.
+-pub const DAE_BYPASS_MARK: u32 = 0x100;
++// [honk-android] Android netd policy routing requires low 16 bits of fwmark
++// to be 0x0 (rule 31000: fwmark 0x0/0xffff) unless a valid netId is set;
++// 0x100 falls through to rule 32000 (unreachable). Use bit 28 (0x1000_0000).
++pub const DAE_BYPASS_MARK: u32 = 0x1000_0000;
+ pub const MAX_OUTBOUNDS: u32 = 256;
+ 
+ // Rust struct with a memory layout identical to the C struct.
+@@ -455,6 +458,27 @@ impl RedirectTuple {
+         }
+     }
+ 
++    /// Write directional key fields in-place with volatile stores so eBPF
++    /// call sites avoid LLVM-emitted `memset` on `[u8; 3]` padding.
++    #[inline(always)]
++    pub unsafe fn write_from_tuples(dst: *mut Self, tuples: &crate::redirect_need::TuplesKey) {
++        unsafe {
++            let s = core::ptr::addr_of_mut!((*dst).src_ip) as *mut u64;
++            core::ptr::write_volatile(s, tuples.src_ip.u6_addr64[0]);
++            core::ptr::write_volatile(s.add(1), tuples.src_ip.u6_addr64[1]);
++            let d = core::ptr::addr_of_mut!((*dst).dst_ip) as *mut u64;
++            core::ptr::write_volatile(d, tuples.dst_ip.u6_addr64[0]);
++            core::ptr::write_volatile(d.add(1), tuples.dst_ip.u6_addr64[1]);
++            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).src_port), tuples.src_port);
++            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).dst_port), tuples.dst_port);
++            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).l4proto), tuples.l4proto);
++            let pad = core::ptr::addr_of_mut!((*dst).padding) as *mut u8;
++            core::ptr::write_volatile(pad, 0);
++            core::ptr::write_volatile(pad.add(1), 0);
++            core::ptr::write_volatile(pad.add(2), 0);
++        }
++    }
++
+     /// Build the opposite-direction key for a reply packet.
+     #[inline(always)]
+     pub const fn reverse(self) -> Self {
+@@ -774,7 +798,12 @@ mod udp_dns_route_tests {
+             mark & !CLASSIFIED_MARK,
+             mark & !NFQUEUE_PENDING_MARK,
+             mark & !TPROXY_MARK,
+-            mark | DAE_BYPASS_MARK,
++            // [honk-android] DNS_DIRECT_MARK_KIND (0x100) is forbidden on NFQUEUE
++            // carriers; Android's DAE_BYPASS_MARK (0x1000_0000) sits in a valid
++            // generation bit inside DNS_ROUTE_MARK_MASK, while bare DAE_BYPASS_MARK
++            // lacks NFQUEUE_SIGNATURE_MARK and must still be rejected.
++            mark | DNS_DIRECT_MARK_KIND,
++            DAE_BYPASS_MARK,
+             mark & !1,
+         ] {
+             assert_eq!(UdpDnsRoute::from_nfqueue_mark(invalid), None);
+diff --git a/crates/honk-ebpf-common/src/routing_policy.rs b/crates/honk-ebpf-common/src/routing_policy.rs
+index a0c8a10..f18945b 100644
+--- a/crates/honk-ebpf-common/src/routing_policy.rs
++++ b/crates/honk-ebpf-common/src/routing_policy.rs
+@@ -479,7 +479,10 @@ unsafe fn read_name_byte(input: &[u8], offset: usize) -> u8 {
+ #[inline(always)]
+ unsafe fn write_name_byte(output: &mut [u8; ROUTING_PROCESS_MAX_LEN], offset: usize, byte: u8) {
+     // Linux 6.12 does not bound BPF_MOD results; check before deriving the pointer.
+-    let offset = unsafe { core::ptr::read_volatile(&offset) };
++    // Masking with 0x3f after volatile reload clears register `id` aliasing so the
++    // Linux 6.1 verifier does not propagate dead-branch bounds (`umin=48 > umax=45`)
++    // back onto `written` across consecutive UTF-8 replacement writes.
++    let offset = unsafe { core::ptr::read_volatile(&offset) } & 0x3f;
+     if offset < ROUTING_PROCESS_MAX_LEN {
+         unsafe { *output.as_mut_ptr().add(offset) = byte };
+     }
+diff --git a/crates/honk-outbound/src/bootstrap/tests.rs b/crates/honk-outbound/src/bootstrap/tests.rs
+index 6a5878c..46e235c 100644
+--- a/crates/honk-outbound/src/bootstrap/tests.rs
++++ b/crates/honk-outbound/src/bootstrap/tests.rs
+@@ -596,6 +596,26 @@ fn system_hosts_matches_aliases_and_address_families() {
+     assert!(hosts_addresses(hosts, "hidden").is_empty());
+ }
+ 
++#[tokio::test]
++async fn fallback_bootstrap_resolver_recovers_when_primary_fails() {
++    if run_global_test_in_child(
++        "bootstrap::tests::fallback_bootstrap_resolver_recovers_when_primary_fails",
++    ) {
++        return;
++    }
++    let good = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
++    // Primary answers empty (NXDOMAIN-like / no records) immediately; fallback answers A.
++    let primary = spawn_udp_stub(|query| vec![addr_response(query, &[])]).await;
++    let fallback = spawn_udp_stub(move |query| vec![addr_response(query, &[good])]).await;
++
++    set_global(BootstrapResolver::parse(&format!("udp://{primary}")));
++    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback}")));
++    let ips = resolve("fallback.invalid").await.unwrap();
++    set_global(None);
++    set_global_fallback(None);
++    assert_eq!(ips, vec![good]);
++}
++
+ fn v4(d: u8) -> IpAddr {
+     IpAddr::V4(Ipv4Addr::new(192, 0, 2, d))
+ }
+@@ -773,3 +793,38 @@ async fn bootstrap_deadlines_bound_tcp_upgrade_and_skip_expired_fallback() {
+     let fut = res_udp(addr, QueryFamilies::Ipv4Only, ms(250));
+     assert!(fut.await.unwrap_err().kind() == io::ErrorKind::TimedOut && t0.elapsed() < ms(900));
+ }
++
++#[tokio::test]
++async fn fallback_resolver_runs_within_bounded_2s_deadline() {
++    if run_global_test_in_child(
++        "bootstrap::tests::fallback_resolver_runs_within_bounded_2s_deadline",
++    ) {
++        return;
++    }
++    let silent_primary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let fallback_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let fallback_addr = fallback_udp.local_addr().unwrap();
++    let want: IpAddr = "203.0.113.77".parse().unwrap();
++    tokio::spawn(async move {
++        let mut buf = [0u8; 512];
++        if let Ok((n, peer)) = fallback_udp.recv_from(&mut buf).await {
++            let reply = addr_response(&buf[..n], &[want]);
++            let _ = fallback_udp.send_to(&reply, peer).await;
++        }
++    });
++
++    let primary =
++        BootstrapResolver::parse(&format!("udp://{}", silent_primary.local_addr().unwrap()));
++    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback_addr}")));
++    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
++    let res = resolve_records_with_admission(
++        primary,
++        "fallback.test",
++        QueryFamilies::Ipv4Only,
++        dl,
++        || std::future::ready(Ok(())),
++    )
++    .await
++    .expect("fallback resolver must not be starved within a 2s deadline");
++    assert_eq!(res.ips, vec![want]);
++}
 diff --git a/crates/honk-outbound/src/bootstrap.rs b/crates/honk-outbound/src/bootstrap.rs
 index 827bac6..e6b39e0 100644
 --- a/crates/honk-outbound/src/bootstrap.rs
@@ -6407,73 +6943,3 @@ index 827bac6..e6b39e0 100644
      if let Ok(contents) = tokio::fs::read_to_string("/etc/hosts").await {
          let mut addrs = hosts_addresses(&contents, host);
          addrs.retain(|ip| families.matches(*ip));
-diff --git a/crates/honk-outbound/src/bootstrap/tests.rs b/crates/honk-outbound/src/bootstrap/tests.rs
-index 6a5878c..46e235c 100644
---- a/crates/honk-outbound/src/bootstrap/tests.rs
-+++ b/crates/honk-outbound/src/bootstrap/tests.rs
-@@ -596,6 +596,26 @@ fn system_hosts_matches_aliases_and_address_families() {
-     assert!(hosts_addresses(hosts, "hidden").is_empty());
- }
- 
-+#[tokio::test]
-+async fn fallback_bootstrap_resolver_recovers_when_primary_fails() {
-+    if run_global_test_in_child(
-+        "bootstrap::tests::fallback_bootstrap_resolver_recovers_when_primary_fails",
-+    ) {
-+        return;
-+    }
-+    let good = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
-+    // Primary answers empty (NXDOMAIN-like / no records) immediately; fallback answers A.
-+    let primary = spawn_udp_stub(|query| vec![addr_response(query, &[])]).await;
-+    let fallback = spawn_udp_stub(move |query| vec![addr_response(query, &[good])]).await;
-+
-+    set_global(BootstrapResolver::parse(&format!("udp://{primary}")));
-+    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback}")));
-+    let ips = resolve("fallback.invalid").await.unwrap();
-+    set_global(None);
-+    set_global_fallback(None);
-+    assert_eq!(ips, vec![good]);
-+}
-+
- fn v4(d: u8) -> IpAddr {
-     IpAddr::V4(Ipv4Addr::new(192, 0, 2, d))
- }
-@@ -773,3 +793,38 @@ async fn bootstrap_deadlines_bound_tcp_upgrade_and_skip_expired_fallback() {
-     let fut = res_udp(addr, QueryFamilies::Ipv4Only, ms(250));
-     assert!(fut.await.unwrap_err().kind() == io::ErrorKind::TimedOut && t0.elapsed() < ms(900));
- }
-+
-+#[tokio::test]
-+async fn fallback_resolver_runs_within_bounded_2s_deadline() {
-+    if run_global_test_in_child(
-+        "bootstrap::tests::fallback_resolver_runs_within_bounded_2s_deadline",
-+    ) {
-+        return;
-+    }
-+    let silent_primary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-+    let fallback_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-+    let fallback_addr = fallback_udp.local_addr().unwrap();
-+    let want: IpAddr = "203.0.113.77".parse().unwrap();
-+    tokio::spawn(async move {
-+        let mut buf = [0u8; 512];
-+        if let Ok((n, peer)) = fallback_udp.recv_from(&mut buf).await {
-+            let reply = addr_response(&buf[..n], &[want]);
-+            let _ = fallback_udp.send_to(&reply, peer).await;
-+        }
-+    });
-+
-+    let primary =
-+        BootstrapResolver::parse(&format!("udp://{}", silent_primary.local_addr().unwrap()));
-+    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback_addr}")));
-+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
-+    let res = resolve_records_with_admission(
-+        primary,
-+        "fallback.test",
-+        QueryFamilies::Ipv4Only,
-+        dl,
-+        || std::future::ready(Ok(())),
-+    )
-+    .await
-+    .expect("fallback resolver must not be starved within a 2s deadline");
-+    assert_eq!(res.ips, vec![want]);
-+}
