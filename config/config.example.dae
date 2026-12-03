@@ -3,7 +3,7 @@
 # 特性：
 # - 配套云端 7 源融合去重规则库 Wcoom/honk-rules-dat（MetaCubeX + blackmatrix7 + Surfing/AWAvenue
 #   + Hackl0us + ispip.clang.cn IPv6 + X-Shelby + IPinfo Lite CN），每天 00:00 / 12:00 CST 自动构建
-# - 大陆 App / 域名 / IPv4+IPv6 直连，大陆外服务精细分组代理，广告/劫持/HttpDNS 拦截，WebRTC 拒连防泄漏
+# - 大陆 App / 域名 / IPv4+IPv6 使用 direct(must) && !dport(53) 走内核原生直连（零用户态转发开销，同时保留透明 DNS 接管），大陆外服务精细分组代理，广告/劫持/HttpDNS 拦截，WebRTC 拒连防泄漏
 # - 已针对 Android eBPF 32767 指令跳转上限优化 pname 紧凑前缀（单配置建议保持 <=24 个 pname 模式）
 #
 # 使用方式：
@@ -313,8 +313,10 @@ dns {
       # 若使用域名形式的节点服务器或自建 DoH/DoT，请将对应主域名加入下方直连 bootstrap，防止解析回环
       qname(suffix:alidns.com, suffix:doh.pub) -> bootstrap_udp
       qname(geosite:private, suffix:lan, suffix:localdomain, suffix:example, suffix:invalid, suffix:localhost, suffix:test, suffix:local, suffix:home.arpa) -> asis
+      # 抖音及字节系 CDN（含火山引擎 vegslb.com）直走国内直连 UDP DNS，降低视频首帧解析延迟
+      qname(geosite:merged-douyin, suffix:vegslb.com, suffix:idouyinvod.com, suffix:byte008.com, suffix:tdnsvod1.cn, suffix:bdurl.net, suffix:bytegecko.com, suffix:byteeffecttos.com, suffix:zijieapi.com, suffix:byteimg.com, suffix:starrydyn.com, suffix:sjxydc.com, suffix:smtcdns.com, suffix:bytednsdoc.com, suffix:bytecdn.cn, suffix:bytegslb.com, suffix:volcgslb.com, suffix:pstatp.com) -> bootstrap_udp
       # 国内及融合白名单域名走国内加密 DNS，其余海外域名走代理 DoH
-      qname(geosite:merged-lan, geosite:surfing-direct, geosite:merged-cn-mirror, geosite:merged-bilibili, geosite:merged-douyin, geosite:merged-xiaohongshu, geosite:merged-chinamedia, geosite:merged-cn, geosite:merged-googlefcm) -> alidns_doh
+      qname(geosite:merged-lan, geosite:surfing-direct, geosite:merged-cn-mirror, geosite:merged-bilibili, geosite:merged-xiaohongshu, geosite:merged-chinamedia, geosite:merged-cn, geosite:merged-googlefcm) -> alidns_doh
       fallback: google_doh
     }
     response {
@@ -328,10 +330,10 @@ routing {
   pname('dnsmasq') -> direct(must)
   sip(192.168.42.0/24) -> direct(must)
   dip(geoip:private, geoip:merged-lan-ip, 100.64.0.0/10, 224.0.0.0/4, 255.255.255.255/32) && !dport(53) -> direct(must)
-  domain(geosite:merged-lan, geosite:surfing-direct) -> direct
+  domain(geosite:merged-lan, geosite:surfing-direct) && !dport(53) -> direct(must)
 
   # 2) Play 下载 CDN 直连修正 + Google 核心域名代理 + WebRTC 拒连防泄漏
-  domain(suffix:xn--ngstr-lra8j.com, suffix:gvt1.com) -> direct
+  domain(suffix:xn--ngstr-lra8j.com, suffix:gvt1.com) && !dport(53) -> direct(must)
   domain(suffix:google.com, suffix:googleapis.com, suffix:googleusercontent.com, suffix:gstatic.com, suffix:ggpht.com) -> Google
   domain(geosite:merged-webrtc) -> WebRTC
   dip(geoip:merged-webrtc-ip) -> WebRTC
@@ -341,19 +343,20 @@ routing {
   domain(geosite:merged-ads) -> 广告拦截
   dip(geoip:merged-ads-ip) -> 广告拦截
 
-  # 4) 大陆内 App 与高优先级国内直连（置于海外规则之前；均按 15 字节内前缀编写以适配 Android eBPF 指令上限）
-  pname('com.ss.android.') -> 抖音
-  domain(geosite:merged-douyin) -> 抖音
-  pname('com.xingin.xhs') -> 小红书
-  domain(geosite:merged-xiaohongshu) -> 小红书
-  pname('tv.danmaku.bili') -> 哔哩哔哩
-  domain(geosite:merged-bilibili) -> 哔哩哔哩
+  # 4) 大陆内 App 与高优先级国内直连（全部采用 direct(must) && !dport(53) 走内核原生直连，零用户态转发开销；
+  #    如需在面板手动把某 App 切到代理组，可将对应行改回 -> 抖音 / 小红书 / 哔哩哔哩 / 国内直连名单）
+  pname('com.ss.android.') && !dport(53) -> direct(must)
+  domain(geosite:merged-douyin) && !dport(53) -> direct(must)
+  pname('com.xingin.xhs') && !dport(53) -> direct(must)
+  domain(geosite:merged-xiaohongshu) && !dport(53) -> direct(must)
+  pname('tv.danmaku.bili') && !dport(53) -> direct(must)
+  domain(geosite:merged-bilibili) && !dport(53) -> direct(must)
 
   # 紧凑前缀覆盖主流大陆 App（不含 Chrome 等通用浏览器；其余大陆 App 由 merged-cn + geoip:cn 自动直连）
-  pname('com.tencent.', 'com.eg.android', 'com.taobao.', 'com.jingdong', 'com.xunmeng', 'com.sankuai', 'com.sdu.didi', 'com.autonavi', 'com.baidu.', 'com.deepseek', 'com.alibaba', 'com.heytap.', 'com.oplus.', 'com.coloros.') -> 国内直连名单
+  pname('com.tencent.', 'com.eg.android', 'com.taobao.', 'com.jingdong', 'com.xunmeng', 'com.sankuai', 'com.sdu.didi', 'com.autonavi', 'com.baidu.', 'com.deepseek', 'com.alibaba', 'com.heytap.', 'com.oplus.', 'com.coloros.') && !dport(53) -> direct(must)
 
   # 跨国大厂国内镜像 / 游戏国内下载 CDN / PT / 国内影音直连
-  domain(geosite:merged-cn-mirror, geosite:merged-chinamedia) -> 国内直连名单
+  domain(geosite:merged-cn-mirror, geosite:merged-chinamedia) && !dport(53) -> direct(must)
 
   # 5) 大陆外专属服务与常见海外 App → 代理策略组
   pname('com.pikcloud.pi') -> PikPak
@@ -387,8 +390,8 @@ routing {
   # 其余全面覆盖的大陆外服务（港台亚洲媒体/海外流媒体/开发学术/社交/国际游戏/支付加密/海外云）→ 海外代理名单
   domain(geosite:merged-asianmedia, geosite:merged-media-other, geosite:merged-dev-other, geosite:merged-social-other, geosite:merged-games-other, geosite:merged-tech-other) -> 海外代理名单
 
-  # 6) 大陆全量域名直连（7 源融合去重，已扣减强海外核心域）
-  domain(geosite:merged-cn) -> 国内直连名单
+  # 6) 大陆全量域名直连（7 源融合去重，已扣减强海外核心域；内核原生 direct(must) 且保留 53 端口 DNS 接管）
+  domain(geosite:merged-cn) && !dport(53) -> direct(must)
 
   # 7) 海外全量域名代理（已扣减大陆及前序专属桶冗余）
   domain(geosite:merged-overseas) -> 海外代理名单
@@ -407,12 +410,13 @@ routing {
   dip(geoip:merged-apple-ip) -> Apple
   dip(geoip:merged-ehentai-ip) -> E-hentai
   dip(geoip:merged-asianmedia-ip, geoip:merged-overseas-ip) -> 海外代理名单
-  dip(geoip:merged-bilibili-ip) -> 哔哩哔哩
-  # 7 源超网聚合去重的大陆 IPv4 + IPv6（MetaCubeX + Hackl0us + X-Shelby + clang IPv6 + IPinfo Lite CN + bm7）
-  dip(geoip:cn) -> 国内直连名单
-
-  # 9) DoT 端口 853 与最终兜底（未命中大陆规则一律走节点）
+  # 9) DoT 端口 853 置于国内 GeoIP 之前，避免 Android 私人 DNS 访问国内 DoT 穿透拦截
   dport(853) -> DNS连接
+  dip(geoip:merged-bilibili-ip) && !dport(53) -> direct(must)
+  # 7 源超网聚合去重的大陆 IPv4 + IPv6（内核原生 direct(must) 放行，排除 53 端口保留运营商/国内 DNS 透明接管）
+  dip(geoip:cn) && !dport(53) -> direct(must)
+
+  # 10) 最终兜底（未命中大陆规则一律走节点）
   fallback: 漏网之鱼
 }
 
