@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.15 (2026-12-17)
+
+### 兼容官方 BoxProxy `startup-config.dae` 包装层，彻底恢复 Doona 全部 10 项管理功能
+- **修复官方原版 BoxProxy（`com.boxproxy.box` `v371` / `v386`）下 Doona 面板显示「10 项功能未开启」的问题**：
+  - 官方 `boxctl` 每次启动都会将 `<box>/honk/<config>.dae` 复制为 `<box>/run/state/config/startup-config.dae`，并在末尾无条件追加 `experimental { native_api { config_write: false } }` 同时传参 `--store file`，覆盖掉用户源配置中的 `config_write: true`；
+  - 在 `crates/honk-core/src/lib.rs` 新增 `resolve_boxproxy_source_config` 与 `maybe_upgrade_android_store`（含回归测试 `boxproxy_startup_config_promotes_to_db_when_user_config_allows_writes`）：仅当 Android 运行时以 BoxProxy 注入的 `startup-config.dae` 包装层启动、与 `<data_dir>/../<name>.dae` 前缀完全一致，且用户源配置显式启用 `config_write: true`、通过管理授权且 `data_dir` 与 `--data-dir` 一致（或保持默认 `/var/lib/honk`）时，自动还原真实源配置路径并升级至 `--store db`；
+  - 若用户主动设置 `config_write: false`、显式配置了不匹配的 `data_dir` 或启用了 BoxProxy 配置改写，则安全保持只读 `--store file` 模式零干扰；同步修复非默认 `--data-dir` 被旧版 `peek.global.data_dir` 覆盖的缺陷。
+- **验证**：已在 OnePlus 13（Android 17 / GKI `6.6.118` + 官方 `com.boxproxy.box`）实机验证通过：`/api/v1/capabilities` 显示 `store: "db"`、`config.writable: true`、`config.create: true`，以及 `nodes` / `providers` / `groups` / `geodata` / `config_import` / `config_revision` / `provider_edit` / `runtime_mode` 全部恢复开启，`health: "healthy"`、`degradations: []`、国内直连 `0.16s` / 海外代理 `0.33s`；同步更新 [`patches/honk-android.patch`](./patches/honk-android.patch)（88 文件、9,847 行）并通过反向校验。
+
 ## v1.0.14 (2026-12-17)
 
 ### 合并上游 `daeuniverse/honk`（`7b124ba0`）与 `Zakkaus/doona`（`6e4aef1`）
