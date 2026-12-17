@@ -369,25 +369,75 @@ pub(crate) fn dump_links() -> io::Result<Vec<LinkSnapshot>> {
 /// change) and, only when `need_default_route`, the route table. A failed
 /// route read is an error, never "no default route". Both views are the
 /// calling thread's network namespace (`/proc/net` would be the process's).
+fn is_link_up(link: &LinkSnapshot) -> bool {
+    (link.flags & libc::IFF_UP as u32) != 0
+}
+
+fn is_link_running(link: &LinkSnapshot) -> bool {
+    (link.flags & (libc::IFF_UP as u32 | libc::IFF_RUNNING as u32))
+        == (libc::IFF_UP as u32 | libc::IFF_RUNNING as u32)
+}
+
+fn is_usable_auto_link(link: &LinkSnapshot) -> bool {
+    link.name != "lo" && link.name != "dummy0" && !link.name.starts_with("dae")
+}
+
+/// Prefer an `UP+RUNNING` link from `fib_trie` candidates; fall back to any
+/// `UP` link; never select a `DOWN`, loopback, dummy, or `dae*` link.
+fn select_best_fib_trie_link(links: &[LinkSnapshot], ifindices: &[u32]) -> Option<String> {
+    ifindices
+        .iter()
+        .find_map(|&idx| {
+            links
+                .iter()
+                .find(|l| l.ifindex.get() == idx && is_link_running(l) && is_usable_auto_link(l))
+                .map(|l| l.name.clone())
+        })
+        .or_else(|| {
+            ifindices.iter().find_map(|&idx| {
+                links
+                    .iter()
+                    .find(|l| l.ifindex.get() == idx && is_link_up(l) && is_usable_auto_link(l))
+                    .map(|l| l.name.clone())
+            })
+        })
+}
+
 pub(crate) fn read_topology(need_default_route: bool) -> anyhow::Result<Topology> {
     let links = dump_links().context("dump links")?;
     let default_route = if need_default_route {
-        // [honk-android] Prefer UDP socket probe (kernel evaluates Android
-        // netd's active `ip rule 31000` default network) before falling back to
-        // fib_trie table scanning (which blindly picks the lowest ifindex when
-        // Wi-Fi and cellular coexist).
-        default_route(std::fs::read_to_string("/proc/thread-self/net/route"))?
-            .or_else(honk_config::config::default_route_interface_by_socket_probe)
+        // [honk-android] Resolve IPv4 and IPv6 default routes independently so
+        // dual-stack Android networks (e.g. Wi-Fi IPv4 + cellular IPv6) bind
+        // both WAN links under `auto`. Prefer live UDP socket probes (kernel
+        // evaluates netd's active `ip rule 31000`) over `fib_trie` scanning,
+        // and never select a DOWN link.
+        let mut routes = Vec::with_capacity(2);
+        let ipv4 = default_route(std::fs::read_to_string("/proc/thread-self/net/route"))?
+            .filter(|name| links.iter().any(|l| &l.name == name && is_link_up(l)))
+            .or_else(|| {
+                let probed = honk_config::config::default_route_interface_v4_by_udp_probe()?;
+                links
+                    .iter()
+                    .find(|l| l.name == probed && is_link_up(l))
+                    .map(|l| l.name.clone())
+            })
             .or_else(|| {
                 let trie = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
                     .or_else(|_| std::fs::read_to_string("/proc/net/fib_trie"))
                     .ok()?;
-                let ifindex = honk_config::config::parse_android_netd_default_ifindex(&trie)?;
-                links
-                    .iter()
-                    .find(|l| l.ifindex.get() == ifindex)
-                    .map(|l| l.name.clone())
-            })
+                let ifindices = honk_config::config::parse_android_netd_default_ifindices(&trie);
+                select_best_fib_trie_link(&links, &ifindices)
+            });
+        if let Some(name) = ipv4 {
+            routes.push(name);
+        }
+        if let Some(probed_v6) = honk_config::config::default_route_interface_v6_by_socket_probe()
+            && let Some(link) = links.iter().find(|l| l.name == probed_v6 && is_link_up(l))
+            && !routes.iter().any(|existing| existing == &link.name)
+        {
+            routes.push(link.name.clone());
+        }
+        (!routes.is_empty()).then(|| routes.join("\n"))
     } else {
         None
     };
@@ -519,17 +569,22 @@ fn resolve(
 ) -> Vec<(String, String)> {
     let mut resolved: Vec<(String, String)> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let name = if is_auto_interface(entry) {
-            match default_route {
-                Some(name) => name,
-                None => {
-                    note_unbound(unbound, entry, UnboundReason::AutoUnresolved);
-                    continue;
+        if is_auto_interface(entry) {
+            let mut found = false;
+            if let Some(routes) = default_route {
+                for name in routes.split('\n').filter(|name| !name.is_empty()) {
+                    found = true;
+                    if !resolved.iter().any(|(existing, _)| existing == name) {
+                        resolved.push((name.to_string(), entry.clone()));
+                    }
                 }
             }
-        } else {
-            entry.as_str()
-        };
+            if !found {
+                note_unbound(unbound, entry, UnboundReason::AutoUnresolved);
+            }
+            continue;
+        }
+        let name = entry.as_str();
         if !resolved.iter().any(|(existing, _)| existing == name) {
             resolved.push((name.to_string(), entry.clone()));
         }
@@ -668,9 +723,16 @@ pub(crate) fn plan(lan: &[String], wan: &[String], topology: &Topology) -> Inter
     for (names, ids) in [(&lan_names, &lan_ids), (&wan_names, &wan_ids)] {
         for ((_, entry), id) in names.iter().zip(ids) {
             let Some(id) = id else { continue };
-            if !bound.iter().any(|(existing, _)| existing == entry)
-                && let Some(root) = roots.iter().find(|r| r.link.ifindex == *id)
-            {
+            let Some(root) = roots.iter().find(|r| r.link.ifindex == *id) else {
+                continue;
+            };
+            if let Some((_, derived)) = bound.iter_mut().find(|(existing, _)| existing == entry) {
+                for ifindex in &root.derived {
+                    if !derived.contains(ifindex) {
+                        derived.push(*ifindex);
+                    }
+                }
+            } else {
                 bound.push((entry.clone(), root.derived.clone()));
             }
         }

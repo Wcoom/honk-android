@@ -93,6 +93,36 @@ honk-android/
 
 ---
 
+## 安全漏洞披露
+
+如发现安全相关问题，请优先通过本仓库的 **[GitHub Security Advisories / Private Vulnerability Reporting](https://github.com/Wcoom/honk-android/security/advisories/new)** 私密通道提交，避免在公开 Issue 中直接披露未修复的利用细节。
+
+---
+
+## 贡献者（Contributors）
+
+感谢所有为 `honk-android` 提供代码提交、下游优化与深度 Issue 反馈排查的贡献者（按类别列出）：
+
+### 仓库维护与核心移植
+
+- **[@Wcoom](https://github.com/Wcoom)**：项目创建与维护、Android GKI 6.1+ / 6.6+ eBPF 数据面移植、上游主线合并与全链路真机适配。
+
+### 下游优化引入
+
+- **[@reigadegr](https://github.com/reigadegr)**（[`reigadegr/honk-android`](https://github.com/reigadegr/honk-android)）：`--store db` 在未显式声明 `global.data_dir` 时自动对齐 `--data-dir`、交叉编译包装器补齐 C/C++ 依赖 `-ffile-prefix-map` 消除宿主机绝对路径泄漏、CI 支持 `workflow_dispatch` 手动触发。
+- **[@zhongluo3543](https://github.com/zhongluo3543)**（[`zhongluo3543-job/honk-android`](https://github.com/zhongluo3543-job/honk-android)）：IPv4/IPv6 双栈独立 `auto` WAN 默认路由探测、绑定与 sysctl 生效，路由/地址/策略规则 netlink 事件即时触发 eBPF 接管核验，DNS 缓存持久化状态准确上报，以及 `config.example.dae` WebRTC STUN/TURN 端口扩展。
+- **[@xuanmojinxue](https://github.com/xuanmojinxue)**（[`xuanmojinxue/KiteCore`](https://github.com/xuanmojinxue/KiteCore)）：`auto` 模式过滤 `DOWN` 网卡并在 `fib_trie` 回退中优先选择 `UP+RUNNING` 网卡，将 LAN 自保护检查范围收窄至实际绑定的 `lan_roots` 消除蜂窝/WAN 误报。
+
+### Issues 反馈与问题排查
+
+- **[@isou142](https://github.com/isou142)**（[#1](https://github.com/Wcoom/honk-android/issues/1)）：反馈并对照定位 GKI 6.6 下 `lan_ingress_l2` 544B 栈超限问题。
+- **[@cty109163](https://github.com/cty109163)**（[#2](https://github.com/Wcoom/honk-android/issues/2)）：反馈并协助定位 GKI 6.1 无 TCX 环境下 `wan_egress_l3` 超过 1M Verifier 指令上限问题。
+- **[@acker91](https://github.com/acker91)**（[#3](https://github.com/Wcoom/honk-android/issues/3)）：提出开箱即用安装与集成体验建议。
+- **[@yu06816](https://github.com/yu06816)**（[#4](https://github.com/Wcoom/honk-android/issues/4)、[#7](https://github.com/Wcoom/honk-android/issues/7)、[#8](https://github.com/Wcoom/honk-android/issues/8)）：系统性反馈 LAN UDP `direct(must)` 过期丢包、非 Android cgroup 兼容、冻结根表错误链、UB/单测/CI/CRLF 规范、旧版自研 `boxbpf` 配置问题及安全披露渠道建议。
+- **[@jingde-air](https://github.com/jingde-air)**（[#6](https://github.com/Wcoom/honk-android/issues/6)）：反馈旧版自研 `boxctl` 停止核心误报问题。
+
+---
+
 ## 致谢与开源协议
 
 - 上游透明代理核心：[daeuniverse/honk](https://github.com/daeuniverse/honk)

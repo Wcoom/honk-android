@@ -652,3 +652,24 @@ async fn paused_dns_rejects_a_named_resolver_before_any_exchange() {
     assert_eq!(err.headers()["retry-after"], "1");
     provider.finish_pause().await.unwrap();
 }
+
+#[tokio::test]
+async fn cache_coverage_reports_persistence_state() {
+    let state = dns_state(honk_config::Config::default()).await;
+    let (status, page) = cache_page(&state, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["coverage"]["persistent"], false);
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_db = std::sync::Arc::new(crate::state::StateDb::open(dir.path()).unwrap());
+    let cache_db = std::sync::Arc::new(crate::state::cache::CacheDb::open(state_db).unwrap());
+    let persister = crate::dns::persist::DnsCachePersister::spawn(cache_db);
+    state.dns.set_persister(Some(persister.clone()));
+
+    let (status, page) = cache_page(&state, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["coverage"]["persistent"], true);
+
+    state.dns.set_persister(None);
+    persister.shutdown().await.unwrap();
+}

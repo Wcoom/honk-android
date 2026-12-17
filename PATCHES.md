@@ -22,8 +22,12 @@
 
 - `crates/honk-ebpf-common/src/lib.rs`、`crates/honk-config/src/config.rs`：
   - 将 `DAE_BYPASS_MARK` 及 `GlobalConfig::effective_so_mark()` 默认值从 `0x100` 调整为 `0x1000_0000`。Android netd 的策略路由规则（`31000: from all fwmark 0x0/0xffff iif lo lookup <net_table>`）要求 `fwmark` 低 16 位为 0，否则落入 `32000: unreachable` 导致 `ENETUNREACH`。
-- `crates/honk-config/src/config.rs`、`crates/honk-core/src/ebpf/interface.rs`：
-  - 新增 `default_route_interface_by_socket_probe`（优先通过 UDP `connect()` 求值 Android `ip rule 31000` 当前激活默认网络）以及 `parse_android_netd_default_ifindex`（解析 `/proc/net/fib_trie` 中 Android netd 的 `Id <1000 + ifindex>:` 策略路由表兜底），使 `wan_interface: auto` 在 `/proc/net/route`（main 表）为空的 Android 上自动绑定当前移动数据/Wi-Fi 接口（如 `rmnet_data2` / `wlan0`）。
+- `crates/honk-config/src/config.rs`、`crates/honk-core/src/ebpf/interface.rs`、`crates/honk-core/src/ebpf/real/interface_state.rs`：
+  - 新增 `default_route_interfaces`、`default_route_interface_v4_by_udp_probe`、`default_route_interface_v4_by_socket_probe`、`default_route_interface_v6_by_socket_probe` 以及 `parse_android_netd_default_ifindices`（解析 `/proc/net/fib_trie` 中全部 `Id <1000 + ifindex>:` 策略路由表兜底）：
+    - 独立探测 IPv4 与 IPv6 默认出口并在 `auto` 模式下同时绑定双栈 WAN 接口与对应 `accept_ra`/`rp_filter` sysctl；
+    - `getifaddrs` 与拓扑探测均过滤 `DOWN`（非 `IFF_UP`）网卡，`fib_trie` 回退优先选择 `UP+RUNNING` 网卡并跳过 `lo`/`dummy0`/`dae*`，使 `wan_interface: auto` 在 `/proc/net/route` 为空或 Wi-Fi/蜂窝并存的 Android 上可靠绑定真实活动网口。
+- `crates/honk-core/src/control/lifecycle/tc.rs`、`crates/honk-config/src/config.rs`：
+  - 导出 `interface_host_cidrs` 并将 `warn_lan_self_protection` 检查范围收窄至实际绑定的 `lan_roots` 接口地址，消除开启热点 `lan_interface` 时因 WAN 蜂窝 IP 触发的误报警告。
 
 ## 3. 内核版本门禁、cgroup 自动升级、Linux 6.1 clsact/BTF 回退与 Android 自包含运行
 
@@ -57,6 +61,8 @@
 - `crates/honk-config/src/experimental.rs`、`crates/honk-core/src/native_api/{config.rs,settings.rs,store/startup.rs}`、`crates/honk-core/src/lib.rs`：
   - 新增 `NativeApiConfig::admin_authorized()`：允许仅监听本机回环且开启 `allow_anonymous_loopback: true` 的实例直接启用 `config_write: true` 与 `--store db`，在手机内置 WebView 免登录即可使用配置编辑、导入、节点/规则/订阅管理、修订历史与地理数据更新。
   - 允许守护进程 `--store db` 与本机回环 `clash_api`（`127.0.0.1:9090`）共存，同时驱动官方 BoxProxy 原生「面板」与「WebUI（Doona）」。
+  - `native_api/store/startup.rs` 将 `same_data_dir` 升级为 `align_data_dir`：配置未显式声明 `global.data_dir`（仍为默认 `/var/lib/honk`）时自动采用 `--data-dir` 并同步忽略首次导入校验差异，显式配置为不同目录时仍严格拒绝，解决默认配置搭配 `-d <dir> --store db` 启动直接退出的问题。
+  - `native_api/dns/cache.rs` 如实上报 `coverage.persistent`（改为读取 `state.dns.persistence().is_some()` 而非硬编码 `false`），使 Doona 准确显示 DNS 持久化缓存状态。
   - Android 平台（非 `/var/lib` 数据目录）在满足管理授权时自动提升为 `ConfigStore::Db` 并默认启用常驻后台流程记录（`RecorderMode::On`）。
 - `crates/honk-core/src/lib.rs`（`ensure_dedicated_cgroup()`）、`crates/honk-core/src/native_api/telemetry.rs`：
   - 当 `honk-core` 运行于 Android 根 cgroup 时，自动开启 `cgroup.subtree_control` `+memory` 并迁入独立叶子 cgroup `/sys/fs/cgroup/honk`（无 cgroup v2 memory 时回退 cgroup v1 memory 挂载点），同时声明 `cgroup.limit_bytes` 使 Doona 完整显示内存板块全部指标。
@@ -75,7 +81,7 @@
   - 新增 `DnsCache::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()`，供 `dial_mode: domain` 的 `verify_domain_reality()` 复用新鲜正缓存并回退至 `bootstrap`/`fallback`，消除 `asis` 域名的 `0ms SERVFAIL` 核验风暴；
   - `upstream_pool/asis.rs` 新增 `400ms`/`1200ms` 阶梯 UDP 重传；
   - `DohClient::spawn_h2()` 启用 `25s`/`5s` HTTP/2 PING 心跳保活，主动淘汰蜂窝 CGNAT 静默半开连接；
-  - `iface_watch.rs` 的 `RTMGRP_NETWORK_MASK` 补齐 `RTMGRP_IPV4_RULE (0x80)` 与 `RTMGRP_IPV6_RULE (0x40000)`，即时响应 Wi-Fi / 5G 蜂窝默认网络切换。
+  - `iface_watch.rs` 的 `RTMGRP_NETWORK_MASK` 补齐 `RTMGRP_IPV4_RULE (0x80)` 与 `RTMGRP_IPV6_RULE (0x40000)`，并将 `has_link_message` 扩展为 `has_network_message`（覆盖链路、地址 `20/21`、路由 `24/25` 与策略规则 `32/33` 事件），确保 Android 5G 蜂窝 / Wi-Fi 默认网络切换即时触发 eBPF 接管核验。
 
 ## 8. 针对上游 `daeuniverse/honk` 未决 Issues 的前瞻修复
 

@@ -253,19 +253,18 @@ pub fn is_auto_interface(name: &str) -> bool {
 
 /// Host CIDRs (`addr/32`, `addr/128`) for every global-scoped address on
 /// `iface`. An auto entry (see [`is_auto_interface`]) resolves through the
-/// lowest-metric IPv4 default route. Missing or unresolved interfaces yield an
-/// empty list.
-fn interface_host_cidrs(iface: &str) -> Vec<String> {
+/// active IPv4 and IPv6 default routes. Missing or unresolved interfaces yield
+/// an empty list.
+pub fn interface_host_cidrs(iface: &str) -> Vec<String> {
     let iface = iface.trim();
-    let owned;
-    let iface = if is_auto_interface(iface) {
-        owned = default_route_interface().unwrap_or_default();
-        if owned.is_empty() {
+    let interface_names = if is_auto_interface(iface) {
+        let names = default_route_interfaces();
+        if names.is_empty() {
             return Vec::new();
         }
-        owned.as_str()
+        names
     } else {
-        iface
+        vec![iface.to_owned()]
     };
     // getifaddrs(3) — no `ip` subprocess needed. Link-local addresses
     // (v4 169.254/16, v6 fe80::/10) are excluded, matching the old
@@ -282,7 +281,11 @@ fn interface_host_cidrs(iface: &str) -> Vec<String> {
         while !cur.is_null() {
             let ifa = &*cur;
             let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
-            if name == iface && !ifa.ifa_addr.is_null() {
+            if interface_names
+                .iter()
+                .any(|candidate| candidate.as_str() == name.as_ref())
+                && !ifa.ifa_addr.is_null()
+            {
                 let family = (*ifa.ifa_addr).sa_family as i32;
                 if family == libc::AF_INET {
                     // s_addr is network byte order in memory — read it in
@@ -310,42 +313,143 @@ fn interface_host_cidrs(iface: &str) -> Vec<String> {
     cidrs
 }
 
-/// Interface owning the lowest-metric IPv4 default route.
+/// Active default-route interfaces across IPv4 and IPv6, deduplicated in order.
 ///
 /// [honk-android] Android puts default routes in per-network policy tables
 /// (e.g. table 1021 for rmnet_data2, table 1029 for wlan0) while the main
-/// table (`/proc/net/route`) has no 0.0.0.0/0 entry. When `/proc/net/route`
-/// has no default route, probe the kernel routing policy via a connected
-/// UDP socket + `getsockname()` + `getifaddrs()`.
-pub fn default_route_interface() -> Option<String> {
-    if let Ok(text) = std::fs::read_to_string("/proc/net/route")
-        && let Some(iface) = default_route_interface_from(&text)
-    {
-        return Some(iface);
+/// table (`/proc/net/route`) has no 0.0.0.0/0 entry, and dual-stack networks
+/// may route IPv4 and IPv6 through different interfaces (e.g. Wi-Fi IPv4 +
+/// cellular IPv6). Probe both families independently.
+pub fn default_route_interfaces() -> Vec<String> {
+    let mut routes = Vec::with_capacity(2);
+    let ipv4 = std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|text| default_route_interface_from(&text))
+        .or_else(default_route_interface_v4_by_socket_probe);
+    if let Some(name) = ipv4 {
+        routes.push(name);
     }
-    default_route_interface_by_socket_probe()
+    if let Some(name) = default_route_interface_v6_by_socket_probe()
+        && !routes.iter().any(|existing| existing == &name)
+    {
+        routes.push(name);
+    }
+    routes
 }
 
-/// Probe the outbound interface chosen by Android netd's policy routing tables:
+/// Interface owning the lowest-metric IPv4 default route, falling back to
+/// Android policy-routing IPv4/IPv6 probes.
+pub fn default_route_interface() -> Option<String> {
+    default_route_interfaces().into_iter().next()
+}
+
+/// Probe the IPv4 outbound interface chosen by the kernel routing policy
+/// via a connected UDP socket (`223.5.5.5:53`, no wire traffic), requiring
+/// the matched interface to be `IFF_UP`.
+pub fn default_route_interface_v4_by_udp_probe() -> Option<String> {
+    probe_default_interface_via_udp_connect()
+}
+
+/// Probe the IPv4 outbound interface chosen by Android netd's policy routing tables:
 ///  1. First connect a UDP socket (`223.5.5.5:53`, no wire traffic) so the
 ///     kernel itself evaluates `ip rule` (including Android netd's active
 ///     default-network rule 31000 when Wi-Fi and cellular coexist), then map
-///     the selected source IPv4 back to an interface via `getifaddrs`;
-///  2. Fall back to scanning `/proc/thread-self/net/fib_trie` for a
-///     per-interface policy table `Id <1000 + ifindex>:` containing `/0
-///     universe UNICAST` if the UDP socket probe fails (e.g. IPv6-only/offline).
-pub fn default_route_interface_by_socket_probe() -> Option<String> {
+///     the selected source IPv4 back to an `IFF_UP` interface via `getifaddrs`;
+///  2. Fall back to scanning `/proc/thread-self/net/fib_trie` for per-interface
+///     policy tables `Id <1000 + ifindex>:` containing `/0 universe UNICAST`,
+///     preferring `UP+RUNNING` links over `UP` links and skipping `DOWN` links.
+pub fn default_route_interface_v4_by_socket_probe() -> Option<String> {
     if let Some(iface) = probe_default_interface_via_udp_connect() {
         return Some(iface);
     }
-    if let Ok(trie) = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
+    let trie = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
         .or_else(|_| std::fs::read_to_string("/proc/net/fib_trie"))
-        && let Some(ifindex) = parse_android_netd_default_ifindex(&trie)
-        && let Some(name) = ifindex_to_name(ifindex)
-    {
-        return Some(name);
+        .ok()?;
+    let ifindices = parse_android_netd_default_ifindices(&trie);
+    select_android_netd_ifindex_name(&ifindices)
+}
+
+/// Probe the IPv6 outbound interface chosen by the kernel routing policy via a
+/// connected UDPv6 socket (no wire traffic), requiring an `IFF_UP` interface.
+pub fn default_route_interface_v6_by_socket_probe() -> Option<String> {
+    probe_default_interface_via_udp_connect_v6()
+}
+
+/// Probe the active default-route interface (IPv4 first, then IPv6).
+pub fn default_route_interface_by_socket_probe() -> Option<String> {
+    default_route_interface_v4_by_socket_probe().or_else(default_route_interface_v6_by_socket_probe)
+}
+
+fn probe_default_interface_via_udp_connect_v6() -> Option<String> {
+    use std::net::{SocketAddr, UdpSocket};
+
+    for target in ["[2001:4860:4860::8888]:53", "[2606:4700:4700::1111]:53"] {
+        let Ok(target) = target.parse::<SocketAddr>() else {
+            continue;
+        };
+        let Ok(socket) = UdpSocket::bind("[::]:0") else {
+            return None;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        let Ok(SocketAddr::V6(local)) = socket.local_addr() else {
+            continue;
+        };
+        let source = *local.ip();
+        if usable_ipv6_route_source(&source)
+            && let Some(interface) = interface_for_ipv6_address(source)
+        {
+            return Some(interface);
+        }
     }
     None
+}
+
+fn usable_ipv6_route_source(address: &std::net::Ipv6Addr) -> bool {
+    !address.is_unspecified()
+        && !address.is_loopback()
+        && !address.is_multicast()
+        && !address.is_unicast_link_local()
+}
+
+fn interface_for_ipv6_address(address: std::net::Ipv6Addr) -> Option<String> {
+    let wanted = address.octets();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return None;
+        }
+        let mut found = None;
+        let mut current = head;
+        while !current.is_null() {
+            let entry = &*current;
+            if (entry.ifa_flags & libc::IFF_UP as u32) != 0
+                && !entry.ifa_addr.is_null()
+                && (*entry.ifa_addr).sa_family as i32 == libc::AF_INET6
+            {
+                let source = (*(entry.ifa_addr as *const libc::sockaddr_in6))
+                    .sin6_addr
+                    .s6_addr;
+                if source == wanted {
+                    let name = std::ffi::CStr::from_ptr(entry.ifa_name)
+                        .to_string_lossy()
+                        .into_owned();
+                    if !name.is_empty()
+                        && name != "lo"
+                        && name != "dummy0"
+                        && !name.starts_with("dae")
+                    {
+                        found = Some(name);
+                        break;
+                    }
+                }
+            }
+            current = entry.ifa_next;
+        }
+        libc::freeifaddrs(head);
+        found
+    }
 }
 
 fn probe_default_interface_via_udp_connect() -> Option<String> {
@@ -369,7 +473,10 @@ fn probe_default_interface_via_udp_connect() -> Option<String> {
         let mut cur = head;
         while !cur.is_null() {
             let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+            if (ifa.ifa_flags & libc::IFF_UP as u32) != 0
+                && !ifa.ifa_addr.is_null()
+                && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+            {
                 let a = (*(ifa.ifa_addr as *const libc::sockaddr_in))
                     .sin_addr
                     .s_addr
@@ -378,7 +485,7 @@ fn probe_default_interface_via_udp_connect() -> Option<String> {
                     let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
                         .to_string_lossy()
                         .into_owned();
-                    if name != "lo" && !name.starts_with("dae") {
+                    if name != "lo" && name != "dummy0" && !name.starts_with("dae") {
                         found = Some(name);
                         break;
                     }
@@ -391,9 +498,10 @@ fn probe_default_interface_via_udp_connect() -> Option<String> {
     }
 }
 
-/// Extract the interface index from Android netd's per-network routing tables
+/// Extract all interface indices from Android netd's per-network routing tables
 /// in `/proc/net/fib_trie` (`Id <1000 + ifindex>:` containing `/0 universe UNICAST`).
-pub fn parse_android_netd_default_ifindex(trie: &str) -> Option<u32> {
+pub fn parse_android_netd_default_ifindices(trie: &str) -> Vec<u32> {
+    let mut result = Vec::new();
     let mut current_table: Option<u32> = None;
     let mut prev_zero = false;
     for line in trie.lines() {
@@ -414,13 +522,116 @@ pub fn parse_android_netd_default_ifindex(trie: &str) -> Option<u32> {
             if trimmed == "|-- 0.0.0.0" {
                 prev_zero = true;
             } else if prev_zero && trimmed.starts_with("/0 universe UNICAST") {
-                return Some(table_id - 1000);
+                let ifindex = table_id - 1000;
+                if !result.contains(&ifindex) {
+                    result.push(ifindex);
+                }
+                prev_zero = false;
             } else {
                 prev_zero = false;
             }
         }
     }
-    None
+    result
+}
+
+/// Extract the first interface index from Android netd's per-network routing tables
+/// in `/proc/net/fib_trie` (`Id <1000 + ifindex>:` containing `/0 universe UNICAST`).
+pub fn parse_android_netd_default_ifindex(trie: &str) -> Option<u32> {
+    parse_android_netd_default_ifindices(trie).into_iter().next()
+}
+
+fn select_android_netd_ifindex_name(ifindices: &[u32]) -> Option<String> {
+    let candidates: Vec<String> = ifindices
+        .iter()
+        .filter_map(|&idx| ifindex_to_name(idx))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut flags_by_name = std::collections::HashMap::<String, u32>::new();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) == 0 {
+            let mut cur = head;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
+                flags_by_name
+                    .entry(name)
+                    .and_modify(|f| *f |= ifa.ifa_flags)
+                    .or_insert(ifa.ifa_flags);
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(head);
+        }
+    }
+    if flags_by_name.is_empty() {
+        return candidates.into_iter().next();
+    }
+    let up_running = libc::IFF_UP as u32 | libc::IFF_RUNNING as u32;
+    let up = libc::IFF_UP as u32;
+    candidates
+        .iter()
+        .find(|name| {
+            flags_by_name
+                .get(*name)
+                .is_some_and(|flags| (flags & up_running) == up_running)
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|name| flags_by_name.get(*name).is_some_and(|flags| (flags & up) != 0))
+        })
+        .cloned()
+}
+
+#[cfg(test)]
+mod android_default_route_tests {
+    use super::{parse_android_netd_default_ifindices, usable_ipv6_route_source};
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn accepts_global_and_ula_route_sources() {
+        for address in ["2001:4860::2", "fd00:686f:6e6b::2"] {
+            assert!(usable_ipv6_route_source(&address.parse::<Ipv6Addr>().unwrap()));
+        }
+    }
+
+    #[test]
+    fn rejects_non_routable_sources() {
+        for address in ["::", "::1", "fe80::1", "ff02::1"] {
+            assert!(
+                !usable_ipv6_route_source(&address.parse::<Ipv6Addr>().unwrap()),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_all_android_netd_default_ifindices_in_order() {
+        let trie = "\
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+Id 1021:
+  +-- 0.0.0.0/0 2 0 2
+     |-- 0.0.0.0
+        /0 universe UNICAST
+Id 1029:
+  +-- 0.0.0.0/0 2 0 2
+     |-- 0.0.0.0
+        /0 universe UNICAST
+Id 1021:
+  +-- 0.0.0.0/0 2 0 2
+     |-- 0.0.0.0
+        /0 universe UNICAST
+";
+        assert_eq!(parse_android_netd_default_ifindices(trie), vec![21, 29]);
+    }
 }
 
 fn ifindex_to_name(ifindex: u32) -> Option<String> {

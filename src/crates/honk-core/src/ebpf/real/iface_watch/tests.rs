@@ -237,37 +237,40 @@ impl Fixture {
 }
 
 #[test]
-fn link_messages_are_recognised_inside_a_datagram() {
+fn network_messages_are_recognised_inside_a_datagram() {
     let message = |kind: u16, length: u32| {
         let mut bytes = vec![0u8; (length as usize).max(16)];
         bytes[0..4].copy_from_slice(&length.to_ne_bytes());
         bytes[4..6].copy_from_slice(&kind.to_ne_bytes());
         bytes
     };
-    // RTM_NEWROUTE (24) then RTM_NEWADDR (20): no link message.
-    let mut datagram = message(24, 30);
+    // Route, address, and policy-rule updates must trigger verification.
+    for kind in [20u16, 21, 24, 25, 32, 33] {
+        assert!(has_network_message(&message(kind, 16)), "kind={kind}");
+    }
+    // Unrelated rtnetlink messages (e.g. RTM_NEWNEIGH = 28) alone do not match,
+    // but a network message behind a padded non-network message is still found.
+    let mut datagram = message(28, 30);
     datagram.resize(32, 0);
-    datagram.extend(message(20, 24));
-    assert!(!has_link_message(&datagram));
-    // A link message behind a padded route message is still found.
+    assert!(!has_network_message(&datagram));
     datagram.extend(message(RTM_DELLINK, 16));
-    assert!(has_link_message(&datagram));
-    assert!(has_link_message(&message(RTM_NEWLINK, 16)));
+    assert!(has_network_message(&datagram));
+    assert!(has_network_message(&message(RTM_NEWLINK, 16)));
     // A malformed length ends the scan instead of looping.
-    assert!(!has_link_message(&message(24, 0)));
-    assert!(has_link_message(&message(RTM_NEWLINK, 0)));
+    assert!(!has_network_message(&message(28, 0)));
+    assert!(has_network_message(&message(RTM_NEWLINK, 0)));
     let mut oversized = message(RTM_DELLINK, 16);
     oversized[..4].copy_from_slice(&64u32.to_ne_bytes());
-    assert!(has_link_message(&oversized));
-    assert!(!has_link_message(&[]));
+    assert!(has_network_message(&oversized));
+    assert!(!has_network_message(&[]));
 }
 
 #[test]
-fn only_link_events_and_overruns_force_verification() {
+fn all_network_events_and_overruns_force_verification() {
     assert!(!Drained::default().verify());
     assert!(
         Drained {
-            link_event: true,
+            network_event: true,
             ..Drained::default()
         }
         .verify()
@@ -872,7 +875,13 @@ fn drain_forces_verification_after_enobufs_and_stops_at_the_message_bound() {
         assert!(drained.verify());
         assert_eq!(drained.empty, terminal == Errno::EAGAIN);
     }
-    for (kind, verify) in [(24u16, false), (RTM_NEWLINK, true), (RTM_DELLINK, true)] {
+    for (kind, verify) in [
+        (28u16, false),
+        (24, true),
+        (32, true),
+        (RTM_NEWLINK, true),
+        (RTM_DELLINK, true),
+    ] {
         let mut calls = 0;
         let drained = drain_with(&mut [0; 64], |buffer| {
             calls += 1;

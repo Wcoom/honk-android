@@ -54,6 +54,7 @@ pub(super) struct Snapshot {
     limit: usize,
     entries: Vec<ExactCacheEntry>,
     usage: CacheUsage,
+    persistent: bool,
     bytes: usize,
     wall: SystemTime,
 }
@@ -139,6 +140,7 @@ pub(super) async fn serve(
         .ok_or_else(full)?;
     let created = Instant::now();
     let wall = SystemTime::now();
+    let persistent = state.dns.persistence().is_some();
     let inspection = state
         .dns
         .inspect_cache(available, created, |key, expires_at| {
@@ -176,6 +178,7 @@ pub(super) async fn serve(
         limit,
         entries,
         usage: inspection.usage,
+        persistent,
         bytes,
         wall,
     };
@@ -291,7 +294,7 @@ fn page(
         usize::MAX
     };
     let response = json_response(
-        &json!({"observed_at":snapshot.observed_at,"coverage":{"positive":true,"negative":true,"persistent":false},
+        &json!({"observed_at":snapshot.observed_at,"coverage":{"positive":true,"negative":true,"persistent":snapshot.persistent},
         "entries":rows,"total":snapshot.entries.len(),"next_cursor":cursor,
         "usage":{"entries":usage.entries.to_string(),"entry_capacity":usage.entry_capacity.to_string()}}),
         cap,

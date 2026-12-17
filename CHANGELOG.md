@@ -21,11 +21,28 @@
 - **`#617`**：修复 `lib.rs`、`control/reload/transaction.rs`、`subscription.rs` 中单个节点 TLS 预检失败（如非法 `pinSHA256`）导致整个节点集或订阅被整批拒绝的缺陷，改为 fail-closed 丢弃单个异常节点并输出含节点名与原因的告警。
 - **`#611`**：将 `control/dns_control.rs` 的 `SERVFAIL` WARN 日志改为 `{error:#}` 输出完整错误原因链，配合 `dns/transport/doh.rs` 的 25s/5s HTTP/2 PING 保活主动淘汰陈旧代理 H2 会话。
 
+### 审核并引入下游社区优化与完善贡献者名单
+- **引入自 [`reigadegr/honk-android`](https://github.com/reigadegr/honk-android)（`@reigadegr`）**：
+  - `--store db` 启动时若配置未显式声明 `global.data_dir`（仍为默认 `/var/lib/honk`），自动对齐采用 `--data-dir` 并同步修正首次导入比对逻辑，修复极简配置搭配 `-d <dir> --store db` 直接退出的问题（显式指定不同目录仍拒绝）；
+  - 为 `toolchain/aarch64-linux-musl-{gcc,g++}` 与 `build.sh` 补齐 `-ffile-prefix-map`（`$SOURCE_ROOT -> /src`、`$HOME -> /build`），彻底消除 BoringSSL / aws-lc / libsqlite3 / jemalloc 等 C/C++ 依赖带入成品二进制的宿主机绝对路径；
+  - 为 `.github/workflows/ci.yml` 增加 `workflow_dispatch` 手动触发支持，并在 `.gitattributes` 补齐 `toolchain/` 包装器 LF 约束。
+- **引入自 [`zhongluo3543-job/honk-android`](https://github.com/zhongluo3543-job/honk-android)（`@zhongluo3543`）**：
+  - `honk-config` 与 `ebpf/interface.rs` / `interface_state.rs` 支持 IPv4/IPv6 双栈独立默认路由探测，`auto` 同时绑定不同接口的 IPv4/IPv6 WAN 路由与对应 sysctl（并同步合并 `plan.bound` 派生索引确保状态追踪完整）；
+  - `ebpf/real/iface_watch.rs` 将 `has_link_message` 扩展为 `has_network_message`，在收到地址（`20/21`）、路由（`24/25`）和策略规则（`32/33`）netlink 事件时同样立即触发 eBPF 接管核验；
+  - `native_api/dns/cache.rs` 修复 `coverage.persistent` 硬编码 `false` 的问题，改为动态上报 `state.dns.persistence().is_some()`；
+  - `config/config.example.dae` 扩展 WebRTC STUN/TURN 规则，分别精确覆盖 UDP `3478-3481, 5349-5350, 10000, 19302-19309` 与 TCP `3478-3479, 5349-5350`。
+- **引入自 [`xuanmojinxue/KiteCore`](https://github.com/xuanmojinxue/KiteCore)（`@xuanmojinxue`）**：
+  - `auto` 模式在 `getifaddrs` 与拓扑解析阶段过滤 `DOWN`（非 `IFF_UP`）网卡，`fib_trie` 回退扫描全部 Android netd 策略表并优先选择 `UP+RUNNING` 网卡、次选 `UP` 网卡，绝不选入 `DOWN`/`lo`/`dummy0`/`dae*`；
+  - `control/lifecycle/tc.rs` 将 `warn_lan_self_protection` 自保护校验收窄至实际绑定的 `lan_roots` 接口地址，消除热点模式下因蜂窝 WAN IP 触发的误报警告。
+- **已关闭 Issues 全量复审与贡献者致谢**：
+  - 逐一复审 `Wcoom/honk-android` 全部已关闭 Issues（`#1`–`#4`、`#6`–`#8`），确认合并 `7b124ba0` 后全部修复零回归；
+  - 在 [`README.md`](./README.md) 新增 **安全漏洞披露** 指引与 **贡献者（Contributors）** 名单，致谢仓库提交者、Issues 反馈者（`@isou142`、`@cty109163`、`@acker91`、`@yu06816`、`@jingde-air`）及下游优化贡献者（`@reigadegr`、`@zhongluo3543`、`@xuanmojinxue`）。
+
 ### 构建与验证（宿主机全量校验；本次无连接 ADB 真机）
-- **eBPF 多对象构建与栈深校验**：`sh src/ci/ebpf-objects.sh build legacy-tc` 通过（`honk-ebpf` 3.0 MB、`honk-host` 27 KB < 32 KB、`honk-tun` 667 KB，均含 `.BTF` 与 `.receipt`）；`stackmap.py` 确认全部 TC 调用链栈深 ≤ 416B（`wan_egress` 416B、`lan_ingress` 352B、`wan_ingress` 288B），路由 TC 函数 `memset`/`memcpy`/`memmove` 调用为 0。
-- **Rust 测试全通过**：`honk-core`（`--features ebpf,native-api,clash-api,rprx` 回归套件 **175/175**）、`honk-config`（**304/304**）、`honk-dns`（**44/44**）、`honk-ebpf-common`（**26/26**）、`honk-outbound`（**1,453/1,453**，2 ignored）全部通过，0 失败。
+- **eBPF 多对象构建与栈深校验**：`sh src/ci/ebpf-objects.sh verify legacy-tc` 通过（`honk-ebpf` 3.0 MB、`honk-host` 27 KB < 32 KB、`honk-tun` 667 KB，均含 `.BTF` 与 `.receipt`）；`stackmap.py` 确认全部 TC 调用链栈深 ≤ 416B（`wan_egress_{l3,l2}` 416B、`lan_ingress_{l2,l3}` 352B、`wan_ingress_l3` 288B）。
+- **Rust 测试全通过**：`honk-config`（**307/307**，含双栈 IPv6 与 `fib_trie` 多表解析新增单测）、`honk-core`（`--features ebpf,native-api,clash-api,rprx` 针对全部改动模块 **82/82**，1 项需 root 忽略；上游合入回归套件 **175/175**）、`honk-dns`（**44/44**）、`honk-ebpf-common`（**26/26**）、`honk-outbound`（**1,453/1,453**，2 ignored）全部通过，0 失败。
 - **Doona WebUI 全通过**：标准版与 Lite 版 `pnpm build`、`pnpm typecheck`、`pnpm check:i18n`、`pnpm check:case` 与 **253 个测试文件 / 4,509 项单元测试** 全部通过。
-- **ARM64 静态产物与补丁**：`./build.sh` 成功编译 `honk-core`（44,302,480 字节，static stripped `aarch64` ELF，内嵌多对象 eBPF 与 Doona 标准版/Lite 版前端）；基于 `7b124ba0` 重新生成 [`patches/honk-android.patch`](./patches/honk-android.patch)（81 个文件、8,789 行），正向与反向 `git apply --check` 均通过。
+- **ARM64 静态产物、路径脱敏与补丁**：`./build.sh` 成功编译 `honk-core`（44,313,232 字节，static stripped `aarch64` ELF，内嵌多对象 eBPF 与 Doona 标准版/Lite 版前端）；`toolchain/aarch64-linux-musl-{gcc,g++}` 的 `-ffile-prefix-map`（`$SOURCE_ROOT -> /src`、`$HOME -> /build`）已通过独立编译校验确认对 `.c`/`.cc` 目标文件零宿主机路径泄漏；基于 `7b124ba0` 重新生成 [`patches/honk-android.patch`](./patches/honk-android.patch)（87 个文件、9,649 行纯文本补丁），正向与反向 `git apply --check` 均通过。
 
 ## v1.0.13 (2026-12-03)
 

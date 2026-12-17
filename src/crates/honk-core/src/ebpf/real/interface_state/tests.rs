@@ -137,3 +137,21 @@ fn a_wan_that_is_also_lan_gets_accept_ra_once() {
         ]
     );
 }
+
+#[test]
+fn dual_stack_auto_routes_claim_sysctls_for_both_interfaces() {
+    let topology = Topology {
+        links: vec![link(2, "wlan0"), link(3, "rmnet_data2")],
+        default_route: Some(["wlan0", "rmnet_data2"].join("\n")),
+    };
+    let plan = planned(&["auto"], &["auto"], &topology);
+    let mut tracker = SysctlTracker::default();
+    assert_eq!(
+        write_names(&tracker.claim(&plan, &topology, tokio::time::Instant::now())),
+        [
+            (SysctlKey::AcceptRa, "wlan0", false),
+            (SysctlKey::AcceptRa, "rmnet_data2", false),
+            (SysctlKey::RpFilter, "wlan0", false),
+        ]
+    );
+}

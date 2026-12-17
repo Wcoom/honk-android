@@ -386,6 +386,47 @@ fn resolved_auto_follows_default_route_and_dedups() {
 }
 
 #[test]
+fn resolved_auto_includes_independent_ipv4_and_ipv6_routes() {
+    let mut topo = topology(&[base()]);
+    topo.default_route = Some(["ens3", "eth1"].join("\n"));
+    let plan = planned(&["auto"], &[], &topo);
+    assert_eq!(plan.lan, ["ens3", "eth1"]);
+    assert_eq!(bound(&plan, "auto"), ids(&[2, 3]));
+    assert_eq!(
+        set(&plan),
+        [
+            "2 in lan_ingress_l2",
+            "2 eg lan_egress_l2",
+            "3 in lan_ingress_l2",
+            "3 eg lan_egress_l2",
+        ]
+    );
+}
+
+#[test]
+fn fib_trie_fallback_skips_down_and_prefers_up_running() {
+    let up = libc::IFF_UP as u32;
+    let running = libc::IFF_RUNNING as u32;
+    let links = vec![
+        link(1, "lo").flags(up | running),
+        link(2, "dummy0").flags(up | running),
+        link(3, "dae0").flags(up | running),
+        link(21, "rmnet_data2").flags(0),
+        link(22, "rmnet_data3").flags(up),
+        link(29, "wlan0").flags(up | running),
+    ];
+    assert_eq!(
+        select_best_fib_trie_link(&links, &[1, 2, 3, 21, 22, 29]).as_deref(),
+        Some("wlan0")
+    );
+    assert_eq!(
+        select_best_fib_trie_link(&links, &[21, 22]).as_deref(),
+        Some("rmnet_data3")
+    );
+    assert_eq!(select_best_fib_trie_link(&links, &[1, 2, 3, 21]), None);
+}
+
+#[test]
 fn absent_names_are_unbound_and_not_bound_entries() {
     let plan = run(&["nope", "ens3"], &["eth1"], &[base()]);
     assert_eq!(plan.unbound, [("nope".to_string(), UnboundReason::Absent)]);

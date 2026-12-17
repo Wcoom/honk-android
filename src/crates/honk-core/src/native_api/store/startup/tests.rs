@@ -199,26 +199,24 @@ fn head_moved_before_the_instance_lock_refuses_startup() {
 const CONTROLLER: &str = "clash_api { external_controller: '127.0.0.1:9090' }\n native_api {";
 
 #[test]
-fn clash_controller_refuses_the_import() {
+fn clash_controller_coexists_with_db_import() {
     let state = tempfile::tempdir().unwrap();
     let data_dir = state.path().canonicalize().unwrap();
     let (directory, entry) = tree(&data_dir);
     let auth = directory.path().canonicalize().unwrap().join("auth.dae");
     let content = fs::read_to_string(&auth).unwrap();
     fs::write(&auth, content.replace("native_api {", CONTROLLER)).unwrap();
-    let error = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new())
-        .err()
-        .expect("a Clash controller must refuse the import");
-    assert!(
-        error.to_string().contains("without the Clash API"),
-        "{error}"
+    let mut startup = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new()).unwrap();
+    assert_eq!(
+        startup.config.experimental.clash_api.external_controller,
+        "127.0.0.1:9090"
     );
-    let store = DbStore::open_in(&data_dir, &entry).unwrap();
-    assert_eq!(store.head().unwrap(), None);
+    startup.record().unwrap();
+    assert_eq!(startup.store.head().unwrap(), Some(1));
 }
 
 #[test]
-fn clash_controller_in_the_head_refuses_startup() {
+fn clash_controller_in_the_head_allows_startup() {
     let state = tempfile::tempdir().unwrap();
     let data_dir = state.path().canonicalize().unwrap();
     let (_directory, entry) = tree(&data_dir);
@@ -242,13 +240,12 @@ fn clash_controller_in_the_head_refuses_startup() {
         .unwrap();
     assert_eq!(store.promote(pending), Ok(2));
     drop(store);
-    let error = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new())
-        .err()
-        .expect("a head with a Clash controller must refuse startup");
-    assert!(
-        error.to_string().contains("without the Clash API"),
-        "{error}"
+    let reopened = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new()).unwrap();
+    assert_eq!(
+        reopened.config.experimental.clash_api.external_controller,
+        "127.0.0.1:9090"
     );
+    assert_eq!(reopened.store.head().unwrap(), Some(2));
 }
 
 struct Refusal {
@@ -274,11 +271,6 @@ const REFUSALS: &[Refusal] = &[
         name: "config_write off",
         edit: |_, auth| replace_in(auth, "config_write: true", "config_write: false"),
         needle: "--store db needs experimental.native_api",
-    },
-    Refusal {
-        name: "clash controller",
-        edit: |_, auth| replace_in(auth, "native_api {", CONTROLLER),
-        needle: "without the Clash API",
     },
     Refusal {
         name: "data dir mismatch",
@@ -353,6 +345,38 @@ fn a_refused_start_on_an_existing_db_keeps_it() {
 }
 
 #[test]
+fn a_config_without_data_dir_adopts_the_engine_one() {
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("nested")
+        .join("data");
+    let (_directory, entry) = tree(&data_dir);
+    // The deployment that hands state to the engine: `-d <dir>` and nothing in the config.
+    replace_in(
+        &entry,
+        &format!("data_dir: '{}'\n", data_dir.display()),
+        "",
+    );
+    let mut startup = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new()).unwrap();
+    assert_eq!(
+        Path::new(&startup.config.global.data_dir),
+        data_dir.as_path()
+    );
+    assert!(data_dir.join("state").join("honk.db").exists());
+    startup.record().unwrap();
+    drop(startup);
+
+    let reopened = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new()).unwrap();
+    assert_eq!(
+        Path::new(&reopened.config.global.data_dir),
+        data_dir.as_path()
+    );
+}
+
+#[test]
 fn a_good_config_creates_the_data_dir_and_records_revision_one() {
     let root = tempfile::tempdir().unwrap();
     let data_dir = root
@@ -370,10 +394,10 @@ fn a_good_config_creates_the_data_dir_and_records_revision_one() {
 
 #[test]
 fn the_first_failing_precondition_is_the_one_reported() {
-    // Native API, Clash controller and data dir all wrong, then the first one fixed in turn.
+    // Native API and data dir both wrong, then the first one fixed in turn
+    // (honk-android permits Clash API coexistence with `--store db`).
     let steps = [
         "--store db needs experimental.native_api",
-        "without the Clash API",
         "differs from --data-dir",
     ];
     for existing_empty_db in [false, true] {
@@ -381,7 +405,6 @@ fn the_first_failing_precondition_is_the_one_reported() {
         let data_dir = root.path().canonicalize().unwrap().join("data");
         let (directory, entry) = tree(&root.path().join("elsewhere"));
         let auth = directory.path().join("auth.dae");
-        replace_in(&auth, "native_api {", CONTROLLER);
         replace_in(&auth, "enabled: true", "enabled: false");
         if existing_empty_db {
             fs::create_dir(&data_dir).unwrap();
@@ -390,16 +413,8 @@ fn the_first_failing_precondition_is_the_one_reported() {
         for needle in steps {
             let error = refused(&entry, &data_dir);
             assert!(error.contains(needle), "{needle}: {error}");
-            match needle {
-                "--store db needs experimental.native_api" => {
-                    replace_in(&auth, "enabled: false", "enabled: true")
-                }
-                "without the Clash API" => replace_in(
-                    &auth,
-                    "external_controller: '127.0.0.1:9090'",
-                    "external_controller: ''",
-                ),
-                _ => {}
+            if needle == "--store db needs experimental.native_api" {
+                replace_in(&auth, "enabled: false", "enabled: true");
             }
         }
     }

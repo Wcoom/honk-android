@@ -14,15 +14,17 @@ TARGET="${ZIGCC_TARGET:-aarch64-linux-musl}"
 CC="${ZIGCC_CC:-zig}"
 MODE="${ZIGCC_MODE:-c++}"
 ZLIB="${ZIG_LIB:-/usr/lib/zig0.16/lib}"
-INC=""
-
+need_inc=0
 case "$*" in
-  *-c*|*-E*|*-S*|"") INC="-isystem $ZLIB/libc/include/aarch64-linux-musl -isystem $ZLIB/libc/include/generic-musl -isystem $ZLIB/libc/include/any-linux-any" ;;
+  *-c*|*-E*|*-S*|"") need_inc=1 ;;
 esac
 
-args=""
+n=$#
 skip=0
-for a in "$@"; do
+while [ "$n" -gt 0 ]; do
+  a=$1
+  shift
+  n=$((n - 1))
   if [ "$skip" = 1 ]; then skip=0; continue; fi
   case "$a" in
     --target=*) continue ;;
@@ -33,9 +35,20 @@ for a in "$@"; do
     -fsanitize=*) continue ;;
     -fsanitize) skip=1; continue ;;
   esac
-  args="$args
-$a"
+  set -- "$@" "$a"
 done
 
-# shellcheck disable=SC2086
-exec "$CC" "$MODE" -target "$TARGET" $INC $(printf '%s\n' "$args" | sed '/^$/d')
+# 脱敏编译期路径（与 aarch64-linux-musl-gcc 保持一致，覆盖 C++ 依赖如 BoringSSL C++ 源码）
+if [ -n "${HOME:-}" ]; then
+  set -- "-ffile-prefix-map=${HOME}=/build" "$@"
+fi
+if [ -n "${SOURCE_ROOT:-}" ]; then
+  set -- "-ffile-prefix-map=${SOURCE_ROOT}=/src" "$@"
+fi
+if [ "$need_inc" = 1 ]; then
+  set -- -isystem "$ZLIB/libc/include/aarch64-linux-musl" \
+         -isystem "$ZLIB/libc/include/generic-musl" \
+         -isystem "$ZLIB/libc/include/any-linux-any" "$@"
+fi
+
+exec "$CC" "$MODE" -target "$TARGET" "$@"
