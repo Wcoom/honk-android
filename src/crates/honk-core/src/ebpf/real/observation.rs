@@ -131,7 +131,7 @@ impl RealEbpfBackend {
         let mut verified = 0usize;
         if !self.cgroup_sock_links.is_empty() || !self.cgroup_sock_addr_links.is_empty() {
             let (create_name, cg_addr_names) = match self.pname_mode {
-                process_name::PnameCaptureMode::Argv0 => (
+                crate::ebpf::common::PnameCaptureMode::Argv0 => (
                     "tproxy_wan_cg_sock_create",
                     [
                         "tproxy_wan_cg_connect4",
@@ -140,7 +140,7 @@ impl RealEbpfBackend {
                         "tproxy_wan_cg_sendmsg6",
                     ],
                 ),
-                process_name::PnameCaptureMode::Comm => (
+                crate::ebpf::common::PnameCaptureMode::Comm => (
                     "tproxy_wan_cg_sock_create_comm",
                     [
                         "tproxy_wan_cg_connect4_comm",

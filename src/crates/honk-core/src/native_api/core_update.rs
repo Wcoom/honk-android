@@ -11,13 +11,12 @@ use axum::Json;
 use axum::extract::Request;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use honk_outbound::group::ScoreContinuation;
 use parking_lot::Mutex;
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+use url::Url;
 
 use super::{
     ApiError, ErrorCode, NativeState, body, error, parse_query, timestamp, types::RequestId,
@@ -798,15 +797,12 @@ async fn fetch_with_fallback(
 ) -> Result<Reply, UpdateFailure> {
     let deadline = deadline.into();
     let outbounds = Outbounds {
-        router: &state.traffic_router,
-        config: &state.config,
-        group_manager: &state.group_manager,
+        published: &state.published,
         proxy_registry: &state.proxy_registry,
-        runtime_registry: &state.runtime_registry,
     };
     let mut url = initial_url.clone();
     let mut headers = base_headers.clone();
-    let mut continuation: Option<ScoreContinuation> = None;
+    let mut continuation = None;
 
     let mut redirect_count = 0usize;
     loop {

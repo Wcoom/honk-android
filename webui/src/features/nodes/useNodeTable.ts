@@ -10,7 +10,9 @@ import type {OutboundNames} from '../../api/selectors';
 import {cachedRows, toast, toastFailure, useLinked, type TableSort} from '../../ui/ui';
 import {namedIn, type GroupEntry} from '../../dae/groups';
 import type {MainSourceEdit} from '../../store/mainSource';
-import {chainHopsView, nodeRows, nodeRowView, protocolText} from './view';
+import {chainHopsView, nodeRows, nodeRowView, nodeTraffic, protocolText} from './view';
+import {useOutboundTraffic} from '../shared/outboundTraffic';
+import type {OutboundTraffic} from '../../api/selectors';
 import {compareNames} from '../../i18n/format';
 import {longList} from '../../ui/longList';
 import type {SearchSection} from '../../ui/SearchSelect';
@@ -103,8 +105,7 @@ export function useNodeTable(input: NodeTableInput) {
     [nodes, search, activeGroup, activeProtocol, sort, contains, locale]
   );
   const entries = useMemo(() => input.joinable.map(entry => ({...entry, names: new Set(namedIn(entry))})), [input.joinable]);
-  // A new group is written to the main source.
-  const canCreate = source.writable && !source.busy && !!source.main;
+  const canCreate = source.writable && !source.busy && !!source.groupTarget;
   const inlineProviders = useMemo(() => new Set(providers.filter(provider => provider.kind === 'inline').map(provider => provider.id)), [providers]);
   const {probe: runProbe, choices, busy: probeBusy} = probe;
   // A row per node object, rebuilt only when the node or what every row reads changes. The running probe is not part
@@ -148,6 +149,9 @@ export function useNodeTable(input: NodeTableInput) {
       ),
     [all, chainHops, t]
   );
+  // Apart from the rows too, so each poll of the counters redraws only the traffic cells and details.
+  const snapshot = useOutboundTraffic();
+  const traffic = useMemo(() => nodeTraffic(all, snapshot), [all, snapshot]);
   const cache = useMemo(() => ({build, rows: new WeakMap<Node, NodeTableView['rows'][number]>()}), [build]);
   const rows = useMemo(() => cachedRows(cache.rows, members, cache.build), [cache, members]);
   const visible = useMemo(() => new Set(rows.map(row => row.id)), [rows]);
@@ -183,6 +187,7 @@ export function useNodeTable(input: NodeTableInput) {
   return {
     rows,
     chains,
+    traffic,
     selection: {keys: selectedKeys, onChange: onSelectionChange},
     clearSelection,
     removeSelected,
@@ -257,6 +262,7 @@ export function useNodeTable(input: NodeTableInput) {
 }
 export type NodeTableView = {
   chains: ReadonlyMap<string, ReturnType<typeof chainHopsView>>;
+  traffic: ReadonlyMap<string, OutboundTraffic | null>;
   selection: {keys: Set<string>; onChange: (keys: Selection) => void};
   clearSelection: () => void;
   removeSelected: () => void;
@@ -270,8 +276,9 @@ export type NodeTableView = {
     latencyClass: string;
     groups: string;
     groupLinks: Array<{id: string; label: string; href: string}>;
-    probeKinds: Array<{label: string; value: string; tone: string}>;
+    probeKinds: Array<{label: string; value: string; tone: string; at: string}>;
     showProbeKinds: boolean;
+    testedAt: string | null;
     probeLabel: string;
     removeLabel: string;
     canProbe: boolean;

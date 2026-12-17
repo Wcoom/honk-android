@@ -1,12 +1,13 @@
 import {isBuiltinOutbound} from '../../dae/vocab';
 import type {Capabilities, FlowDetail, FlowList, FlowStep, FlowSummary} from '../../api/model';
+import type {Engine} from '../../api/engines';
 import {enumLabel} from '../../i18n/enum';
 import type {Key} from '../../i18n';
 import {formatList, formatNumber, LOCALE, type Lang, type Translator} from '../../i18n';
 import {chainPath, connectionStates, nodeLabel, outboundLabel, sourceIp, type MessageRef, type OutboundNames} from '../../api/selectors';
 import {word} from '../../api/labels';
-import {localTime, formatLatency} from '../../i18n/format';
-import {coverageView, type CoverageView} from '../shared/coverage';
+import {formatDuration, localTime, formatLatency} from '../../i18n/format';
+import {coverageView, type CoverageView} from '../shared/coverageView';
 import {latencyTone} from '../../ui/ui';
 import {groupPolicyText} from '../shared/policyText';
 import type {RoutingTree, TreeBy, TreeItem} from './map';
@@ -36,6 +37,9 @@ const inputLabels: Record<string, Key | string> = {
   uid: 'UID',
   pid: 'PID'
 };
+// DNS transports by their protocol names, which stay untranslated.
+const transports: Record<string, string> = {udp: 'UDP', tcp: 'TCP', dot: 'DoT', doh: 'DoH', doq: 'DoQ', doh3: 'DoH3'};
+const transport = (value: string | null) => (value == null ? '—' : (transports[value] ?? value));
 const yesNo = (value: boolean | null | undefined): string | MessageRef => (value == null ? '—' : {key: value ? 'ui.yes' : 'ui.no'});
 const errorRow = (error: string | null): Array<[Key, string]> => (error ? [['ui.error', error]] : []);
 
@@ -77,6 +81,8 @@ function flowStepFields(step: FlowStep): Array<[Key | MessageRef, string | Messa
         ['ui.source', word(step.data.source)],
         ['ui.cache', word(step.data.cache)],
         ['ui.upstream', text(step.data.upstream)],
+        ['flow.f.upstreamTransport', transport(step.data.upstream_transport)],
+        ['flow.f.carrierTransport', transport(step.data.carrier_transport)],
         ['flow.f.selectedIp', text(step.data.selected_ip)],
         ['ui.state', step.data.status],
         ...errorRow(step.data.error)
@@ -87,6 +93,10 @@ function flowStepFields(step: FlowStep): Array<[Key | MessageRef, string | Messa
         ['flow.f.selectionPath', step.data.selection_path.map(p => p.group_id + ' → ' + text(p.member_name ?? p.member_id)).join(' / ') || '—'],
         ['flow.f.leafNode', text(step.data.leaf_node_id)],
         ['ui.target', text(step.data.target)],
+        ['flow.f.dialIp', text(step.data.dial_ip)],
+        ['nodes.manual.host', text(step.data.server_addr)],
+        ['flow.f.resolution', word(step.data.resolution_location)],
+        ['dns.routeSource', word(step.data.routing_source)],
         ['ui.state', word(step.data.status)],
         ...errorRow(step.data.error)
       ];
@@ -125,7 +135,7 @@ export type TileView = {
   countText: string;
   label: string;
 };
-export function tileViews(tree: RoutingTree, t: Translator, lang: Lang): TileView[] {
+export function tileViews(tree: RoutingTree, t: Translator, lang: Lang, engine: Engine['id'] = 'honk'): TileView[] {
   const unknown = (item: TreeItem, name: string) => (item.unknown ? t('ui.unknown') : name);
   type Bare = Omit<TileView, 'label' | 'countText'>;
   const tiles: Bare[] = [
@@ -143,7 +153,7 @@ export function tileViews(tree: RoutingTree, t: Translator, lang: Lang): TileVie
       name: unknown(outbound, outboundLabel(outbound.label, t)),
       notes: [
         ...outbound.groups.slice(1).map(group => ({text: '› ' + group.name})),
-        ...outbound.groups.slice(-1).map(group => ({text: groupPolicyText({kind: group.kind, native: group.policy}, t).label})),
+        ...outbound.groups.slice(-1).map(group => ({text: groupPolicyText({kind: group.kind, native: group.policy}, t, engine).label})),
         ...(outbound.kind === 'group' && !outbound.node ? [{text: t('flow.treeNoNode')}] : [])
       ],
       count: outbound.count
@@ -194,6 +204,18 @@ const stages: Record<string, Key> = {
   reroute: 'flow.stage.reroute'
 };
 const traceStates: Record<string, Key> = {complete: 'flow.status.complete', partial: 'flow.status.partial', disabled: 'flow.status.disabled'};
+// A trace short of complete is flagged, as the detail flags it.
+const traceBadge = (status: FlowSummary['trace_status'], t: Translator) => ({
+  label: enumLabel(traceStates, status, t),
+  tone: status === 'complete' ? undefined : ('warn' as const)
+});
+// How long an ended flow lasted; one still open, or with either end unknown, has no duration yet. A flow under a
+// second reads in milliseconds, so it differs from one that began and ended together, which lasted zero.
+function flowDuration(flow: Pick<FlowSummary, 'started_at' | 'ended_at'>, locale: string, t: Translator): string {
+  const span = flow.started_at && flow.ended_at ? Date.parse(flow.ended_at) - Date.parse(flow.started_at) : NaN;
+  if (!Number.isFinite(span) || span < 0) return '—';
+  return span > 0 && span < 1000 ? formatLatency(span, t) : formatDuration(String(Math.floor(span / 1000)), locale);
+}
 type FlowRow = {
   id: string;
   target: string;
@@ -206,6 +228,8 @@ type FlowRow = {
   network: string;
   state: string;
   startedAt: string | null;
+  duration: string;
+  trace: {label: string; tone: 'warn' | undefined};
   seed: QuickRuleSeed;
 };
 type FlowDetailView = {
@@ -227,6 +251,7 @@ export function flowRecordsView(
   t: Translator,
   lang: Lang
 ): FlowRecordsView {
+  const locale = LOCALE[lang];
   return {
     rows: flows.map(flow => ({
       id: flow.id,
@@ -240,6 +265,8 @@ export function flowRecordsView(
       network: flow.network.toUpperCase(),
       state: enumLabel(connectionStates, flow.state, t),
       startedAt: flow.started_at,
+      duration: flowDuration(flow, locale, t),
+      trace: traceBadge(flow.trace_status, t),
       seed: {
         domain: flow.input?.domain ?? null,
         dip: sourceIp(flow.input?.dst ?? undefined) ?? null,
@@ -263,10 +290,11 @@ export function flowDetailView(
 ): FlowDetailView | null {
   if (!detail) return null;
   const locale = LOCALE[lang];
+  const trace = traceBadge(detail.trace.status, t);
   return {
     title: detail.input.domain || detail.input.dst || detail.id,
-    status: enumLabel(traceStates, detail.trace.status, t),
-    tone: detail.trace.status === 'complete' ? undefined : 'warn',
+    status: trace.label,
+    tone: trace.tone,
     revision: t('flow.revision', {n: detail.revision}),
     fields: [
       [t('ui.state'), enumLabel(connectionStates, detail.state, t)],
@@ -320,7 +348,7 @@ export function treeWindow(tree: RoutingTree, limit: number): RoutingTree {
   return tree.leaves.length <= limit ? tree : {...tree, leaves: tree.leaves.slice(0, limit)};
 }
 
-export function treeGeometry(tree: RoutingTree, measured: number | null, t: Translator, lang: Lang) {
+export function treeGeometry(tree: RoutingTree, measured: number | null, t: Translator, lang: Lang, engine: Engine['id'] = 'honk') {
   const width = measured === null ? undefined : Math.max(measured, MIN_WIDTH);
   const unit = ((width ?? 0) - 2 * GAP) / shares.reduce((sum, share) => sum + share);
   const column = (stage: TreeStage) => {
@@ -328,7 +356,7 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
     return {left: shares.slice(0, index).reduce((sum, share) => sum + share * unit + GAP, 0), width: shares[index] * unit};
   };
   const layout = treeRows(tree);
-  const placed = tileViews(tree, t, lang).map(view => ({view, style: {top: layout.at.get(view.id)! * PITCH, ...column(view.stage)}}));
+  const placed = tileViews(tree, t, lang, engine).map(view => ({view, style: {top: layout.at.get(view.id)! * PITCH, ...column(view.stage)}}));
   const outbounds = new Map(tree.outbounds.map(outbound => [outbound.id, outbound]));
   const geometry = tree.links.flatMap(link => {
     if (!layout.at.has(link.source) || !layout.at.has(link.target)) return [];

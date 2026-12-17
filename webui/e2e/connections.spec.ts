@@ -166,7 +166,7 @@ test('activating a checked source or rule removes that filter', async ({page}) =
   const source = page.getByRole('menuitemradio').first();
   const sourceName = await source.locator('.rp-il').innerText();
   await source.click();
-  await expect(page).toHaveURL(new RegExp(`src=${encodeURIComponent(sourceName)}`));
+  await expect(page).toHaveURL(/mac=/);
   await pick.click();
   const selectedSource = page.getByRole('menuitemradio').filter({hasText: sourceName});
   await expect(selectedSource).toHaveAttribute('aria-checked', 'true');
@@ -594,7 +594,9 @@ test('connection filters live in the URL and survive a reload', async ({page}) =
   await page.getByRole('radio', {name: 'UDP', exact: true}).click();
   await expect(page).toHaveURL(/network=udp/);
   await page.reload();
-  await expect(page.getByRole('radio', {name: 'UDP', exact: true})).toHaveAttribute('aria-checked', 'true');
+  // A narrow row folds the segmented control into a picker and hides its radios, which keep the choice either way.
+  await expect(page).toHaveURL(/network=udp/);
+  await expect(page.getByRole('radio', {name: 'UDP', exact: true, includeHidden: true})).toHaveAttribute('aria-checked', 'true');
   await page.getByRole('button', {name: 'Clear filters', exact: true}).click();
   await expect(page).not.toHaveURL(/network=/);
 });
@@ -871,7 +873,7 @@ test('only public destination addresses open the IP site picker without backgrou
   for (const [dst, address, ip] of [
     ['192.0.2.1:443', '192.0.2.1:443', '192.0.2.1'],
     ['[2001:0DB8:0:0::1]:443', '[2001:0DB8:0:0::1]:443', '2001:db8::1'],
-    ['10.0.0.1:443', null, null],
+    ['10.0.0.1:443', '10.0.0.1:443', '10.0.0.1'],
     [undefined, null, null]
   ]) {
     handlers['GET connections'] = async () => ({...list, tcp: [{...row, dst: dst ?? undefined}], udp: [], truncated: false});
@@ -886,8 +888,15 @@ test('only public destination addresses open the IP site picker without backgrou
     expect(external).toEqual([]);
     if (address && ip) {
       await destination.getByRole('button', {name: address, exact: true}).click();
-      const menu = page.getByRole('menu').filter({hasText: `Look up ${ip}`});
+      // Every address opens its menu; only a public one offers the lookup sites.
+      const menu = page.getByRole('menu').filter({has: page.getByRole('menuitem', {name: 'Copy address'})});
       await expect(menu).toBeVisible();
+      if (ip === '10.0.0.1') {
+        await expect(menu.getByRole('menuitem', {name: 'ipinfo.io', exact: true})).toHaveCount(0);
+        await expect(menu).not.toContainText('Look up');
+        await page.keyboard.press('Escape');
+        continue;
+      }
       for (const [name, href] of [
         ['ipinfo.io', `https://ipinfo.io/${ip}`],
         ['ipapi.is', `https://ipapi.is/?q=${ip}`],
@@ -905,4 +914,44 @@ test('only public destination addresses open the IP site picker without backgrou
     } else await expect(destination.getByRole('button')).toHaveCount(0);
   }
   expect(external).toEqual([]);
+});
+
+test.describe('upload columns and owner', () => {
+  test.use({storage: {'doona-connections-view': JSON.stringify({sort: null, group: 'none'})}});
+
+  test('the upload columns are picked from the column menu, and the detail names a local owner', async ({page}) => {
+    const {api} = await mockBackend(page);
+    const list = await api.connections({detail: 'full', limit: 1000});
+    const owned = list.tcp.find(row => row.owner_uid === 0)!;
+    await page.goto('/#/connections?tab=list');
+    const grid = page.getByRole('grid', {name: 'Connections'});
+    await expect(grid.locator('[role=columnheader] .rp-th', {hasText: /^Upload$/})).toHaveCount(0);
+    await page.getByRole('button', {name: 'Columns', exact: true}).click();
+    await page.getByRole('menuitemcheckbox', {name: 'Upload', exact: true}).click();
+    await page.getByRole('menuitemcheckbox', {name: 'Upload rate', exact: true}).click();
+    await expect(page.getByRole('menuitemcheckbox', {name: 'Upload rate', exact: true})).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+    // At this width the rates give way first, as the download rate does.
+    await expect(grid.locator('[role=columnheader] .rp-th', {hasText: /^Upload$/})).toBeVisible();
+    await page.goto(`/#/connections?tab=list&id=${owned.id}`);
+    const panel = page.locator('.rp-panel:visible');
+    await expect(panel.locator('dt', {hasText: /^Owner UID$/})).toBeVisible();
+    await expect(panel.locator('dt', {hasText: /^Owner UID$/}).locator('+ dd')).toHaveText('0');
+    await page.goto('/#/connections?tab=list&id=1');
+    await expect(panel.getByRole('heading', {name: 'api.telegram.org'})).toBeVisible();
+    await expect(panel.locator('dt', {hasText: /^Owner UID$/})).toHaveCount(0);
+  });
+});
+
+test.describe(() => {
+  test.use({viewport: {width: 1920, height: 900}, storage: {'doona-connections-view': JSON.stringify({hidden: [], sort: null, group: 'none'})}});
+  test('rows keep one height with every optional column on', async ({page}) => {
+    await page.goto('/#/connections?tab=list');
+    const grid = page.getByRole('grid', {name: 'Connections'});
+    await expect(grid.locator('[role=columnheader] .rp-th', {hasText: /^Upload$/})).toBeVisible();
+    const rows = grid.locator('[role="row"][data-key]');
+    await expect(rows.nth(3)).toBeVisible();
+    const heights = await rows.evaluateAll(list => list.map(row => Math.round(row.getBoundingClientRect().height)));
+    expect(new Set(heights).size).toBe(1);
+  });
 });

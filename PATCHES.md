@@ -1,6 +1,6 @@
 # honk-android：对上游 honk 的改动清单
 
-基线：`daeuniverse/honk` `main` 分支（提交 `8b0687bc`，位于上游 `v0.1.0-beta.7` 之后 19 个提交）。
+基线：`daeuniverse/honk` `main` 分支（提交 `7b124ba0`，含 `#483` sans-io netstack / XDP+TUN 架构升级与 `honk-dns`/`honk-matcher`/`honk-io`/`honk-datapath`/`honk-netstack`/`honk-xsk` 分拆）。
 
 ## 1. eBPF 数据面：适配 Android GKI 6.1+ / 6.6+ Verifier（1M 指令上限 + 512B 栈上限）
 
@@ -23,27 +23,27 @@
 - `crates/honk-ebpf-common/src/lib.rs`、`crates/honk-config/src/config.rs`：
   - 将 `DAE_BYPASS_MARK` 及 `GlobalConfig::effective_so_mark()` 默认值从 `0x100` 调整为 `0x1000_0000`。Android netd 的策略路由规则（`31000: from all fwmark 0x0/0xffff iif lo lookup <net_table>`）要求 `fwmark` 低 16 位为 0，否则落入 `32000: unreachable` 导致 `ENETUNREACH`。
 - `crates/honk-config/src/config.rs`、`crates/honk-core/src/ebpf/interface.rs`：
-  - 新增 `parse_android_netd_default_ifindex`（解析 `/proc/net/fib_trie` 中 Android netd 的 `Id <1000 + ifindex>:` 策略路由表里的 `0.0.0.0/0 universe UNICAST` 默认路由）以及 `default_route_interface_by_socket_probe` 二级兜底，使 `wan_interface: auto` 在 `/proc/net/route`（main 表）为空的 Android 上自动绑定当前移动数据/Wi-Fi 接口（如 `rmnet_data2` / `wlan0`）。
+  - 新增 `default_route_interface_by_socket_probe`（优先通过 UDP `connect()` 求值 Android `ip rule 31000` 当前激活默认网络）以及 `parse_android_netd_default_ifindex`（解析 `/proc/net/fib_trie` 中 Android netd 的 `Id <1000 + ifindex>:` 策略路由表兜底），使 `wan_interface: auto` 在 `/proc/net/route`（main 表）为空的 Android 上自动绑定当前移动数据/Wi-Fi 接口（如 `rmnet_data2` / `wlan0`）。
 
 ## 3. 内核版本门禁、cgroup 自动升级、Linux 6.1 clsact/BTF 回退与 Android 自包含运行
 
 - `crates/honk-core/src/ebpf/real/{attach.rs,mod.rs,bindings.rs,observation.rs,routing.rs}`、`crates/honk-core/src/ebpf/interface.rs`、`crates/honk-core/src/netlink.rs`：
   - 修复 `kernel_version()` 对带 `-android` 后缀补丁号的解析，将默认内核版本门禁从 `6.12.0` 放宽至 `6.1.0`（设 `HONK_MIN_KERNEL=1` 可恢复上游 `6.12.0` 门禁）。
   - 新增 `BindingHandle(Tcx | Netlink)` 与 Netlink `clsact` qdisc / `cls_bpf` 过滤器管理：Linux 6.6+ 保持原生 TCX 链路，Linux 6.1–6.5 无 TCX 时自动回退至 `clsact`/`cls_bpf` 并同步接入 `/api/v1/datapath` 钩子健康校验。
-  - `routing.rs` 创建 `ROUTING_POLICY_ROOT` 内层 `RoutingPolicyDescriptor` 数组时附带匹配结构体 BTF（含无 BTF 回退及单测），解决 Linux 6.1 `bpf_map_meta_equal()` 的 `timer_off` 冲突。
-  - 新增 `upgrade_android_cgroup_legacy_hooks`：启动时自动通过 `BPF_PROG_QUERY` 检查根 cgroup 上 honk 所需的 9 类 hook；若存在 `attach_flags == 0` 的 Android legacy BPF 程序，自动通过 `BPF_PROG_GET_FD_BY_ID` → `BPF_PROG_DETACH` → `BPF_PROG_ATTACH(BPF_F_ALLOW_MULTI)` 原地无损升级为 multi 模式。
+  - `routing.rs` 创建 `ROUTING_POLICY_ROOT` 内层 `RoutingPolicyDescriptor` 数组时仅在 `used_btf` 返回 `EINVAL` 时回退无 BTF 描述符，并透传底层 `aya::maps::MapError`，解决 Linux 6.1 `bpf_map_meta_equal()` 的 `timer_off` 冲突。
+  - 新增 `upgrade_android_cgroup_legacy_hooks`（仅在 Android 运行时 `is_android_runtime()` 执行）：启动时自动检查根 cgroup 上 honk 所需的 9 类 hook，若存在 `attach_flags == 0` 的 Android legacy BPF 程序，自动原地无损升级为 `BPF_F_ALLOW_MULTI`。
 - `crates/honk-core/src/lib.rs`、`crates/honk-core/src/daens.rs`：
   - 自动探测 `/apex/com.android.conscrypt/cacerts` 与 `/system/etc/security/cacerts` 设置 `SSL_CERT_DIR`；
   - 实例锁路径支持 `HONK_RUN_DIR`，无 `/run` 时自动回退至 `/data/local/tmp/honk-core.lock`；
-  - 无 `/var/run` 时静默跳过 `ip netns` 兼容 bind-mount；
-  - 新增 `-t`（测试配置并退出）、`-d <data_dir>`、`-f <config>` 命令行兼容别名，直接对接 BoxProxy (`boxctl`)。
+  - 无 `/var/run`（如 Android erofs 根分区）时静默跳过 `ip netns` 兼容 bind-mount；
+  - 新增 `-t`（测试配置并退出）、`-d <data_dir>`、`-f <config>` 命令行兼容别名，直接对接官方 BoxProxy (`boxctl`)。
 
 ## 4. DNS 健壮性与 Android Bootstrap 双栈容错
 
 - `crates/honk-core/src/dns/response.rs`、`crates/honk-core/src/dns/response/tests.rs`：
   - 修复上游 DNS 响应 QNAME 大小写敏感比较缺陷（改为按 RFC 1035 / RFC 4343 使用 `eq_ignore_ascii_case`），避免 DoH 上游将大写查询名规范化为小写时误触发 `QuestionMismatch` 并返回 `SERVFAIL`。
 - `crates/honk-outbound/src/bootstrap.rs`、`crates/honk-core/src/lib.rs`、`crates/honk-core/src/control/reload/transaction.rs`：
-  - 基于上游 `#550` 阶梯 UDP 重传（`400ms` / `1200ms`）与截止时间保护，保留 `GLOBAL_FALLBACK`（`set_global_fallback`）并在启动与热重载时同步接入 `config.global.fallback_resolver`，彻底解决 Android 无 `/etc/resolv.conf` 时切网瞬间主上游失效导致加密 DNS 失联的问题。
+  - 保留 `GLOBAL_FALLBACK`（`set_global_fallback`）并在启动与热重载时同步接入 `config.global.fallback_resolver`，在有界 deadline 下为 `fallback_resolver` 预留约 40% 时间预算，解决 Android 无 `/etc/resolv.conf` 时切网瞬间主上游失效导致加密 DNS 失联的问题。
 
 ## 5. Android 6.6 GKI 内核 UDP 接收跟踪与数据路径钩子全量健康校验
 
@@ -52,40 +52,42 @@
 - `crates/honk-core/src/ebpf/real/bindings.rs`、`crates/honk-core/src/ebpf/real/observation.rs`：
   - 新增 `query_target_progs`（通过 `BPF_PROG_QUERY` 实时核查根 cgroup 与 `daens` netns `sk_lookup` 钩子）及 `observe_named_tc`（进入 `daens` 核查 `dae0peer` TCX 链），使 `/api/v1/datapath` 在全部钩子正常时准确上报 `state="active"`、`hooks="attached"`、`health="healthy"`。
 
-## 6. 原生 Doona 面板全功能解锁与双 API 共存
+## 6. 原生 Doona 面板全功能解锁、双 API 共存与核心在线更新
 
 - `crates/honk-config/src/experimental.rs`、`crates/honk-core/src/native_api/{config.rs,settings.rs,store/startup.rs}`、`crates/honk-core/src/lib.rs`：
   - 新增 `NativeApiConfig::admin_authorized()`：允许仅监听本机回环且开启 `allow_anonymous_loopback: true` 的实例直接启用 `config_write: true` 与 `--store db`，在手机内置 WebView 免登录即可使用配置编辑、导入、节点/规则/订阅管理、修订历史与地理数据更新。
-  - 允许 `--store db` 与本机回环 `clash_api`（`127.0.0.1:9090`）共存，同时驱动 BoxProxy 原生「面板」与「WebUI（Doona）」。
+  - 允许守护进程 `--store db` 与本机回环 `clash_api`（`127.0.0.1:9090`）共存，同时驱动官方 BoxProxy 原生「面板」与「WebUI（Doona）」。
   - Android 平台（非 `/var/lib` 数据目录）在满足管理授权时自动提升为 `ConfigStore::Db` 并默认启用常驻后台流程记录（`RecorderMode::On`）。
+- `crates/honk-core/src/lib.rs`（`ensure_dedicated_cgroup()`）、`crates/honk-core/src/native_api/telemetry.rs`：
+  - 当 `honk-core` 运行于 Android 根 cgroup 时，自动开启 `cgroup.subtree_control` `+memory` 并迁入独立叶子 cgroup `/sys/fs/cgroup/honk`（无 cgroup v2 memory 时回退 cgroup v1 memory 挂载点），同时声明 `cgroup.limit_bytes` 使 Doona 完整显示内存板块全部指标。
+- `crates/honk-core/src/native_api/{core_update.rs,types.rs}`、`crates/honk-core/src/{main.rs,native_api.rs}` 与 `webui/`：
+  - 同步 `Zakkaus/doona` 主线至 `6e4aef1`（接入上游原生 `/api/v1/x-honk/runtime/mode` 出站模式切换与新版总览/小组件架构），保留 `GET/POST /api/v1/x-honk/core/update` 核心在线更新与 Doona 标准版/Lite 版核心更新卡片，并通过 [`build.sh`](./build.sh) 自动内嵌构建。
 
-## 7. Android 独立叶子 cgroup 内存遥测、并发观测防抖与双端核心在线更新（v1.0.6）
-
-- `crates/honk-core/src/lib.rs`（`ensure_dedicated_cgroup()`）、`crates/honk-core/src/native_api/telemetry.rs` 与 `boxproxy/boxctl/src/resource.rs`：
-  - 当 `honk-core` 运行于 Android 根 cgroup 时，自动开启 `cgroup.subtree_control` `+memory` 并将其迁入独立叶子 cgroup `/sys/fs/cgroup/honk`；`boxctl` 同步新增 `ensure_honk_unbounded_cgroup()` 为 `honk` 创建并维持独立的无上限或显式受限 `/honk` cgroup。
-  - `/api/v1/capabilities` 在 `resources.runtime_memory.metrics` 中明确声明 `cgroup.limit_bytes`（即使当前配额为 `max` 无上限），使内嵌 Doona 完整显示「内存」板块全部 8 项指标（含 `cgroup 上限 = 未设上限` 与 `cgroup 范围 = 本服务`）。
-- `crates/honk-core/src/ebpf/real/{programs.rs,observation.rs}`：
-  - `ProgramLoader::try_object()` 改为 `try_lock_for(5ms)`，`observe_backend()` 在 `programs` 仍为 `DatapathCheck::Unknown` 时保持未确认而不误判为 `DatapathObservationError::Hooks`，消除并发轮询 `/api/v1/runtime` 与 `/api/v1/datapath` 时偶发的 `hook_observation_incomplete`。
-- `crates/honk-core/src/native_api/{core_update.rs,handlers.rs,types.rs}`、`crates/honk-core/src/{main.rs,native_api.rs}` 与 `webui/`：
-  - 同步 `Zakkaus/doona` 主线至 `2e43b66`（`0.1.0-rc.8`，含代理链管理、策略组出口节点编辑、「节点策略选择」规则分流中枢联动及内存/核心更新扩展）并接入 [`build.sh`](./build.sh) 自动内嵌标准版与 Lite 版 WebUI。
-  - 新增 `GET/POST /api/v1/x-honk/core/update`，支持检测 `Wcoom/honk-android` GitHub Releases、下载 `honk-android-arm64` 与 `SHA256SUMS.txt`、校验 SHA-256 与 ARM64 ELF64 头并原子替换后分离重启（复用 `record_startup_args()`）；同步适配 Doona 标准版/Lite 版核心更新卡片与 `BoxProxy Honk` 客户端内更新源。
-
-## 8. 高通蜂窝数据面旁路、直连 DNS/核验可靠性与 Android 切网修复
+## 7. 高通蜂窝数据面旁路、直连 DNS/核验可靠性与 Android 切网修复
 
 - `crates/honk-ebpf/src/{routing.rs,egress.rs,ingress.rs,flow.rs,contrack.rs,contrack/udp.rs}`：
-  - 新增 `bpf_sock_is_honk_bypass(sk)` 检查源 socket 的 `sk->sk_mark`（不被高通 `qcom_qos_reset_POSTROUTING` 抹除），并在 `do_tproxy_wan_egress` 前置结合 `control_plane_pid` 放行 `honk` 自身出站 TCP/UDP，消除高通蜂窝口 `SO_MARK` 击穿引发的 UDP 误杀与 TCP 端口复用自劫持死锁。
-  - `do_tproxy_wan_ingress` 新增 `wan_ingress_udp_is_honk_socket()`（`#[inline(never)]`，`BPF_F_CURRENT_NETNS`），过滤 `honk` 自身出站 UDP 套接字，阻止反向污染 `CONN_STATE_MAP` 导致 120s 过期后双向 `TC_ACT_SHOT`。
-  - `do_tproxy_wan_egress_tcp` 与 `fast_path_decision` 在 `OUTBOUND_DIRECT && mark == 0 && (!dns || must)` 时不再调用 `ctx.set_mark(0)` 且改返 `TC_ACT_UNSPEC`，保留高通 `qcom_qos_filter_POSTROUTING` QoS 标记及下游 TCX/clsact 钩子执行。
-  - 在 `ConnLifecycle` 中暴露 `is_native_direct`（覆盖 `ROUTING_META_FLAG_OFFLOAD` 与 `direct(must)`），新增 `wan_egress_non_tcp_unavailable()` 与 `is_expired_native_direct_udp()` 并在 `egress.rs` / `ingress.rs`（`lan_ingress_udp_pre` 与 `do_tproxy_lan_ingress_udp_route`）/ `reverse_udp_available()` 中对无用户态代理状态的已过期原生直连 UDP 条目重新按现行策略放行（策略切换或退役中仍 fail-closed），同时消除 WAN 与 LAN 侧 120s 空闲过期后长达 60s 的 `TC_ACT_SHOT` 丢包窗口。
-  - 修复 `route.rs` `honk_normalize_process_name()` 在清零前调用 `MaybeUninit::uninit().assume_init()` 导致的 Rust UB 与 `invalid_value` 警告（改为先 `zero_in_place_volatile(state.as_mut_ptr())` 再 `assume_init()`）。
-  - `attach.rs` 的 `upgrade_android_cgroup_legacy_hooks()` 改为经 `is_android_runtime()` 仅在 Android 运行时执行，避免在标准 Linux 宿主机/VM 上静默迁移其他程序独占的 `sock_ops` 等 cgroup 钩子。
-  - `routing.rs` `publish_routing_descriptor()` 仅在 `used_btf` 返回 `EINVAL` 时回退无 BTF 数组，并通过 `anyhow::Error::new(fallback_err).context(...)` 保留底层 `aya::maps::MapError`（如冻结路由根表时的 `EPERM`）。
-- `crates/honk-core/src/{dns/cache/store.rs,dns/service/name_resolution.rs,dns/resolver.rs,control/connection/routing.rs}`：
-  - 新增 `DnsCacheService::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()`，供 `dial_mode: domain` 的 `verify_domain_reality()`（TCP 与 UDP/QUIC）使用：命中 `asis` 规则时优先复用新鲜正缓存，未命中时回退至 `bootstrap_resolver`/`fallback_resolver`，在不破坏 `resolve_for_source()` 严格语义的前提下彻底消除 55%+ 的 `0ms SERVFAIL` 与错误负缓存。
-- `crates/honk-core/src/dns/{forwarder/exchange.rs,transport/doh.rs}` 与 `crates/honk-outbound/src/bootstrap.rs`：
-  - `query_asis_udp()` 新增阶梯 UDP 重传（`400ms` / `1200ms`，受 `query_timeout` 约束），消除运营商 DNS 单包丢包导致的 2000ms 硬卡顿。
-  - `DohClient::spawn_h2()` 新增 HTTP/2 PING 心跳保活（`25s` 间隔、`5s` PONG 超时），主动淘汰蜂窝 CGNAT 静默断链。
-  - `bootstrap::resolve_records_with_admission()` 在配置了 `fallback_resolver` 且存在有界 deadline 时为 `fallback_resolver` 预留 ~40% 时间预算（主上游占 60%），修复 2s–3s 预算下 `fallback_resolver` 100% 饥饿的问题。
-- `crates/honk-config/src/config.rs`、`crates/honk-core/src/ebpf/{interface.rs,real/iface_watch.rs}`：
-  - `default_route_interface_by_socket_probe()` 与 `read_topology()` 改为优先通过 UDP `connect()` 让内核直接求值 Android `ip rule 31000` 当前激活默认网络，仅在探测失败时回退扫描 `fib_trie`。
-  - `iface_watch.rs` 的 `RTMGRP_NETWORK_MASK` 补齐 `RTMGRP_IPV4_RULE (0x80)` 与 `RTMGRP_IPV6_RULE (0x40000)`，即时感知 Android Wi-Fi/蜂窝默认网络切换。
+  - 新增 `bpf_sock_is_honk_bypass(sk)` 检查源 socket `sk->sk_mark`（不被高通 `qcom_qos_reset_POSTROUTING` 抹除），并在 `do_tproxy_wan_egress` 前置结合 `control_plane_pid` 放行 `honk` 自身出站 TCP/UDP；
+  - `do_tproxy_wan_ingress` 新增 `wan_ingress_udp_is_honk_socket()`（`#[inline(never)]`，`BPF_F_CURRENT_NETNS`）防止反向污染 `CONN_STATE_MAP`；
+  - `do_tproxy_wan_egress_tcp` 与 `fast_path_decision` 对 `OUTBOUND_DIRECT && mark == 0 && (!dns || must)` 不抹除 mark 且返回 `TC_ACT_UNSPEC`；
+  - 在 `ConnLifecycle` 中暴露 `is_native_direct`，对无用户态代理状态的已过期原生直连 UDP 条目重新按现行策略放行，消除 WAN/LAN 120s 空闲过期后长达 60s 的 `TC_ACT_SHOT` 丢包窗口；
+  - 修复 `route.rs` `honk_normalize_process_name()` 中 `MaybeUninit::uninit().assume_init()` 未定义行为。
+- `crates/honk-dns/src/cache.rs`、`crates/honk-core/src/dns/{service/name_resolution.rs,resolver.rs,upstream_pool/asis.rs,transport/doh.rs}`、`crates/honk-core/src/control/connection/routing.rs`：
+  - 新增 `DnsCache::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()`，供 `dial_mode: domain` 的 `verify_domain_reality()` 复用新鲜正缓存并回退至 `bootstrap`/`fallback`，消除 `asis` 域名的 `0ms SERVFAIL` 核验风暴；
+  - `upstream_pool/asis.rs` 新增 `400ms`/`1200ms` 阶梯 UDP 重传；
+  - `DohClient::spawn_h2()` 启用 `25s`/`5s` HTTP/2 PING 心跳保活，主动淘汰蜂窝 CGNAT 静默半开连接；
+  - `iface_watch.rs` 的 `RTMGRP_NETWORK_MASK` 补齐 `RTMGRP_IPV4_RULE (0x80)` 与 `RTMGRP_IPV6_RULE (0x40000)`，即时响应 Wi-Fi / 5G 蜂窝默认网络切换。
+
+## 8. 针对上游 `daeuniverse/honk` 未决 Issues 的前瞻修复
+
+- **修复 `#569`（热重载后 `HealthHistory` 观测纪元被清零导致探活结果永不更新）**：
+  - `crates/honk-core/src/control/reload/transaction.rs`：将 `plane.alive_set.invalidate_group_health_observations()` 移至 `install_health(&p.reused)`（内部调用 `sync_group_check_urls` 开启新观测纪元）之前，避免提交收尾阶段把新纪元重置为 `None`。
+- **修复 `#583` / `#606`（PPPoE 重拨或手机 Wi-Fi↔5G 切网后直连 UDP DNS `UdpPool` 永久卡死在 `ENETUNREACH`）**：
+  - `crates/honk-core/src/dns/transport/udp_pool.rs`：新增 `send_invalidated_socket()`，当已连接 UDP socket 的 `send()` 返回 `ENETUNREACH` / `EHOSTUNREACH` / `EADDRNOTAVAIL` / `ENETDOWN` / `EBADF` / `ENOTSOCK` / `EINVAL` / `EIO`（排除 `EMSGSIZE`）时立即调用 `self.stop(...)` 触发重建；并将 `last_activity` 刷新移至 `send()` 成功之后。
+- **修复 `#605`（两个订阅提供同一节点时地理数据更新报 `dependency_validation_failed`）**：
+  - `crates/honk-core/src/native_api/offline.rs`、`crates/honk-core/src/native_api/config/coordinator/geodata.rs`：离线准入在 `rebase_subscription_nodes` 之后对跨订阅重复节点执行去重（保留首个订阅副本并发出告警，与运行时 `drop_nodes_published_elsewhere` 一致，同时保留静态 `node {}` 重复校验），并在地理数据依赖校验失败时记录真实诊断码与原因。
+- **修复 `#596`（启用 `nfqueue_enable: true` 运行时触发 `DirectArmed flow lost its initializer before activation` 致命退出）**：
+  - `crates/honk-core/src/control/nfqueue/{cell,commit,transition,watchdog}.rs`：为 `CellState::Pending` 增加 `armed_at: Option<Instant>`，使 `ArmDirect` 提交后的激活阶段获得独立的 `HARD_HOLD_TIMEOUT` 预算（消除慢速策略求值 + `grace_barrier()` 跨过预武装截止线的悬崖）；同时修复 `expire_commit` 在看门狗/取消竞态中误对已武装流调用 `fail_armed` 引发整进程退出的问题。
+- **修复 `#617`（单个节点 TLS 预检失败如非法 `pinSHA256` 阻断整个节点集与订阅发布）**：
+  - `crates/honk-core/src/lib.rs`、`crates/honk-core/src/control/reload/transaction.rs`、`crates/honk-core/src/subscription.rs`：在订阅解析（`AdmissionOwner::emit`）与配置启动/文件热重载装配件前逐节点执行 `validate_connector_config`，仅丢弃存在非法 TLS 配置的单节点并输出含节点名与原因的告警（始终 fail-closed，绝不降级校验证书），保障同组/同订阅健康节点正常发布。
+- **改善 `#611`（代理 DoH 偶发 `SERVFAIL` 根因可见性与 H2 长连接保活）**：
+  - `crates/honk-core/src/control/dns_control.rs` 将 `SERVFAIL` WARN 日志改为 `{error:#}` 完整打印底层原因链，并配合 `dns/transport/doh.rs` 的 25s/5s HTTP/2 PING 心跳保活主动淘汰陈旧代理 H2 会话。

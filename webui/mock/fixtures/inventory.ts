@@ -22,9 +22,16 @@ function health(transport: 'tcp' | 'udp', latency: number | null, drift: [number
     // honk leaves both averages null on an unavailable row, and names a failed probe with this code.
     moving_avg_ms: average(drift[0]),
     avg10_ms: average(drift[1]),
-    observed_at: observedAt,
-    error: latency === null ? 'probe_failed' : null
-  };
+    observed_at: transport === 'tcp' ? observedAt : ago(140),
+    error: latency === null ? 'probe_failed' : null,
+    // embed-v2 (src/api/embedv2.ts): the last ten probes; a node that drifts from its average lost some of them.
+    stability: {
+      window: 10,
+      attempts: 10,
+      successes: latency === null ? 0 : drift[1] > 1.2 ? 7 : drift[1] > 1 ? 9 : 10,
+      jitter_ms: latency === null ? null : Math.round(latency * Math.abs(drift[1] - 1) * 10 + latency * 0.04) / 10
+    }
+  } as HealthObservation;
 }
 function node(
   name: string,
@@ -39,6 +46,15 @@ function node(
     id: name,
     name,
     protocol,
+    // A chain names its hops instead of an endpoint; the other protocols reach a host, plain Shadowsocks without TLS.
+    ...(protocol === 'chain'
+      ? {server: null, port: null, tls: null, hops: ['jp-01', 'hk-02']}
+      : {
+          server: source === 'inline' ? `${name}.example.net` : `edge.${source}.example.net`,
+          port: protocol === 'shadowsocks' ? 8388 : 443,
+          tls: protocol !== 'shadowsocks',
+          hops: null
+        }),
     subscription_tag: source === 'inline' ? null : source,
     provider_id: source === 'inline' ? 'inline' : source,
     // honk reports raw TCP for a Trojan, VMess or VLESS link that names no transport.
@@ -141,6 +157,8 @@ export const providers: Provider[] = [
     name: 'harbor',
     kind: 'subscription',
     url_redacted: 'https://sub.example.net/api/v1/client/subscribe?token=<redacted>',
+    format: 'clash',
+    user_agent: 'honk/0.0.1-alpha',
     node_count: 120,
     updated_at: ago(1800),
     expires_at: new Date(now + 23 * 86400 * 1000).toISOString(),
@@ -154,6 +172,8 @@ export const providers: Provider[] = [
     name: 'config.dae',
     kind: 'inline',
     url_redacted: null,
+    format: null,
+    user_agent: null,
     node_count: 5,
     updated_at: ago(3600),
     expires_at: null,
@@ -169,6 +189,7 @@ export const linkSchemes = engineOf(version).nodeLinkSchemes!;
 // The loaded files came from the built-in MetaCubeX sources three days ago; automatic updates are off.
 export const geodata: GeoData = {
   observed_at: observedAt,
+  updating: false,
   assets: [
     {
       kind: 'geosite',

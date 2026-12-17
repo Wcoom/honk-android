@@ -1,6 +1,6 @@
 # Honk for Android 人类使用与部署完全指南
 
-这份指南面向普通玩家与进阶用户，手把手带你把 **honk（基于 Linux eBPF 的新一代透明代理核心）** + **BoxProxy** + **Doona 原生面板** 部署到一台已 Root 的 Android ARM64 手机上。全程仅在 `/data` 目录操作，**不会刷写任何系统分区或镜像**。
+这份指南面向普通玩家与进阶用户，手把手带你把 **honk（基于 Linux eBPF 的新一代透明代理核心）** + **官方原版 BoxProxy（`com.boxproxy.box`）** + **Doona 原生面板** 部署到一台已 Root 的 Android ARM64 手机上。全程仅在 `/data` 目录操作，**不会刷写任何系统分区或镜像**。
 
 ---
 
@@ -12,38 +12,41 @@
 2. **内核版本**：Android GKI **Linux 6.1 及以上**（可在手机终端或电脑执行 `adb shell uname -r` 查看，例如 `6.1.x-android14-...` / `6.6.x-android15-...`）。
 3. **Root 权限**：已安装 KernelSU / Magisk / APatch，且可正常授予 Root 权限。
 
-> 电脑端仅需安装 `adb` 并打开手机「开发者选项 → USB 调试」即可。
+> 电脑端仅需安装 `adb` 并打开手机「开发者选项 → USB 调试」即可（如果完全在手机端操作，也可直接用官方 BoxProxy 内置更新器拉取 `honk-android-arm64` 核心）。
 
 ---
 
 ## 二、准备所需文件
 
-正式版发布包已包含所有核心成品（`honk-android-arm64`、`boxctl-android-arm64`、`BoxProxy-honk-arm64.apk`、`config.example.dae`），你只需要额外准备以下 2 样东西：
-
-1. **地理数据库**（路由分流必需，与默认模板 `config.example.dae` 的 7 源规则分组配套）：
+1. **官方原版 BoxProxy APK（必须 `>= 26.12.14.dfd5404` / `v386`）**：
+   - 官方发布链接：<https://t.me/zero_o0/341>（例如 `BoxProxy-26.12.14.dfd5404-arm64-v8a.apk`，包名 `com.boxproxy.box`）。
+   - 官方客户端已原生内置支持 `honk` 核心、`ebpf` 模式与 `Wcoom/honk-android` 在线核心更新，**不再需要安装旧的 `BoxProxy Honk (com.boxproxy.honk)` 或手工推送自定义 `boxctl`**。
+2. **`honk-android-arm64` 核心二进制**：
+   - 可从 **[GitHub Releases](https://github.com/Wcoom/honk-android/releases/latest)** 下载，或安装官方 BoxProxy 后直接在 App 内 **工具 → 更新核心 → Honk** 在线下载。
+3. **地理数据库**（路由分流必需，与默认模板 `config/config.example.dae` 的 7 源规则分组配套）：
    - `geosite.dat`：https://raw.githubusercontent.com/Wcoom/honk-rules-dat/release/geosite.dat
    - `geoip.dat`：https://raw.githubusercontent.com/Wcoom/honk-rules-dat/release/geoip.dat
-   - 来自配套开源自动构建仓库 **[Wcoom/honk-rules-dat](https://github.com/Wcoom/honk-rules-dat)**（每天北京时间 00:00 / 12:00 自动融合 MetaCubeX + blackmatrix7 + Surfing/AWAvenue + Hackl0us + clang IPv6 + X-Shelby + IPinfo Lite CN 并去重发布；模板已默认开启云端直链自动拉取与 `.sha256sum` 校验）。
-2. **你的代理节点或订阅链接**（支持 VLESS / AnyTLS / Trojan / Shadowsocks / Hysteria2 / TUIC / VMess 等常见协议）。
+   - 来自配套开源自动构建仓库 **[Wcoom/honk-rules-dat](https://github.com/Wcoom/honk-rules-dat)**（每天北京时间 00:00 / 12:00 自动融合 7 源规则并去重发布；模板已默认开启云端直链自动拉取与 `.sha256sum` 校验）。
+4. **你的代理节点或订阅链接**（支持 VLESS / AnyTLS / Trojan / Shadowsocks / Hysteria2 / TUIC / VMess 等常见协议）。
 
 ---
 
 ## 三、分步安装教程
 
-### 第 1 步：安装共存版 BoxProxy Honk APK
+### 第 1 步：安装官方原版 BoxProxy APK
 
-本包内的 APK 已采用独立包名 **`com.boxproxy.honk`**（桌面名称显示为 **`BoxProxy Honk`**，快捷开关磁贴为 **`Box Honk`**），**可与手机上原有的官方版 BoxProxy (`com.boxproxy.box`) 直接并存安装，无需卸载原版、互不干扰**。
-
-将手机连接电脑并执行：
+将手机连接电脑并执行（或在手机上直接点击安装）：
 
 ```bash
-adb install apk/BoxProxy-honk-arm64.apk
+adb install -r /路径/到/BoxProxy-26.12.14.dfd5404-arm64-v8a.apk
 ```
 
 安装完成后：
-1. 在手机桌面上找到并**打开一次 `BoxProxy Honk`**；
+1. 在手机桌面上找到并**打开一次 `BoxProxy`**；
 2. 在 KernelSU / Magisk / APatch 弹出 Root 授权提示时点击**允许**；
-3. 等待应用初始化完成（此时会在 `/data/user/0/com.boxproxy.honk/files/box/` 自动生成独立目录与数据库）。
+3. 等待应用初始化完成（此时会在 `/data/user/0/com.boxproxy.box/files/box/` 自动释放官方 `boxctl` 与数据库）。
+
+> **旧版 `com.boxproxy.honk` 迁移提示**：如果你之前安装过本仓库早期的共存版 `BoxProxy Honk (com.boxproxy.honk)`，请先在旧 App 内点击「停止」并关闭其开机自启（删除 `/data/adb/service.d/boxproxy-honk.sh`），将 `/data/user/0/com.boxproxy.honk/files/box/honk/config.dae` 中的 `data_dir` 改为 `/data/user/0/com.boxproxy.box/files/box/honk/data` 后迁入官方 BoxProxy 即可。
 
 ---
 
@@ -71,20 +74,20 @@ adb install apk/BoxProxy-honk-arm64.apk
 3. **保留 Android 关键项（不要删）**：
    - `wan_interface: auto`：自动跟踪 5G 蜂窝与 Wi-Fi 切换，自动重挂 eBPF。
    - `bootstrap_resolver: '223.5.5.5:53'` + `fallback_resolver: '119.29.29.29:53'`：Android 没有 `/etc/resolv.conf`，主备直连 DNS 可确保切网时不失联。
+   - `data_dir: '/data/user/0/com.boxproxy.box/files/box/honk/data'`：指向官方 BoxProxy 沙盒数据目录。
    - `tcp_check_url` 首项保持 HTTPS URL（如 `https://cp.cloudflare.com/generate_204`），配合 `preconnect_node_count: 2` 与 `udp_warm_node_count: 2`，开启完整 UDP / QUIC 预热与节点评分 QUIC 探测。
    - `pname('dnsmasq') -> direct(must)` 与 `sip(192.168.42.0/24) -> direct(must)`：防止手机开 USB 共享网络时误劫持电脑流量。
    - `experimental.clash_api`（`127.0.0.1:9090`）与 `experimental.native_api`（`127.0.0.1:9527`，`config_write: true`，`ui: 'embedded'`）：同时驱动 BoxProxy 内置面板与全功能 Doona 原生面板。
 
 ---
 
-### 第 3 步：一键推送并部署到手机
+### 第 3 步：部署 `honk` 核心、配置与地理数据
 
-方式 A（推荐）：直接运行随包附带的一键部署脚本：
+方式 A（推荐，全自动脚本）：直接运行随仓库附带的一键部署脚本：
 
 ```bash
 bash skill/honk-android/scripts/deploy_honk_android.sh \
   --honk bin/honk-android-arm64 \
-  --boxctl bin/boxctl-android-arm64 \
   --config /路径/到你的/config.dae \
   --geoip /路径/到你的/geoip.dat \
   --geosite /路径/到你的/geosite.dat \
@@ -92,40 +95,36 @@ bash skill/honk-android/scripts/deploy_honk_android.sh \
   --start
 ```
 
-方式 B（手动命令部署）：
+方式 B（手机端免电脑 / 手动部署）：
+- 在官方 BoxProxy 内进入 **工具 → 更新核心 → Honk** 直接在线下载 `honk-android-arm64`；
+- 或通过 ADB 手动推送到 `/data/user/0/com.boxproxy.box/files/box/`：
 
 ```bash
-# 1. 推送到手机临时目录
 adb push bin/honk-android-arm64 /data/local/tmp/honk
-adb push bin/boxctl-android-arm64 /data/local/tmp/boxctl
 adb push /路径/到你的/config.dae /data/local/tmp/config.dae
 adb push /路径/到你的/geoip.dat /data/local/tmp/geoip.dat
 adb push /路径/到你的/geosite.dat /data/local/tmp/geosite.dat
 
-# 2. 复制到 BoxProxy Honk 目录并修正属主与权限
 adb shell su <<'EOF'
-BOX=/data/user/0/com.boxproxy.honk/files/box
+BOX=/data/user/0/com.boxproxy.box/files/box
 OWNER=$(stat -c "%u:%g" "$BOX")
 mkdir -p "$BOX/bin" "$BOX/honk/data"
 cp /data/local/tmp/honk "$BOX/bin/honk"
-cp /data/local/tmp/boxctl "$BOX/bin/boxctl"
 cp /data/local/tmp/config.dae "$BOX/honk/config.dae"
 cp /data/local/tmp/geoip.dat "$BOX/honk/data/geoip.dat"
 cp /data/local/tmp/geosite.dat "$BOX/honk/data/geosite.dat"
-chown -R "$OWNER" "$BOX/bin/honk" "$BOX/bin/boxctl" "$BOX/honk"
-chmod 755 "$BOX/bin/honk" "$BOX/bin/boxctl"
+chown -R "$OWNER" "$BOX/bin/honk" "$BOX/honk"
+chmod 755 "$BOX/bin/honk"
 chmod 644 "$BOX/honk/config.dae" "$BOX/honk/data/geoip.dat" "$BOX/honk/data/geosite.dat"
-rm -f /data/local/tmp/honk /data/local/tmp/boxctl /data/local/tmp/config.dae /data/local/tmp/geoip.dat /data/local/tmp/geosite.dat
+rm -f /data/local/tmp/honk /data/local/tmp/config.dae /data/local/tmp/geoip.dat /data/local/tmp/geosite.dat
 EOF
 ```
 
 ---
 
-### 第 4 步：在 BoxProxy Honk 中选择核心并启动
+### 第 4 步：在官方 BoxProxy 中选择核心并启动
 
-> **注意**：共存安装时请勿与原版 BoxProxy 同时开启代理服务（启动其中一个前先停止另一个）。
-
-1. 打开手机上的 **`BoxProxy Honk`**。
+1. 打开手机上的 **`BoxProxy`**。
 2. 进入底部 **设置 → 基础代理配置**：
    - **代理核心**：选择 **`Honk`**
    - **代理模式**：选择 **`eBPF`**
@@ -139,14 +138,10 @@ EOF
 
 ### 第 5 步（可选）：开启开机自启动
 
-`BoxProxy Honk` 已完整对接独立开机自启脚本 **`/data/adb/service.d/boxproxy-honk.sh`**（与官方原版 `/data/adb/service.d/boxproxy-box.sh` 完全隔离，支持 Magisk / KernelSU / APatch）：
-
-1. 在 `BoxProxy Honk` 底部进入 **设置**，打开 **开机自启** 开关（或部署脚本追加 `--boot-autostart`）。
-2. 应用会自动写入 `/data/adb/service.d/boxproxy-honk.sh`（权限 `0755`，`root:root`，Logcat 标签 `BoxProxyHonkBoot`）。
-3. 手机重启并解锁屏幕后，脚本会自动等待开机动画结束及 `/data/user/0/com.boxproxy.honk/files/box/` 就绪，再调用 `boxctl --db "$db" boot` 拉起 `honk-core`；`honk-core` 会自动升级根 cgroup BPF 钩子为 `multi` 并通过 `iface_watch` 在网络就绪后自动挂接 WAN 网卡。
-4. 排查自启日志可查看 `/data/user/0/com.boxproxy.honk/files/box/run/boot.log` 或 `adb logcat -d -s BoxProxyHonkBoot`。
-
-> **提示**：如已开启 `BoxProxy Honk` 的开机自启，请关闭官方原版 `BoxProxy` 内的「开机自启」（移除 `/data/adb/service.d/boxproxy-box.sh`），避免两个透明代理在开机时同时拉起产生冲突。
+1. 在官方 `BoxProxy` 底部进入 **设置**，打开 **开机自启** 开关（或部署脚本追加 `--boot-autostart`）。
+2. 应用会自动写入 `/data/adb/service.d/boxproxy-box.sh`（支持 Magisk / KernelSU / APatch）。
+3. 手机重启并解锁屏幕后，脚本会自动等待开机动画结束及 `/data/user/0/com.boxproxy.box/files/box/` 就绪，再调用官方 `boxctl --db "$db" boot` 拉起 `honk-core`；`honk-core` 会自动升级根 cgroup BPF 钩子为 `multi` 并通过 `iface_watch` 在网络就绪后自动挂接 WAN 网卡。
+4. 排查自启日志可查看 `/data/user/0/com.boxproxy.box/files/box/run/boot.log` 或 `adb logcat -d -s BoxProxyBoot`。
 
 ---
 
@@ -158,7 +153,7 @@ EOF
    - 原生 Android 界面，适合日常快速切节点、看策略组、查连接和规则。
 2. **BoxProxy 首页「WebUI（Web 界面）」卡片**（直连 `http://127.0.0.1:9527/ui/`）：
    - 直接打开 **`honk` 官方原生 Doona 面板**（已内嵌在 `honk` 二进制内，免密码直接进入）。
-   - **全功能已解锁**：支持 **TCP / UDP 分别选节点**、QUIC 评分探测、在线编辑配置/节点/策略组/路由规则、配置导入与修订历史回滚（`honk.db`）、地理数据一键更新、常驻后台连接与内核 UDP 追踪观测、eBPF 数据路径健康度实时监控（`运行中 / 已挂载 / 健康`）、独立 cgroup 全 8 项内存遥测指标，以及在 **设置 → 核心更新** 一键在线检查并升级 `honk-core`。
+   - **全功能已解锁**：支持原生 `/api/v1/x-honk/runtime/mode` 出站模式切换、**TCP / UDP 分别选节点**、QUIC 评分探测、在线编辑配置/节点/策略组/路由规则、配置导入与修订历史回滚（`honk.db`）、地理数据一键更新、常驻后台连接与内核 UDP 追踪观测、eBPF 数据路径健康度实时监控（`运行中 / 已挂载 / 健康`）、独立 cgroup 内存遥测指标，以及在 **设置 → 核心更新** 一键在线检查并升级 `honk-core`。
 
 ---
 
@@ -168,7 +163,7 @@ EOF
 在电脑执行以下命令查看 `honk` 最近日志与配置检查结果：
 ```bash
 adb shell su <<'EOF'
-BOX=/data/user/0/com.boxproxy.honk/files/box
+BOX=/data/user/0/com.boxproxy.box/files/box
 "$BOX/bin/honk" -t -d "$BOX/honk/data" -c "$BOX/honk/config.dae"
 tail -n 40 "$BOX/run/honk.log"
 EOF
@@ -188,8 +183,8 @@ Linux 内核任务名 / `argv[0]` basename 截取上限为 **15 字节**。写 `
 **不会**。`honk` 仅挂接广域网接口（如 `rmnet_data*` / `wlan0`），内核 eBPF 自动放行所有来自 `rndis0`/`ncm0`/`usb0` 的转发流量，且配置模板默认放行了 `dnsmasq`，确保电脑端网络完全独立不受劫持。
 
 ### 5. 如何更新或彻底卸载？
-- **WebUI 一键在线更新核心（推荐）**：进入 Doona 原生面板的 **设置 → 核心更新**（或在 **活动 → 系统状态** 点击「检查核心更新」），即可向 `Wcoom/honk-android` GitHub Releases 检查新版并自动下载 `honk-android-arm64`，经 SHA-256 与 ELF64 校验后原子替换二进制并自动分离重启。
-- **BoxProxy Honk 客户端内更新核心**：进入 `BoxProxy Honk` 底部 **工具 → 更新核心**，在 **Honk** 卡片点击 **检查更新** 即可对比本地与远端版本并直接下载升级。
+- **WebUI 一键在线更新核心（推荐）**：进入 Doona 原生面板的 **设置 → 核心更新**（或在 **总览** 点击「检查核心更新」），即可向 `Wcoom/honk-android` GitHub Releases 检查新版并自动下载 `honk-android-arm64`，经 SHA-256 与 ELF64 校验后原子替换二进制并自动分离重启。
+- **官方 BoxProxy 客户端内更新核心**：进入官方 `BoxProxy` 底部 **工具 → 更新核心**，在 **Honk** 卡片点击 **检查更新** 即可对比本地与远端版本并直接下载升级。
 - **手动替换核心**：停止服务 → 替换 `$BOX/bin/honk`（保持 `0755` 权限）→ 启动服务即可，无需重新配置。
 - **彻底卸载**：先在 BoxProxy 首页点击「停止」清理 eBPF 钩子，再正常卸载 BoxProxy 应用即可（无需重启或恢复镜像）。
 

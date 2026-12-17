@@ -1,4 +1,5 @@
 use super::*;
+use crate::ebpf::common::{btf, syscall::map_raw_fd};
 use anyhow::Context as _;
 
 struct StartupPins<'a> {
@@ -107,8 +108,7 @@ impl RealEbpfBackend {
             wan_ifindex,
             dae0peer_mac,
             use_redirect_peer,
-            has_bpf_get_current_task: matches!(pname_mode, process_name::PnameCaptureMode::Argv0)
-                as u8,
+            has_bpf_get_current_task: matches!(pname_mode, PnameCaptureMode::Argv0) as u8,
             dae_socket_mark: honk_outbound::util::bypass_mark(),
             control_plane_pid: std::process::id(),
             tcp_daens_netns_id,
@@ -140,23 +140,21 @@ impl RealEbpfBackend {
             .override_global("TCP_DAENS_NETNS_COOKIE", &tcp_daens_netns_cookie, true)
             .override_global("IPV6_SOCKETS_AVAILABLE", &ipv6_sockets_available, true)
             .map_pin_path(UDP_DECISION_SEQUENCE_MAP, sequence_pin.as_path());
-        if matches!(pname_mode, process_name::PnameCaptureMode::Argv0)
+        if matches!(pname_mode, PnameCaptureMode::Argv0)
             && let Some(offsets) = process_name_offsets.as_ref()
         {
             loader
                 .override_global("TASK_MM_OFFSET", &offsets.task_mm, true)
                 .override_global("MM_ARG_START_OFFSET", &offsets.mm_arg_start, true);
         }
-        #[cfg(feature = "native-api")]
         let receive_trace_offsets = receive_trace::detect(&kernel_data);
-        #[cfg(feature = "native-api")]
         if let Some(offsets) = &receive_trace_offsets {
             offsets.configure(&mut loader);
         }
         let mut bpf = loader.load(obj)?;
         layout::validate_loaded_maps(&bpf)?;
         layout::validate_socket_identity(&bpf)?;
-        syscall::validate_udp_decision_sequence_fd(syscall::map_raw_fd(
+        syscall::validate_udp_decision_sequence_fd(map_raw_fd(
             bpf.map(UDP_DECISION_SEQUENCE_MAP)
                 .ok_or_else(|| anyhow::anyhow!("UDP decision sequence map unavailable"))?,
         ))?;
@@ -220,10 +218,10 @@ impl RealEbpfBackend {
         }
         .map_err(|error| anyhow::anyhow!("required EVENT_RINGBUF AsyncFd setup: {error}"))?;
         match pname_mode {
-            process_name::PnameCaptureMode::Argv0 => {
+            PnameCaptureMode::Argv0 => {
                 info!("process-name routing uses argv[0] basename")
             }
-            process_name::PnameCaptureMode::Comm => {
+            PnameCaptureMode::Comm => {
                 warn!("kernel argv capture unavailable; using thread comm")
             }
         }
@@ -239,7 +237,7 @@ impl RealEbpfBackend {
             upgrade_android_cgroup_legacy_hooks(&cgroup_file);
         }
         let (create_name, cg_addr_names) = match pname_mode {
-            process_name::PnameCaptureMode::Argv0 => (
+            PnameCaptureMode::Argv0 => (
                 "tproxy_wan_cg_sock_create",
                 [
                     "tproxy_wan_cg_connect4",
@@ -248,7 +246,7 @@ impl RealEbpfBackend {
                     "tproxy_wan_cg_sendmsg6",
                 ],
             ),
-            process_name::PnameCaptureMode::Comm => (
+            PnameCaptureMode::Comm => (
                 "tproxy_wan_cg_sock_create_comm",
                 [
                     "tproxy_wan_cg_connect4_comm",
@@ -347,12 +345,8 @@ impl RealEbpfBackend {
         let tcp_live_pins = tcp_binding::take_live_pins(&mut bpf)?;
         #[cfg(test)]
         let routing_test_targets = routing::prepare_test_target(&mut bpf)?;
-        let (programs, maps) = programs::ProgramLoader::new(
-            bpf,
-            retained_maps,
-            #[cfg(feature = "native-api")]
-            receive_trace_offsets.is_some(),
-        )?;
+        let (programs, maps) =
+            programs::ProgramLoader::new(bpf, retained_maps, receive_trace_offsets.is_some())?;
 
         // Spawned only after the last fallible step: an early return would detach them.
         let log_flush_handle = async_logger.map(|mut async_logger| {
@@ -406,7 +400,6 @@ impl RealEbpfBackend {
             routing_generation_counter: 0,
             routing_generation_sequence,
             next_trace_policy: 0,
-            #[cfg(feature = "native-api")]
             trace_dictionaries: Default::default(),
             udp_staging_quiesce_incomplete: false,
             aux_deletes: Default::default(),
@@ -504,7 +497,7 @@ fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
         attr.query.attach_type = attach_type;
         attr.query.__bindgen_anon_2.prog_cnt = prog_ids.len() as u32;
         attr.query.prog_ids = prog_ids.as_mut_ptr() as u64;
-        if unsafe { super::syscall::bpf_syscall(BPF_PROG_QUERY as _, &mut attr) }.is_err() {
+        if unsafe { crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_QUERY as _, &mut attr) }.is_err() {
             continue;
         }
         let count = (unsafe { attr.query.__bindgen_anon_2.prog_cnt } as usize).min(prog_ids.len());
@@ -517,7 +510,7 @@ fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
             let mut gattr: bpf_attr = unsafe { core::mem::zeroed() };
             gattr.__bindgen_anon_6.__bindgen_anon_1.prog_id = id;
             if let Ok(fd) =
-                unsafe { super::syscall::bpf_syscall(BPF_PROG_GET_FD_BY_ID as _, &mut gattr) }
+                unsafe { crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_GET_FD_BY_ID as _, &mut gattr) }
             {
                 fds.push((id, unsafe { OwnedFd::from_raw_fd(fd as i32) }));
             }
@@ -530,7 +523,7 @@ fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
             dattr.__bindgen_anon_5.__bindgen_anon_1.target_fd = cgroup_fd;
             dattr.__bindgen_anon_5.attach_bpf_fd = prog_fd.as_raw_fd() as u32;
             dattr.__bindgen_anon_5.attach_type = attach_type;
-            let _ = unsafe { super::syscall::bpf_syscall(BPF_PROG_DETACH as _, &mut dattr) };
+            let _ = unsafe { crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_DETACH as _, &mut dattr) };
 
             let mut aattr: bpf_attr = unsafe { core::mem::zeroed() };
             aattr.__bindgen_anon_5.__bindgen_anon_1.target_fd = cgroup_fd;
@@ -538,7 +531,7 @@ fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
             aattr.__bindgen_anon_5.attach_type = attach_type;
             aattr.__bindgen_anon_5.attach_flags = BPF_F_ALLOW_MULTI;
             if let Err(errno) =
-                unsafe { super::syscall::bpf_syscall(BPF_PROG_ATTACH as _, &mut aattr) }
+                unsafe { crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_ATTACH as _, &mut aattr) }
             {
                 warn!(
                     attach_type,

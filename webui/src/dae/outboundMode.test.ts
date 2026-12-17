@@ -1,6 +1,9 @@
 import {LocalError} from '../api/error';
 import {expect, it} from 'vitest';
-import {modeRuleLines, readMode, readRuleFallback, sameMode, writeMode, writeRuleFallback} from './outboundMode';
+import {modeRuleLines, readMode, sameMode, writeMode} from './outboundMode';
+
+// The line doona writes; older releases wrote it without the LAN and multicast exclusions.
+const line = (target: string) => `l4proto(tcp, udp) && !dip(geoip:private) && !dip(224.0.0.0/3, 'ff00::/8') -> ${target} # doona: outbound mode`;
 
 const config = `global {
     log_level: info
@@ -30,19 +33,19 @@ it('reads the configuration as rule mode until a marked rule is present', () => 
 
 it('inserts the catch-all after the last must rule and replaces or removes it cleanly', () => {
   const direct = writeMode(config, {mode: 'direct'});
-  expect(direct.split('\n')[15]).toBe('    l4proto(tcp, udp) -> direct # doona: outbound mode');
+  expect(direct.split('\n')[15]).toBe(`    ${line('direct')}`);
   expect(direct.split('\n')[14]).toContain('(must) # keep');
   // The dns section's own routing block is not the one.
   expect(direct.split('\n').slice(4, 11).join('\n')).not.toContain('doona');
   const global = writeMode(direct, {mode: 'global', target: 'proxy'});
   expect(global.match(/doona: outbound mode/g)).toHaveLength(1);
-  expect(global).toContain('l4proto(tcp, udp) -> proxy # doona: outbound mode');
+  expect(global).toContain(line('proxy'));
   expect(writeMode(global, {mode: 'rule'})).toBe(config);
 });
 
 it('goes to the top of a routing section without must rules and refuses a text without one', () => {
   const plain = 'routing {\n  fallback: direct\n}\n';
-  expect(writeMode(plain, {mode: 'direct'})).toBe('routing {\n  l4proto(tcp, udp) -> direct # doona: outbound mode\n  fallback: direct\n}\n');
+  expect(writeMode(plain, {mode: 'direct'})).toBe(`routing {\n  ${line('direct')}\n  fallback: direct\n}\n`);
   expect(() => writeMode('global {}\n', {mode: 'direct'})).toThrow(LocalError);
 });
 
@@ -62,7 +65,7 @@ routing { fallback: proxy }
   expect(readMode(source)).toEqual({mode: 'rule'});
   const written = writeMode(source, {mode: 'direct'});
   expect(written).toContain(source.slice(0, source.lastIndexOf('routing {')));
-  expect(written).toContain('routing {\n    l4proto(tcp, udp) -> direct # doona: outbound mode\n fallback: proxy }');
+  expect(written).toContain(`routing {\n    ${line('direct')}\n fallback: proxy }`);
   expect(readMode(written)).toEqual({mode: 'direct'});
   expect(writeMode(written, {mode: 'rule'})).toContain('l4proto(tcp, udp) -> nested # doona: outbound mode');
 });
@@ -105,6 +108,11 @@ it('finds a hand-edited marked line by its marker and replaces it rather than ad
   expect(writeMode(edited, {mode: 'rule'})).toBe('routing {\n  fallback: direct\n}\n');
 });
 
+it('rewrites an old-format marked line as one line in the current format', () => {
+  const old = 'routing {\n  l4proto(tcp, udp) -> proxy # doona: outbound mode\n  fallback: direct\n}\n';
+  expect(writeMode(old, {mode: 'direct'})).toBe(`routing {\n  ${line('direct')}\n  fallback: direct\n}\n`);
+});
+
 it('identifies only the top-level rules owned by the mode editor', () => {
   const text = `routing {
   l4proto(tcp, udp) -> direct # doona: outbound mode
@@ -120,18 +128,4 @@ dns {
 `;
   expect(modeRuleLines(text)).toEqual([2]);
   expect(modeRuleLines('routing { l4proto(tcp) -> direct # doona: outbound mode\n}')).toEqual([]);
-});
-
-it('reads and rewrites the routing fallback without touching nested dns blocks', () => {
-  expect(readRuleFallback(config)).toBe('proxy');
-  const spaced = writeRuleFallback(config, '自建 CDN 优选');
-  expect(readRuleFallback(spaced)).toBe('自建 CDN 优选');
-  expect(spaced).toContain('    fallback: 自建 CDN 优选\n}');
-  // Nested dns.routing.request fallback stays untouched.
-  expect(spaced).toContain('fallback: lab');
-  const direct = writeRuleFallback(config, 'direct');
-  expect(readRuleFallback(direct)).toBe('');
-  const noFallback = 'routing {\n  domain(geosite:cn) -> direct\n}\n';
-  expect(readRuleFallback(noFallback)).toBe('');
-  expect(writeRuleFallback(noFallback, '智能策略 / ALL')).toBe('routing {\n  domain(geosite:cn) -> direct\n  fallback: 智能策略 / ALL\n}\n');
 });

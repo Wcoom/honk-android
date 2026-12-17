@@ -38,8 +38,10 @@ it('serves cumulative outbound counters independently of live connection bytes',
   const history = await api.trafficHistory();
   expect(counters.counter_since).toBe(runtime.traffic.counter_since);
   expect(Date.parse(counters.counter_since)).toBeLessThan(Date.parse(counters.observed_at));
-  expect(addU64(...counters.outbounds.map(r => r.download_bytes))).toBe(BigInt(runtime.traffic.bytes.download!));
-  expect(addU64(...counters.outbounds.map(r => r.upload_bytes))).toBe(BigInt(runtime.traffic.bytes.upload!));
+  // A node's row repeats what its group carried, so the groups and builtins alone add up to the runtime's totals.
+  const routed = counters.outbounds.filter(r => r.kind !== 'node');
+  expect(addU64(...routed.map(r => r.download_bytes))).toBe(BigInt(runtime.traffic.bytes.download!));
+  expect(addU64(...routed.map(r => r.upload_bytes))).toBe(BigInt(runtime.traffic.bytes.upload!));
   expect(counters.outbounds.find(r => r.name === 'block')).toMatchObject({
     kind: 'builtin',
     active_connections: 0,
@@ -62,7 +64,7 @@ it('serves cumulative outbound counters independently of live connection bytes',
     udp: live.udp.filter(row => row.state === 'active').length,
     total: active.length
   });
-  expect(counters.outbounds.reduce((sum, row) => sum + row.active_connections, 0)).toBe(active.length);
+  expect(routed.reduce((sum, row) => sum + row.active_connections, 0)).toBe(active.length);
   const near = (a: string | null, b: string | null) => a !== null && b !== null && Math.abs(Number(a) / Number(b) - 1) <= 0.16;
   expect(near(runtime.traffic.rates!.upload_bytes_per_second, String(active.reduce((sum, row) => sum + Number(row.upload_bytes_per_second), 0)))).toBe(true);
   expect(near(runtime.traffic.rates!.download_bytes_per_second, String(active.reduce((sum, row) => sum + Number(row.download_bytes_per_second), 0)))).toBe(
@@ -346,7 +348,7 @@ it('keeps list decisions consistent with recorded traces rather than current sel
   expect((await api.groups()).find(g => g.id === 'proxy')?.config_revision).toBe((await api.group('proxy')).config_revision);
 });
 
-it('ranks the latency column by warmth, measurement and IPv4 before IPv6', async () => {
+it('ranks the latency column by measurement, warmth and IPv4 before IPv6', async () => {
   const node = (await createMockApi().nodes()).nodes[0];
   const exact = preferredHealth(node)!;
   expect([exact.measurement, exact.warmth]).toEqual(['tcp_connect', 'warm']);
@@ -361,9 +363,10 @@ it('ranks the latency column by warmth, measurement and IPv4 before IPv6', async
   expect(preferredHealth({...node, health: others})).toBeUndefined();
   // honk's periodic probe: HTTP headers over a session of unknown warmth is still a TCP data measurement.
   expect(preferredHealth({...node, health: [...others, headers]})).toBe(headers);
-  expect(preferredHealth({...node, health: [cold, headers, exact]})).toBe(exact);
-  expect(preferredHealth({...node, health: [cold, headers, roundTrip]})).toBe(roundTrip);
-  // A warm measurement through the node outranks a bare connect to the server endpoint, which a UDP-only node refuses.
+  // A measurement through the node outranks a bare connect to the server endpoint, which a UDP-only node refuses.
+  expect(preferredHealth({...node, health: [cold, headers, exact]})).toBe(headers);
+  expect(preferredHealth({...node, health: [cold, headers, roundTrip]})).toBe(headers);
+  expect(preferredHealth({...node, health: [cold, exact]})).toBe(exact);
   const warmHeaders = {...headers, warmth: 'warm' as const};
   expect(preferredHealth({...node, health: [exact, roundTrip, warmHeaders]})).toBe(warmHeaders);
   expect(preferredHealth({...node, health: [...others, v6]})).toBe(v6);
@@ -450,7 +453,7 @@ it('completes probes with fixture failures and publishes fresh health', async ()
   if (result.status !== 'succeeded' || result.kind !== 'probe') throw new Error('Probe did not succeed');
   expect(result.result.results.find(r => r.member_id === 'jp-01')).toMatchObject({state: 'unavailable', latency_ms: null, error: 'probe_failed'});
   expect(result.result.results.find(r => r.member_id === 'hk-01')).toMatchObject({state: 'healthy', latency_ms: 84, health_updated: true});
-  expect(result.result.results.find(r => r.member_id === 'auto')).toMatchObject({resolved_leaf_node_id: '日本 03 解鎖', state: 'healthy', latency_ms: 31});
+  expect(result.result.results.find(r => r.member_id === 'auto')).toMatchObject({resolved_leaf_node_id: '日本 11', state: 'healthy', latency_ms: 37});
   const health = preferredHealth((await api.nodes()).nodes.find(n => n.id === 'hk-01')!)!;
   expect(Date.parse(health.observed_at)).toBeGreaterThan(Date.parse(before.observed_at));
   expect(health.latency_ms).toBe(84);
@@ -485,6 +488,21 @@ it('applies a conditional patch asynchronously and revises interrupted flows', a
   const beforeProxy = counters.outbounds.find(r => r.name === 'proxy')!;
   expect(afterCounters.counter_since).toBe(counters.counter_since);
   expect(afterCounters.outbounds.find(r => r.name === 'proxy')).toEqual({...beforeProxy, active_connections: 0});
+});
+
+it('holds node counters by name across a switch', async () => {
+  const api = createMockApi();
+  const nodeRows = async () => new Map((await api.runtimeOutbounds()).outbounds.filter(r => r.kind === 'node').map(r => [r.name, r]));
+  const before = await nodeRows();
+  expect([...before.values()].some(r => r.download_bytes !== '0')).toBe(true);
+  // Each node name is one row, however many nodes carry it.
+  expect(before.size).toBe(new Set((await api.nodes({limit: 1000})).nodes.map(n => n.name)).size);
+  await api.selectGroup('proxy', {member_id: 'sg-01', network: 'both'});
+  const after = await nodeRows();
+  for (const [name, row] of before) {
+    expect(BigInt(after.get(name)!.download_bytes)).toBeGreaterThanOrEqual(BigInt(row.download_bytes));
+    expect(BigInt(after.get(name)!.total_connections)).toBeGreaterThanOrEqual(BigInt(row.total_connections));
+  }
 });
 
 it('links recorded connections while retaining a blocked flow without a connection', async () => {

@@ -7,18 +7,22 @@ import {
   MenuItem,
   MenuSection,
   MenuTrigger,
-  Popover,
+  Modal,
+  ModalOverlay,
   SubmenuTrigger,
   useLocale,
   TooltipTrigger,
   Focusable,
+  Text,
   type Key
 } from 'react-aria-components';
 import ChevronDown from './icons/ChevronDown';
-import {Tip, TextTooltip} from './Tooltip';
+import LinkOut from './icons/LinkOut';
+import {Tip, TextTooltip, useTapTip} from './Tooltip';
 import {buttonClass, useActionReason} from './Button';
 import {Check} from './Check';
-import {smallQuery, useMediaQuery, usePopoverBoundary} from './hooks';
+import {phoneQuery, smallQuery, useMediaQuery} from './hooks';
+import {Popover} from './Popover';
 import {LazySearchList, preloadSearchList} from './LazySearchList';
 import {longList} from './longList';
 import {useT, type Translator} from '../i18n';
@@ -54,8 +58,11 @@ type MenuButtonProps = {
   // How many of the menu's choices are in force, as S2 badges an ActionButton; zero shows none. The label must say
   // it too, since the badge is hidden from assistive technology.
   count?: number;
-  // Runs when the trigger is hovered or focused, ahead of a press, such as to load what the menu will need.
+  // Runs when the trigger is hovered, focused or, on touch, pressed, such as to load what the menu will need.
   onIntent?: () => void;
+  // Asked as the menu opens on a phone: whether it is a long list with search, which rises as a bottom sheet instead
+  // of hanging from its trigger.
+  sheet?: () => boolean;
 };
 export function MenuButton({
   children,
@@ -69,7 +76,8 @@ export function MenuButton({
   appearance,
   placement = 'bottom end',
   count,
-  onIntent
+  onIntent,
+  sheet
 }: MenuButtonProps) {
   const badge = count ? (
     <span className="rp-count" aria-hidden="true">
@@ -78,9 +86,13 @@ export function MenuButton({
   ) : null;
   const reason = useActionReason(isDisabled);
   const [tipOpen, setTipOpen] = useState(false);
-  const boundary = usePopoverBoundary();
+  const wrap = useRef<HTMLSpanElement>(null);
+  const tap = useTapTip(wrap, setTipOpen);
   const controlSize = useControlSize(size);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const phone = useMediaQuery(phoneQuery);
+  // Chosen as it opens and kept until it closes, so the container never changes under an open menu.
+  const [asSheet, setAsSheet] = useState(false);
   const trigger = (
     <RButton
       ref={triggerRef}
@@ -91,6 +103,7 @@ export function MenuButton({
       isDisabled={isDisabled}
       onHoverStart={onIntent}
       onFocus={onIntent}
+      onPressStart={onIntent}
     >
       {children}
       {badge}
@@ -98,7 +111,11 @@ export function MenuButton({
     </RButton>
   );
   return (
-    <MenuTrigger>
+    <MenuTrigger
+      onOpenChange={open => {
+        if (open) setAsSheet(phone && !!sheet?.());
+      }}
+    >
       {chevron && !reason ? (
         trigger
       ) : (
@@ -109,8 +126,9 @@ export function MenuButton({
               // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- a disabled menu's reason remains keyboard accessible
               tabIndex={isDisabled ? 0 : -1}
               data-passive={isDisabled ? undefined : ''}
+              ref={wrap}
               onPointerDown={event => {
-                if (isDisabled && event.pointerType === 'touch') setTipOpen(open => !open);
+                if (isDisabled && event.pointerType === 'touch') tap(!tipOpen);
               }}
             >
               {trigger}
@@ -119,9 +137,15 @@ export function MenuButton({
           <Tip triggerRef={triggerRef}>{reason?.text ?? label}</Tip>
         </TooltipTrigger>
       )}
-      <Popover className="rp-popover rp-list-popover" placement={placement} boundaryElement={boundary}>
-        {content}
-      </Popover>
+      {asSheet ? (
+        <ModalOverlay className="rp-underlay" data-sheet="" isDismissable>
+          <Modal className="rp-modal rp-menu-sheet">{content}</Modal>
+        </ModalOverlay>
+      ) : (
+        <Popover className="rp-list-popover" placement={placement}>
+          {content}
+        </Popover>
+      )}
     </MenuTrigger>
   );
 }
@@ -134,6 +158,8 @@ export type ChoiceSection = {
   items: Item[];
   value: string;
   selectionMode?: 'single' | 'none';
+  // Its rows act rather than set a choice, so Space closes the menu as Enter and a press do.
+  closeOnSelect?: boolean;
   onChange?: (key: string) => void;
 };
 // A row that opens its own menu of choices, showing the current one, after S2's ActionMenu with submenus.
@@ -146,8 +172,8 @@ type ChoiceSubmenu = {
   onAction?: (key: string) => void;
   actions?: ChoiceAction[];
 };
-// A command row closes the menu, including when interleaved with submenus.
-export type ChoiceAction = {label: string; icon?: ReactNode; onAction: () => void};
+// A command row closes the menu, including when interleaved with submenus; one with `href` opens that page instead.
+export type ChoiceAction = {label: string; icon?: ReactNode} & ({onAction: () => void; href?: never} | {href: string; onAction?: never});
 type SubmenuEntries = Array<ChoiceSubmenu | ChoiceAction>;
 
 function SectionMenu({
@@ -185,6 +211,7 @@ function SectionMenu({
           key={section.title}
           aria-label={headers && !section.hideHeader ? undefined : section.title}
           selectionMode={section.selectionMode ?? 'single'}
+          shouldCloseOnSelect={section.closeOnSelect}
           selectedKeys={[`/choice-${section.value}`]}
           onSelectionChange={section.onChange && pickMenuKey(key => section.onChange!(key.slice(8)))}
         >
@@ -194,7 +221,7 @@ function SectionMenu({
           ))}
         </MenuSection>
       ))}
-      {actions.length > 0 && <Divider orientation="horizontal" />}
+      {sections.length > 0 && actions.length > 0 && <Divider orientation="horizontal" />}
       {actions.map(action => (
         <ActionItem key={action.label} {...action} />
       ))}
@@ -216,10 +243,21 @@ export function chosen(sections: ChoiceSection[], t: Translator) {
   return '';
 }
 
-const ActionItem = ({label, icon, onAction}: ChoiceAction) => (
-  <MenuItem className="rp-item rp-subitem" textValue={label} onAction={onAction} shouldCloseOnSelect>
+export const ActionItem = ({label, icon, onAction, href}: ChoiceAction) => (
+  <MenuItem className="rp-item rp-subitem" textValue={label} onAction={onAction} href={href} shouldCloseOnSelect>
     <span className="ic">{icon}</span>
     <TextTooltip>{label}</TextTooltip>
+  </MenuItem>
+);
+
+// A menu item of its label alone. With `href` it is a link to another site, which opens in a new tab and ends in the
+// mark that says so.
+export const PlainItem = ({id, label, href}: {id: string; label: string; href?: string}) => (
+  <MenuItem id={id} className="rp-item plain" textValue={label} {...(href && {href, target: '_blank', rel: 'noreferrer'})}>
+    <span className="rp-item-text">
+      <Text slot="label">{label}</Text>
+    </span>
+    {href && <LinkOut />}
   </MenuItem>
 );
 
@@ -273,7 +311,7 @@ function SubmenuMenu({label, submenus: source, actions = []}: {label: string; su
           'sections' in submenu ? (
             <SubmenuTrigger key={submenu.label}>
               <SubmenuItem id={`/submenu-${submenu.label}`} {...submenu} />
-              <Popover className="rp-popover rp-list-popover" offset={-4} crossOffset={-9}>
+              <Popover className="rp-list-popover" placement="end top" offset={-4} crossOffset={-9}>
                 <SectionMenu {...submenu} headers={submenu.sections.length > 1} />
               </Popover>
             </SubmenuTrigger>
@@ -435,10 +473,20 @@ export function ChoiceMenu({
     : submenus
       ? Array.isArray(submenus) && submenus.some(submenu => 'sections' in submenu && !!submenu.searchLabel && longList(itemCount(submenu.sections)))
       : Array.isArray(items) && longList(items.length);
+  // Whether the menu opening now lists enough to get its search, read as it opens since a lazy list is not counted ahead.
+  const sheet = () => {
+    if (submenus)
+      return (typeof submenus === 'function' ? submenus() : submenus).some(
+        submenu => 'sections' in submenu && !!submenu.searchLabel && longList(itemCount(submenu.sections))
+      );
+    if (sections) return !!searchLabel && longList(itemCount(typeof sections === 'function' ? sections() : sections));
+    return !!searchLabel && longList((typeof items === 'function' ? items() : (items ?? [])).length);
+  };
   return (
     <MenuButton
       {...props}
       label={triggerLabel ?? props.label}
+      sheet={props.sheet ?? sheet}
       onIntent={props.onIntent ?? (searchLabel && long ? preloadSearchList : undefined)}
       content={
         submenus ? (

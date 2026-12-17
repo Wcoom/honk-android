@@ -19,7 +19,7 @@ export function createCoreUpdate(capabilities: Capabilities, faults: boolean) {
     current_revision: 'b304679',
     target: capability?.target ?? 'aarch64-unknown-linux-musl',
     asset_name: capability?.asset ?? 'honk-android-arm64',
-    executable_path: '/data/user/0/com.boxproxy.honk/files/box/bin/honk',
+    executable_path: '/data/user/0/com.boxproxy.box/files/box/bin/honk',
     can_apply: capability?.can_apply ?? true,
     cannot_apply_reason: capability?.cannot_apply_reason ?? null,
     applying: false,

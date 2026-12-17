@@ -1,12 +1,12 @@
-import {expect, expectLoadFailures, loadCatalogues, mockBackend, test} from './fixtures';
+import {expect, expectLoadFailures, loadCatalogues, mockBackend, test, grantClipboard} from './fixtures';
 import {ApiError} from '../src/api/error';
-import type {Page} from '@playwright/test';
+import type {Locator, Page} from '@playwright/test';
 import {geodataPreset} from '../src/dae/geodata';
 import {translate} from '../src/i18n';
 import type {RuntimeSettings} from '../src/api/model';
 
 test.beforeAll(loadCatalogues);
-const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate('en', key, params);
+const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate('en', key, params, undefined, undefined, 'honk');
 const full = geodataPreset('metacubex');
 const loyal = geodataPreset('loyalsoldier');
 // Serves the mock over the network and records every settings PATCH and geodata update the page sends, in order.
@@ -91,7 +91,7 @@ test('a failed update keeps the old files and shows the reason in the status row
   await expect(page.locator('.rp-toast.negative', {hasText: t('ui.backend.assetValidationFailed')})).toBeVisible();
   expect(sent).toEqual(['patch', 'update']);
   // The failure toast copies its error for a bug report, and Settings copies the same entry later.
-  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await grantClipboard(page);
   const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
   await page
     .locator('.rp-toast.negative')
@@ -291,19 +291,23 @@ test('a backend without a download route shows no route control', async ({page})
   await expect(row(page, 'settings.geodataRoute')).toHaveCount(0);
 });
 
+// The switch's input is hidden behind its painted track, which is what a person presses: a forced click on the input
+// reaches nothing in WebKit, while a click on the track toggles it as it does for a person.
+const switchTrack = (input: Locator) => input.locator('xpath=ancestor::label[1]');
+
 test('checksum verification is on by default, and turning it off saves and survives a reload', async ({page}) => {
   const {bodies} = await traffic(page);
   await page.goto('/#/settings');
   const verify = row(page, 'settings.geodataVerifyChecksum').getByRole('switch', {name: t('settings.geodataVerifyChecksum')});
   await expect(verify).toBeChecked();
   await expect(row(page, 'settings.geodataVerifyChecksum')).toContainText(t('settings.geodataVerifyChecksumHelp'));
-  await verify.click({force: true});
+  await switchTrack(verify).click();
   await expect(page.locator('.rp-toast.positive', {hasText: t('settings.geodataVerifyChecksumSaved')})).toBeVisible();
   expect(bodies).toEqual([{geodata: {verify_checksum: false}}]);
   await expect(verify).not.toBeChecked();
   await page.reload();
   await expect(verify).not.toBeChecked();
-  await verify.click({force: true});
+  await switchTrack(verify).click();
   await expect.poll(() => bodies.length).toBe(2);
   expect(bodies[1]).toEqual({geodata: {verify_checksum: true}});
   await expect(verify).toBeChecked();
@@ -331,7 +335,7 @@ test('automatic updates run daily at an hour that saves as it changes, and the s
   await pick(page, 'settings.geodataDailyHour', '05:00');
   await expect.poll(() => bodies).toEqual([{geodata: {auto_update: {cron: '0 5 * * *'}}}]);
   await expect(hour).toContainText('05:00');
-  await auto.getByRole('switch', {name: t('settings.geodataAutoUpdate')}).click({force: true});
+  await switchTrack(auto.getByRole('switch', {name: t('settings.geodataAutoUpdate')})).click();
   await expect.poll(() => bodies.length).toBe(2);
   expect(bodies[1]).toEqual({geodata: {auto_update: {enabled: false}}});
   await expect(hour).toHaveCount(0);
@@ -451,4 +455,51 @@ test('without configurable sources the Geodata card keeps its files, config note
   await expect(page.locator('.rp-toast.positive', {hasText: t('settings.geodataUpdated')})).toBeVisible();
   expect(sent).toEqual(['update']);
   await expect(page.locator('#settings-actions')).toHaveCount(0);
+});
+
+test('an update running elsewhere shows the update button pending until the backend reports it done', async ({page}) => {
+  const {handlers, api} = await traffic(page);
+  let running = true;
+  handlers['GET geodata'] = async () => ({...(await api.geodata()), updating: running});
+  await page.goto('/#/settings');
+  const update = section(page).getByRole('button', {name: t('settings.geodataUpdateNow'), exact: true});
+  await expect(update).toBeDisabled();
+  await expect(section(page)).toContainText(t('settings.geodataUpdating'));
+  running = false;
+  await expect(update).toBeEnabled({timeout: 15000});
+});
+
+test('an update that starts elsewhere while the page is open disables the update button', async ({page}) => {
+  const {handlers, api} = await traffic(page);
+  let running = false;
+  handlers['GET geodata'] = async () => ({...(await api.geodata()), updating: running});
+  await page.clock.install();
+  await page.goto('/#/settings');
+  const update = section(page).getByRole('button', {name: t('settings.geodataUpdateNow'), exact: true});
+  await expect(update).toBeEnabled();
+  running = true;
+  await page.clock.runFor(35000);
+  await expect(update).toBeDisabled();
+  await expect(section(page)).toContainText(t('settings.geodataUpdating'));
+});
+
+test('a failed geodata read stops the update polling and frees the button', async ({page}) => {
+  const {handlers, api} = await traffic(page);
+  let reads = 0;
+  let failing = false;
+  handlers['GET geodata'] = async () => {
+    reads++;
+    if (failing) throw new ApiError(400, 'invalid_request', 'Rejected');
+    return {...(await api.geodata()), updating: true};
+  };
+  await page.clock.install();
+  await page.goto('/#/settings');
+  const update = section(page).getByRole('button', {name: t('settings.geodataUpdateNow'), exact: true});
+  await expect(update).toBeDisabled();
+  failing = true;
+  await page.clock.runFor(12000);
+  await expect(update).toBeEnabled({timeout: 15000});
+  const seen = reads;
+  await page.clock.runFor(20000);
+  expect(reads).toBe(seen);
 });

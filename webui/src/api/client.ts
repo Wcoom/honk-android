@@ -3,6 +3,7 @@ import type {components, paths as StandardPaths} from './types';
 import type {ConfigPaths} from './engines/types';
 type paths = StandardPaths & ConfigPaths;
 import type {Api} from './api';
+import type {ExitIpResult} from './embedv2';
 import {
   operationDone,
   type ApiEvent,
@@ -73,6 +74,7 @@ const configurationWrites = new Set([
   'PATCH /api/v1/groups/{group_id}/config',
   'POST /api/v1/nodes',
   'DELETE /api/v1/nodes/{node_id}',
+  'DELETE /api/v1/groups/{group_id}',
   'POST /api/v1/providers',
   'DELETE /api/v1/providers/{provider_id}'
 ]);
@@ -318,11 +320,17 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
     capabilities: async signal => normalizeCapabilities(read(await client.GET('/api/v1/capabilities', {signal}))),
     runtime: async signal => read(await client.GET('/api/v1/runtime', {signal})),
     runtimeOutbounds: async signal => read(await client.GET('/api/v1/runtime/outbounds', {signal})),
+    runtimeMode: async signal => read(await client.GET('/api/v1/x-honk/runtime/mode', {signal})),
+    setRuntimeMode: async (body, signal) => read(await client.PUT('/api/v1/x-honk/runtime/mode', {body, signal})),
     trafficHistory: async (query, signal) => read(await client.GET('/api/v1/runtime/traffic/history', {params: {query}, signal})),
     memoryHistory: async (query, signal) => read(await client.GET('/api/v1/runtime/memory/history', {params: {query}, signal})),
+    usage: async (query, signal) => read(await client.GET('/api/v1/x-honk/runtime/usage', {params: {query}, signal})),
+    // The route is not in the generated paths until the embed-v2 contract lands.
+    exitIp: async (body, signal) => read(await client.POST('/api/v1/x-honk/exit-ip' as never, {body, signal} as never)) as ExitIpResult,
     datapath: async (detail, signal) => read(await client.GET('/api/v1/datapath', {params: {query: {detail}}, signal})),
     runtimeMemory: async signal => read(await client.GET('/api/v1/runtime/memory', {signal})),
     nodes: async (query, signal) => read(await client.GET('/api/v1/nodes', {params: {query}, signal})),
+    node: async (id, signal) => read(await client.GET('/api/v1/nodes/{node_id}', {params: {path: {node_id: id}}, signal})),
     groups: async signal => read(await client.GET('/api/v1/groups', {signal})),
     group: async (id, signal) => read(await client.GET('/api/v1/groups/{group_id}', {params: {path: {group_id: id}}, signal})),
     selectGroup: async (groupId, body, signal) =>
@@ -362,12 +370,13 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
     runtimeSettings: async signal => read(await client.GET('/api/v1/runtime/settings', {signal})),
     providers: async (query, signal) => read(await client.GET('/api/v1/providers', {params: {query}, signal})),
     refreshProvider: async (id, signal) => accepted(await starts.POST('/api/v1/providers/{provider_id}/refresh', {params: {path: {provider_id: id}}, signal})),
-    // Node and provider writes may answer 202 with an operation, yet the contract keeps them out of Idempotency-Key
+    // Node, group and provider writes may answer 202 with an operation, yet the contract keeps them out of Idempotency-Key
     // replay, so they go through the plain client.
     createProvider: async (body, signal) => resultOrAccepted(await client.POST('/api/v1/providers', {body, signal})),
     deleteProvider: async (id, signal) => resultOrAccepted(await client.DELETE('/api/v1/providers/{provider_id}', {params: {path: {provider_id: id}}, signal})),
     createNode: async (body, signal) => resultOrAccepted(await client.POST('/api/v1/nodes', {body, signal})),
     deleteNode: async (id, signal) => resultOrAccepted(await client.DELETE('/api/v1/nodes/{node_id}', {params: {path: {node_id: id}}, signal})),
+    deleteGroup: async (id, signal) => resultOrAccepted(await client.DELETE('/api/v1/groups/{group_id}', {params: {path: {group_id: id}}, signal})),
     geodata: async signal => read(await client.GET('/api/v1/geodata', {signal})),
     rules: async signal => read(await client.GET('/api/v1/rules', {signal})),
     dnsRules: async signal => read(await client.GET('/api/v1/dns/rules', {signal})),
@@ -382,6 +391,9 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
     },
     importConfig: async (config, replace, signal) => accepted(await writesConfig(starts.POST(config.paths.import, {signal, body: {replace}}))),
     configRevisions: async (config, signal) => read(await client.GET(config.paths.revisions, {signal})),
+    configRevision: async (config, revision, signal) => read(await client.GET(config.paths.revision, {params: {path: {revision}}, signal})),
+    renameConfigRevision: async (config, revision, name, signal) =>
+      read(await client.PATCH(config.paths.revision, {params: {path: {revision}}, body: {name}, signal})),
     activateConfigRevision: async (config, revision, signal) =>
       accepted(await writesConfig(starts.POST(config.paths.activate, {signal, params: {path: {revision}}}))),
     coreUpdateStatus: async (refresh = false, signal) => {

@@ -47,6 +47,11 @@ const activity = lazyPage(withCatalogue('activity', () => import('./widgets/Dash
 export const preloadActivity = () => void activity.preload().catch(() => undefined);
 if (holdsCredential()) preloadActivity();
 
+// The form the demo's sign-in page connects to a visitor's own backend with.
+export const BackendConnect = preloadable<object>(
+  withCatalogue('rest', () => import('../features/settings/BackendConnect').then(m => ({default: m.BackendConnect})))
+).Component;
+
 type Feature = {
   id: string;
   path: RoutePath;
@@ -72,9 +77,9 @@ const definitions = {
     shortcut: 'a',
     nav: {titleKey: 'nav.activity', Icon: SpeedFast},
     ...activity,
-    // The default layout's cards in their cells; the page draws the saved layout's own (DashboardSkeleton) once its code is in.
+    // The default preset's cards in their cells; the page draws the saved layout's own (DashboardSkeleton) once its code is in.
     early: true,
-    skeleton: [{sections: defaultDashboard}],
+    skeleton: [{dashboard: defaultDashboard}],
     requires: {}
   },
   overview: {
@@ -167,7 +172,7 @@ const definitions = {
     requires: {resources: ['events']}
   },
   logs: {
-    skeleton: [{column: [{toolbar: 3, height: [32, 84]}, {line: 'caption'}]}, {column: [{facts: 2, caption: true}, {cards: [[235, 251]]}]}, {table: 10}],
+    skeleton: [{column: [{toolbar: 3, height: [32, 84]}, {line: 'caption'}]}, {column: [{facts: 2, caption: true}, {cards: [[235, 271]]}]}, {table: 10}],
     shortcut: 'l',
     nav: {titleKey: 'nav.logs', hintKey: 'hint.logs', Icon: TextAlignLeft},
     ...lazyPage(withCatalogue('rest', () => import('../features/logs/Logs').then(m => ({default: m.Logs})))),

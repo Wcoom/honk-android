@@ -9,12 +9,13 @@ import {groupConflict, useGroupControl} from '../../store';
 import type {GroupSummary, HealthObservation, Node, Provider} from '../../api/model';
 import type {MainSourceEdit} from '../../store/mainSource';
 import {memberHealth} from './health';
-import {actionErrorText, groupActionsReason, memberViews, policyCardView, selectionSummary, probeSummary, untestedHelp} from './view';
+import {probeSwitch} from './runtimeFacts';
+import {actionErrorText, groupActionsReason, groupReferenceLines, memberViews, policyCardView, selectionSummary, probeSummary, untestedHelp} from './view';
 import {useGroupDialog, type PolicyDeclaration} from './group/useGroupDialog';
 import {routeValue, type OutboundCatalogue} from '../shared/groupText';
 import {useCheckEdit} from './useCheckEdit';
-import {toast} from '../../ui/ui';
-import {failureNotice, requestIdOf} from '../../api/error';
+import {toast, type Problem} from '../../ui/ui';
+import {errorText, failureNotice, requestIdOf} from '../../api/error';
 import {foldFamilies, measured} from '../../api/selectors';
 import {selectMember} from '../shared/selectMember';
 import {featureLink} from '../shared/limitHint';
@@ -22,6 +23,8 @@ import {readFold, saveFold} from './folds';
 export type PolicyGroupInput = {
   nodes?: Node[];
   providers?: Provider[];
+  // Every group the page lists, for the names a refused delete gives by id.
+  groups?: ReadonlyArray<{id: string; name: string}>;
   // The subscription each node comes from, by node id.
   memberSources?: ReadonlyMap<string, string>;
   editRequested?: boolean;
@@ -54,6 +57,8 @@ export function usePolicyGroup(input: PolicyGroupInput) {
   const t = useT();
   const lang = useLang();
   const [probeOptionsOpen, setProbeOptionsOpen] = useState(false);
+  const [removeOpen, setRemoveOpen] = useState(false);
+  const [removeProblem, setRemoveProblem] = useState<Problem | null>(null);
   const control = useGroupControl(id, refreshGroups, refreshNodes, paused && !focused, {nodes: input.nodes});
   // A language switch does not repeat the toast. The notice decides its kind, so an unknown outcome stays neutral; the
   // group's own summary already carries the error and adds no detail.
@@ -76,7 +81,7 @@ export function usePolicyGroup(input: PolicyGroupInput) {
   }, [behind, selection, refetch]);
   const {memberSources} = input;
   const members = useMemo(() => memberViews(memberHealth(g, health), t, memberSources), [g, health, t, memberSources]);
-  const card = g ? policyCardView(g, members, control.network, t, outbounds) : null;
+  const card = g ? policyCardView(g, members, control.network, t, outbounds, control.engineId) : null;
   // The fold the reader left the group in. Pinning opens members once and each new visit from a link opens them again,
   // neither of which is remembered.
   const automatic = input.kind === 'auto';
@@ -144,8 +149,12 @@ export function usePolicyGroup(input: PolicyGroupInput) {
   const conflict = groupConflict(control.actionError);
   const check = useCheckEdit(g, control.patchConfig, !!control.busy, conflict);
   const memberName = (id: string) => members.find(member => member.id === id)?.name ?? id;
-  const probe = (options?: ProbeOptions) =>
+  // What the last speed test switched, kept on the card until the next one.
+  const [switched, setSwitched] = useState<string[] | null>(null);
+  const probe = (options?: ProbeOptions) => {
+    setSwitched(null);
     void control.probe(options).then(result => {
+      if (result) setSwitched(probeSwitch(result.batches, memberName, t));
       if (result && g) {
         toast(
           probeLevel(foldFamilies(result.results.filter(measured))),
@@ -153,6 +162,7 @@ export function usePolicyGroup(input: PolicyGroupInput) {
         );
       }
     });
+  };
   const release = () =>
     void control.clearOverride(card?.automatic && !expanded ? 'both' : control.network).then(result => {
       if (!result || !g) return;
@@ -175,6 +185,36 @@ export function usePolicyGroup(input: PolicyGroupInput) {
       if (saved && g) toast('positive', t('policy.updated', {name: g.name}));
     });
   };
+  // The confirmation stays open with the backend's refusal (a rule or group still names it, or its file is read-only),
+  // listing what still names the group; once the delete goes through, the lists drop the card and the toast names it.
+  const remove = {
+    available: control.canDelete,
+    open: removeOpen,
+    pending: control.removing,
+    problem: removeProblem,
+    show: () => {
+      setRemoveProblem(null);
+      setRemoveOpen(true);
+    },
+    cancel: () => {
+      control.cancelRemove();
+      setRemoveOpen(false);
+    },
+    confirm: () =>
+      void control.remove().then(
+        done => {
+          if (!done) return;
+          setRemoveOpen(false);
+          toast('positive', t('policy.deleted', {name: g?.name ?? input.name}));
+        },
+        (error: unknown) =>
+          setRemoveProblem(prev => ({
+            id: (prev?.id ?? 0) + 1,
+            text: errorText(error, t),
+            lines: groupReferenceLines(error, input.groups ?? [], input.providers ?? [], t)
+          }))
+      )
+  };
   const select =
     card && (card.selectable || card.overridable)
       ? (memberId: string) => selectMember(control.select, memberId, card.selected, g?.name, memberName, t)
@@ -182,6 +222,8 @@ export function usePolicyGroup(input: PolicyGroupInput) {
   return {
     includes,
     card,
+    group: g,
+    switched,
     summary: g
       ? selectionSummary(g, members, t, id => {
           const index = members.findIndex(member => member.id === id);
@@ -211,14 +253,15 @@ export function usePolicyGroup(input: PolicyGroupInput) {
           fields: exit ? [...card.fields, {label: t('groups.exit.label'), value: exit, nodeName: true}] : card.fields,
           heading: edit.editing ? t('policy.liveConfig') : null,
           reason: edit.editing ? null : (edit.tip ?? null),
-          interrupt: card.interruptable
-            ? {
-                selected: edit.editing ? edit.interrupt === true : card.interrupt,
-                unset: edit.editing ? edit.interrupt === null : card.interruptUnset,
-                isDisabled: !!control.busy || edit.busy,
-                change: interrupt
-              }
-            : null
+          interrupt:
+            card.interruptable && (!edit.editing || edit.interrupt !== undefined)
+              ? {
+                  selected: edit.editing ? edit.interrupt === true : card.interrupt,
+                  unset: edit.editing ? edit.interrupt === null : card.interruptUnset,
+                  isDisabled: !!control.busy || edit.busy,
+                  change: interrupt
+                }
+              : null
         }
       : null,
     // Why the group's actions are locked, which the card gives as the lock beside its name.
@@ -249,6 +292,7 @@ export function usePolicyGroup(input: PolicyGroupInput) {
       : null,
     release,
     releasing: control.busy === 'selection',
+    remove,
     interrupt,
     select,
     network: control.network,

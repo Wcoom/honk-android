@@ -17,7 +17,7 @@
   --rp-toast-peek: -10px;
   position: fixed;
   inset-inline: 0;
-  bottom: calc(16px + var(--rp-dock));
+  bottom: max(16px + var(--rp-dock), var(--rp-toast-clear, 0px));
   margin-inline: auto;
   width: fit-content;
   max-height: 100%;
@@ -30,7 +30,7 @@
 .rp-toasts[data-placement='top'] {
   --rp-toast-from: 0 calc(-100% - 12px);
   --rp-toast-peek: 10px;
-  top: calc(16px + var(--rp-topbar));
+  top: max(16px + var(--rp-topbar), var(--rp-toast-clear, 0px));
   bottom: auto;
   flex-direction: column;
 }
@@ -255,4 +255,40 @@
     min-width: min(336px, 100vw - 24px);
     max-width: calc(100vw - 24px);
   }
+}
+
+/* The session's notifications in the backend popover: a tone light, the words with their detail and time under them,
+   and a failure's copy button at the end. The list scrolls past a few rows so the popover's actions stay in view. */
+.rp-notice-log {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rp-space-1);
+  margin-block-start: var(--rp-space-2);
+}
+.rp-notice-log > h3,
+.rp-notice-log > p {
+  margin: 0;
+}
+.rp-notice-list {
+  max-height: calc(6 * var(--rp-control-lg));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden auto;
+}
+.rp-notice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--rp-space-2);
+  padding-block: var(--rp-space-1);
+}
+.rp-notice > .rp-light {
+  height: var(--rp-line-body);
+}
+.rp-notice > .msg {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }

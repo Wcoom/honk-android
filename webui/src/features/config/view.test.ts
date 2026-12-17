@@ -11,13 +11,13 @@ import {
   validateReason,
   sourceView,
   readOnlyBadge,
-  diagnosticRows,
   diagnosticSummary,
   filterDiagnostics,
   diagnosticsOpen,
   sectionSummaries,
   sourceMarks
 } from './view';
+import {diagnosticRows} from '../shared/diagnosticRows';
 import type {ConfigSource} from '../../api/model';
 import {validationSources} from '../../dae/sources';
 import {diagnose} from '../../../mock/config';
@@ -35,6 +35,7 @@ it('counts a source in lines and bytes and leaves its load time to the tooltip',
     id: 's',
     path: 'a.dae',
     kind: 'main',
+    parent_source_id: null,
     content: 'a\nb',
     content_sha256: '0'.repeat(64),
     bytes: 102,
@@ -189,6 +190,7 @@ function source(content: string, id = 'main'): ConfigSource {
   return {
     id,
     kind: id === 'main' ? 'main' : 'include',
+    parent_source_id: id === 'main' ? null : 'main',
     path: id === 'main' ? '/etc/honk/config.dae' : '/etc/honk/rules.dae',
     content,
     writable: true,

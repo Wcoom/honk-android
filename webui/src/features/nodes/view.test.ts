@@ -2,6 +2,7 @@ import {describe, expect, it} from 'vitest';
 import type {ConfigSource, Node, Provider} from '../../api/model';
 import {readSubscriptionEntries} from '../../dae/subscriptions';
 import {
+  nodeTraffic,
   chainEditState,
   chainHopChoices,
   chainHopsView,
@@ -42,6 +43,8 @@ const provider = (id: string, overrides: Partial<Provider> = {}): Provider => ({
   name: `opaque-${id}`,
   kind: 'subscription',
   url_redacted: null,
+  format: null,
+  user_agent: null,
   node_count: 0,
   updated_at: null,
   expires_at: null,
@@ -54,6 +57,10 @@ const node = (name: string, overrides: Partial<Node> = {}): Node => ({
   id: name,
   name,
   protocol: 'vless',
+  server: `${name}.example.net`,
+  port: 443,
+  tls: true,
+  hops: null,
   subscription_tag: null,
   provider_id: null,
   group_ids: [],
@@ -303,6 +310,14 @@ it.each([
   ['two kinds', [probe({}), probe({transport: 'udp', measurement: 'quic_handshake'})], true]
 ] as const)('shows the probe-kinds section for %s', (_, health, visible) => {
   expect(nodeRowView(node('a', {health: [...health]}), new Map(), 'en', t).showProbeKinds).toBe(visible);
+});
+
+it.each([
+  ['only a UDP probe', [probe({transport: 'udp', measurement: 'quic_handshake', observed_at: '2026-12-02T00:00:00Z'})], '2026-12-02T00:00:00Z'],
+  ['only a DNS probe', [probe({purpose: 'dns', measurement: 'dns_round_trip', observed_at: '2026-12-03T00:00:00Z'})], '2026-12-03T00:00:00Z'],
+  ['no probe', [], null]
+] as const)('dates the test of a node with %s', (_, health, testedAt) => {
+  expect(nodeRowView(node('a', {health: [...health]}), new Map(), 'en', t).testedAt).toBe(testedAt);
 });
 
 it.each([
@@ -866,4 +881,25 @@ describe('proxy chains', () => {
     ]);
     expect(choices[2].desc).toBe('trojan (TCP)');
   });
+});
+
+it('reads each node counters by its name, and none for a name two nodes share', () => {
+  const node = (id: string, name: string) => ({id, name}) as Node;
+  const row = (name: string, download: string) => ({
+    name,
+    kind: 'node' as const,
+    active_connections: 0,
+    total_connections: '1',
+    upload_bytes: '0',
+    download_bytes: download,
+    errors: '0'
+  });
+  const snapshot = {observed_at: '', counter_since: '', outbounds: [row('HK 01', '5'), row('JP 01', '7')]};
+  const traffic = nodeTraffic([node('a', 'HK 01'), node('b', 'HK 01'), node('c', 'JP 01'), node('d', 'SG 01')], snapshot);
+  expect([...traffic].map(([id, counters]) => [id, counters?.download_bytes ?? null])).toEqual([
+    ['a', null],
+    ['b', null],
+    ['c', '7'],
+    ['d', null]
+  ]);
 });

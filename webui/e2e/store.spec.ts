@@ -79,6 +79,14 @@ for (const [route, path, most] of [
     const count = () => requests.filter(request => new URL(request.url()).pathname === `/api/v1/${path}`).length;
     await page.clock.install();
     await page.goto(`/#/${route}`);
+    // The connections feed the ranking card, which reads only once it is scrolled to.
+    if (path === 'connections') {
+      // The startup frame draws the page's skeleton, ranking card included, in a shell the signed-in frame replaces; the
+      // navigation is the signed-in frame's.
+      await expect(page.locator('nav.rp-side')).toBeVisible();
+      await expect(page.locator('[data-instance=ranking]')).toBeAttached();
+      await page.locator('[data-instance=ranking]').scrollIntoViewIfNeeded();
+    }
     await expect.poll(count).toBe(1);
     for (let i = 0; i < 12; i++) {
       await page.clock.fastForward(5000);

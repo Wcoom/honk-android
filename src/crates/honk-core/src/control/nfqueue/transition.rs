@@ -30,8 +30,11 @@ impl PendingUdpVerdicts {
     ) -> Result<(), PendingUdpDecisionError> {
         let final_mark = direct_rule_mark | CLASSIFIED_MARK;
         loop {
-            if matches!(&*cell.state.lock(), CellState::Pending { started_at, .. } if started_at.elapsed() >= HARD_HOLD_TIMEOUT)
-            {
+            if matches!(
+                &*cell.state.lock(),
+                CellState::Pending { started_at, armed_at, .. }
+                    if armed_at.unwrap_or(*started_at).elapsed() >= HARD_HOLD_TIMEOUT
+            ) {
                 self.fail_armed(cell, identity);
                 return Err(PendingUdpDecisionError::ArmedInProgress);
             }
@@ -59,6 +62,7 @@ impl PendingUdpVerdicts {
             let CellState::Pending {
                 armed: true,
                 started_at,
+                armed_at,
                 verdicts,
                 ..
             } = &mut *state
@@ -68,7 +72,7 @@ impl PendingUdpVerdicts {
                     "armed correlator changed phase before backend activation".into(),
                 ));
             };
-            if started_at.elapsed() >= HARD_HOLD_TIMEOUT {
+            if armed_at.unwrap_or(*started_at).elapsed() >= HARD_HOLD_TIMEOUT {
                 drop(state);
                 drop(backend);
                 self.fail_armed(cell, identity);
@@ -80,7 +84,7 @@ impl PendingUdpVerdicts {
                 continue;
             }
             let result = blocking_section(|| {
-                backend.commit_udp_decision(
+                backend.tc_mut()?.commit_udp_decision(
                     &identity.tuples(),
                     identity.owner.token,
                     UdpDecisionTransition::ActivateDirect(direct_rule_mark),
@@ -199,6 +203,7 @@ impl PendingUdpVerdicts {
         cell.changed.notify_waiters();
         self.drop_many(verdicts, DropOutcome::Cancel);
         self.endpoints.retire_staged_identity(
+            identity.scope,
             identity.client(),
             identity.destination(),
             identity.owner.token,
@@ -237,12 +242,15 @@ impl PendingUdpVerdicts {
                 let CellState::Pending {
                     armed: true,
                     started_at,
+                    armed_at,
                     ..
                 } = &*state
                 else {
                     return Ok(());
                 };
-                *started_at + HARD_HOLD_TIMEOUT
+                armed_at.map_or(*started_at + HARD_HOLD_TIMEOUT, |armed_at| {
+                    armed_at + HARD_HOLD_TIMEOUT + Duration::from_millis(250)
+                })
             };
             if tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), changed)
                 .await
@@ -274,6 +282,7 @@ impl PendingUdpVerdicts {
         cell.changed.notify_waiters();
         self.drop_many(verdicts, DropOutcome::Cancel);
         self.endpoints.retire_staged_identity(
+            identity.scope,
             identity.client(),
             identity.destination(),
             identity.owner.token,

@@ -101,6 +101,11 @@ const hitsColumn = (t: Translator): TableColumn<Row> => ({
   drop: 1,
   render: row => row.hits
 });
+// The bytes each routing rule carried, from the rule list itself; they drop before the hits do.
+const trafficColumns = (t: Translator): TableColumn<Row>[] => [
+  {id: 'upload', label: t('ui.upload'), minWidth: 96, grow: 0, drop: 0.5, render: row => row.traffic?.upload ?? '—'},
+  {id: 'download', label: t('ui.download'), minWidth: 96, grow: 0, drop: 0.5, render: row => row.traffic?.download ?? '—'}
+];
 // One rule list with its add and remove dialogs; the routing list and each DNS list render through it.
 export function RuleDictionary({view, viewSwitch}: {view: DictionaryModel; viewSwitch?: ReactNode}) {
   const t = useT();
@@ -145,7 +150,7 @@ export function RuleDictionary({view, viewSwitch}: {view: DictionaryModel; viewS
         )
       },
       {id: 'source', label: t('rule.where'), minWidth: 116, grow: 0, drop: 2, render: row => row.position},
-      ...(hits ? [hitsColumn(t)] : []),
+      ...(hits ? [hitsColumn(t), ...trafficColumns(t)] : []),
       {
         id: 'actions',
         actions: true,
@@ -201,6 +206,23 @@ export function RuleDictionary({view, viewSwitch}: {view: DictionaryModel; viewS
       }
     ],
     [t, canWrite, editable, busy, target, hits]
+  );
+  // The row's menu offers the actions its buttons do, for that row.
+  const rowMenu = useMemo(
+    () => ({
+      label: t('ui.actions'),
+      actions: (id: string) => {
+        const row = latest.current.table.rows.find(row => row.id === id);
+        if (!row) return [];
+        const view = latest.current;
+        return [
+          ...(editable && !row.modeManaged && !busy && row.editReason === null ? [{label: t('rule.edit'), onAction: () => view.openEdit?.(row.id)}] : []),
+          ...(row.sourceQuery ? [{label: t('rule.openSource'), onAction: () => view.openSource(row.sourceQuery!)}] : []),
+          ...(canWrite && !row.modeManaged && row.removable && !busy ? [{label: t('rule.remove'), onAction: () => view.openRemove(row.id)}] : [])
+        ];
+      }
+    }),
+    [t, canWrite, editable, busy]
   );
   return (
     <div className="rp-col">
@@ -270,6 +292,7 @@ export function RuleDictionary({view, viewSwitch}: {view: DictionaryModel; viewS
         fit
         empty={view.copy.empty}
         cols={columns}
+        rowMenu={rowMenu}
       />
       <RuleDialogs view={view} />
     </div>

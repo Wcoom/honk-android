@@ -158,24 +158,11 @@ async fn test_state_with_update_config(
 
     let router = crate::routing::Router::from_config(&cfg.routing).unwrap();
     let proxy_registry = Arc::new(crate::proxy::ProxyRegistry::default());
-    let dns_router = Arc::new(crate::dns::routing::DnsRouter::new(&cfg.dns.routing).unwrap());
-    let dns_upstream_pool = Arc::new(
-        crate::dns::upstream_pool::UpstreamPool::new(&cfg.dns.upstream, Arc::clone(&dns_router))
-            .unwrap(),
-    );
-    let dns_cache = Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(64)));
-    let dns_forwarder = Arc::new(crate::dns::forwarder::DnsForwarder::new(
-        dns_upstream_pool.clone(),
-        dns_cache,
-        dns_router,
-    ));
-    let mut control = ControlPlane::new_with_upstream_pool(
+    let mut control = ControlPlane::new(
         cfg,
         Box::new(MockEbpfBackend::new()),
         router,
         proxy_registry,
-        dns_forwarder,
-        dns_upstream_pool,
     )
     .unwrap();
     let state = Arc::new(

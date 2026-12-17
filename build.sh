@@ -3,9 +3,9 @@
 #
 # 依赖（均为本机已装）：
 #   - rustup 工具链 1.100.0 + target aarch64-unknown-linux-musl
+#   - rustup eBPF 工具链 nightly-2026-10-20 + rust-src + bpf-linker（用于 ci/ebpf-objects.sh 构建 honk-ebpf / honk-host / honk-tun）
 #   - zig（充当 musl 交叉 C/C++ 编译器，见 toolchain/）
 #   - cmake（boring-sys 用）
-#   - 预编译的 eBPF 对象（从官方 aarch64 release 提取，见 extract-ebpf.sh）
 set -e
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/src"
@@ -37,6 +37,15 @@ export BINDGEN_EXTRA_CLANG_ARGS="$MUSL_INC"
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$ROOT=/src"
 
 cd "$SRC"
+# 先校验/构建多对象 eBPF 产物（honk-ebpf / honk-host / honk-tun + .receipt），
+# 避免交叉编译环境变量干扰 nightly BPF 构建。
+if [ -x "$SRC/ci/ebpf-objects.sh" ] || [ -f "$SRC/ci/ebpf-objects.sh" ]; then
+    if ! sh "$SRC/ci/ebpf-objects.sh" verify legacy-tc >/dev/null 2>&1; then
+        echo "[build.sh] 构建 eBPF 对象（honk-ebpf / honk-host / honk-tun）..."
+        sh "$SRC/ci/ebpf-objects.sh" build legacy-tc
+    fi
+fi
+
 # 本机 12 核 / 14 GiB，尽量占满并行
 # feature 组合照抄官方 release.yml：
 #   full 变体 = clash-api,native-ui，再拼 ebpf,rprx，静态目标加 jemalloc

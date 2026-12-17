@@ -30,9 +30,6 @@ pub(crate) async fn start_interfaces(
     wan: &[String],
     degradations: &Degradations,
     read_topology: impl Fn(bool) -> anyhow::Result<Topology>,
-    // [honk-android] host_tproxy：不加载任何 TC 程序（6.6 verifier 过不了），
-    // 由外部 iptables 规则接管选包。
-    host_tproxy: bool,
 ) -> anyhow::Result<(RealEbpfBackend, InterfaceHandoff)> {
     let subscription = super::iface_watch::subscribe(degradations);
     let mut state = InterfaceState::default();
@@ -40,23 +37,15 @@ pub(crate) async fn start_interfaces(
         error.context("read the network topology for the configured interfaces")
     })?;
     let mut plan = interface::plan(lan, wan, &topology);
-    if host_tproxy {
-        // 不做接口挂载：plan 清空，后续 bind_interfaces 自然无操作。
-        plan.bindings.clear();
-    }
     write_sysctls(&mut state, &plan, &topology);
-    let programs: &[crate::ebpf::interface::TcProgram] = if host_tproxy {
-        &[]
-    } else {
-        &interface::initial_programs(&plan, !lan.is_empty())
-    };
+    let programs = interface::initial_programs(&plan, !lan.is_empty());
     let mut backend = RealEbpfBackend::load(
         obj,
         pin_root,
         tproxy_port,
         dae0,
         interface::local_ip(&plan),
-        programs,
+        &programs,
     )
     .await?;
 

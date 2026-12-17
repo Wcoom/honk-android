@@ -5,56 +5,8 @@ import {scanConfig, unquote, type TextBlock, type TextToken} from './text';
 export type OutboundMode = {mode: 'rule'} | {mode: 'direct'} | {mode: 'global'; target: string};
 
 const MODE_MARK = '# doona: outbound mode';
-
-function routingFallbackLine(text: string, block: TextBlock, tokens: TextToken[]) {
-  const inside = tokens.filter(token => token.from > block.open && token.to < block.close && token.depth === 1 && token.kind !== 'comment');
-  for (let i = 0; i < inside.length; i++) {
-    const token = inside[i];
-    if (i > 0 && inside[i - 1].line === token.line) continue;
-    const lineTokens = inside.filter(item => item.line === token.line);
-    const key = text.slice(token.from, token.to);
-    if ((key !== 'fallback' && key !== 'default') || lineTokens.length < 3 || text.slice(lineTokens[1].from, lineTokens[1].to) !== ':') continue;
-    const valueFrom = lineTokens[2].from;
-    const valueTo = lineTokens.at(-1)!.to;
-    const raw = text.slice(valueFrom, valueTo).replace(/\(must\)\s*$/, '').trim();
-    return {
-      valueFrom,
-      valueTo,
-      target: raw ? unquote(raw) : ''
-    };
-  }
-  return null;
-}
-
-/**
- * Reads the top-level `routing` fallback target name when it names a policy group or node (not `direct` or `block`).
- */
-export function readRuleFallback(text: string): string {
-  const {blocks, tokens} = scanConfig(text);
-  const block = blocks.filter(item => item.name === 'routing').at(-1);
-  if (!block) return '';
-  const line = routingFallbackLine(text, block, tokens);
-  if (!line || !line.target || line.target === 'direct' || line.target === 'block') return '';
-  return line.target;
-}
-
-/**
- * Rewrites the top-level `routing` fallback target in place, or adds `fallback: <target>` at the end of `routing`.
- */
-export function writeRuleFallback(text: string, target: string): string {
-  const {blocks, tokens} = scanConfig(text);
-  const block = blocks.filter(item => item.name === 'routing').at(-1);
-  if (!block) throw new LocalError('act.modeNoRouting');
-  const line = routingFallbackLine(text, block, tokens);
-  if (line) {
-    return text.slice(0, line.valueFrom) + target + text.slice(line.valueTo);
-  }
-  const body = text.slice(block.open + 1, block.close);
-  const indent = body.match(/\n([ \t]+)\S/)?.[1] ?? '    ';
-  const beforeClose = text.lastIndexOf('\n', block.close - 1) + 1;
-  const at = /^[ \t]*$/.test(text.slice(beforeClose, block.close)) ? beforeClose : block.close;
-  return text.slice(0, at) + (text[at - 1] === '\n' ? '' : '\n') + `${indent}fallback: ${target}\n` + text.slice(at);
-}
+// LAN and multicast destinations stay with the authored rules, as the preset promises.
+const MODE_MATCH = "l4proto(tcp, udp) && !dip(geoip:private) && !dip(224.0.0.0/3, 'ff00::/8')";
 // The marker alone identifies the line, so a hand-edited condition or spacing still reads and is still removed.
 function modeRanges(text: string, blocks: TextBlock[], tokens: TextToken[]) {
   return tokens
@@ -81,11 +33,12 @@ export function readMode(text: string): OutboundMode {
   return found ? (found.target === 'direct' ? {mode: 'direct'} : {mode: 'global', target: found.target}) : {mode: 'rule'};
 }
 
-export function writeMode(text: string, next: OutboundMode): string {
+export function writeMode(text: string, next: OutboundMode, extendedMust = false): string {
   const scanned = scanConfig(text);
   for (const range of modeRanges(text, scanned.blocks, scanned.tokens).reverse()) text = text.slice(0, range.from) + text.slice(range.to);
   if (next.mode === 'rule') return text;
   const {blocks, tokens} = scanConfig(text);
+  const ruleTokens = extendedMust ? tokens.filter(token => token.kind !== 'comment') : tokens;
   const block = blocks.find(block => block.name === 'routing');
   if (!block) throw new LocalError('act.modeNoRouting');
   const body = text.slice(block.open + 1, block.close);
@@ -99,33 +52,37 @@ export function writeMode(text: string, next: OutboundMode): string {
     return text.slice(text.lastIndexOf('\n', at - 1) + 1, end === -1 ? undefined : end).trim();
   };
   // Mandatory rules must form a prefix or the catch-all cannot preserve their precedence.
-  for (let i = 0; i < tokens.length; i++) {
-    const arrow = tokens[i];
+  for (let i = 0; i < ruleTokens.length; i++) {
+    const arrow = ruleTokens[i];
     if (arrow.from <= block.open || arrow.to > block.close || arrow.depth !== 1 || arrow.parens !== 0 || text.slice(arrow.from, arrow.to) !== '->') continue;
-    const target = tokens[i + 1],
-      open = tokens[i + 2],
-      modifier = tokens[i + 3],
-      close = tokens[i + 4];
-    const mandatory =
-      target &&
-      open &&
-      modifier &&
-      close &&
-      text.slice(open.from, open.to) === '(' &&
-      text.slice(modifier.from, modifier.to) === 'must' &&
-      text.slice(close.from, close.to) === ')';
+    const raw = (index: number) => (ruleTokens[index] ? text.slice(ruleTokens[index].from, ruleTokens[index].to) : '');
+    let tail = i + 1;
+    let mandatory = extendedMust && raw(tail).startsWith('must_');
+    if (raw(i + 2) === '(') {
+      if (extendedMust) {
+        // dae accepts must as a bare argument alongside a mark, and must_<outbound> as a shorthand.
+        for (tail = i + 3; tail < ruleTokens.length && ruleTokens[tail].parens > 0; tail++) {
+          if (['(', ','].includes(raw(tail - 1)) && unquote(raw(tail)) === 'must' && [',', ')'].includes(raw(tail + 1))) mandatory = true;
+          if (raw(tail) === ')') break;
+        }
+      } else if (raw(i + 3) === 'must' && raw(i + 4) === ')') {
+        mandatory = true;
+        tail = i + 4;
+      }
+    }
     if (!mandatory) {
       ordinary ??= lineOf(arrow.from);
       continue;
     }
     if (ordinary !== null) throw new LocalError('act.modeInterleaved', ordinary);
-    const end = text.indexOf('\n', close.to);
-    at = end !== -1 && end < block.close ? end + 1 : close.to;
-    const following = tokens[i + 5];
+    const endOfTarget = ruleTokens[tail].to;
+    const end = text.indexOf('\n', endOfTarget);
+    at = end !== -1 && end < block.close ? end + 1 : endOfTarget;
+    const following = ruleTokens[tail + 1];
     if (following && following.from < at && following.kind !== 'comment') throw new LocalError('act.modeInterleaved', lineOf(following.from));
   }
   const outbound = next.mode === 'direct' ? 'direct' : next.target;
-  return text.slice(0, at) + (text[at - 1] === '\n' ? '' : '\n') + `${indent}l4proto(tcp, udp) -> ${outbound} ${MODE_MARK}\n` + text.slice(at);
+  return text.slice(0, at) + (text[at - 1] === '\n' ? '' : '\n') + `${indent}${MODE_MATCH} -> ${outbound} ${MODE_MARK}\n` + text.slice(at);
 }
 
 export const sameMode = (a: OutboundMode, b: OutboundMode) => a.mode === b.mode && (a.mode !== 'global' || b.mode !== 'global' || a.target === b.target);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# deploy_honk_android.sh - Idempotent deployment helper for honk-core + BoxProxy Honk on Android (via ADB + su).
-# Operates strictly under /data/user/0/<pkg>/files/box (default com.boxproxy.honk, coexisting with com.boxproxy.box); never touches system/boot partitions.
+# deploy_honk_android.sh - Idempotent deployment helper for honk-core + official BoxProxy on Android (via ADB + su).
+# Operates strictly under /data/user/0/<pkg>/files/box (default com.boxproxy.box); never touches system/boot partitions.
 set -euo pipefail
 
 HONK_BIN=""
@@ -12,7 +12,7 @@ CONFIGURE_DB=0
 START_SERVICE=0
 BOOT_AUTOSTART=0
 SERIAL=""
-PKG="com.boxproxy.honk"
+PKG="com.boxproxy.box"
 
 usage() {
   cat <<'EOF'
@@ -20,13 +20,13 @@ Usage: deploy_honk_android.sh [options]
 
 Options:
   --honk <path>        Path to honk-android-arm64 binary (required unless already deployed)
-  --boxctl <path>      Optional path to boxctl-android-arm64 binary
+  --boxctl <path>      Optional override path for boxctl (usually omitted; official BoxProxy bundles native honk boxctl)
   --config <path>      Optional path to config.dae
   --geoip <path>       Optional path to geoip.dat
   --geosite <path>     Optional path to geosite.dat
-  --pkg <package>      Target BoxProxy package name (default: com.boxproxy.honk)
+  --pkg <package>      Target BoxProxy package name (default: com.boxproxy.box)
   --configure-db       Update BoxProxy box.db to core=honk, mode=ebpf, config=config.dae
-  --boot-autostart     Enable boot_auto_start in box.db and install /data/adb/service.d/boxproxy-honk.sh
+  --boot-autostart     Enable boot_auto_start in box.db and install /data/adb/service.d/boxproxy-box.sh
   --start              Start/restart honk via boxctl after deployment and run health checks
   -s, --serial <id>    Target ADB device serial (when multiple devices are attached)
   -h, --help           Show this help message
@@ -68,7 +68,7 @@ if [ "\$ARCH" != "aarch64" ]; then
   exit 1
 fi
 if [ ! -d "$BOX" ]; then
-  echo "ERROR: $BOX not found. Install BoxProxy-honk-arm64.apk ($PKG) and open it once first." >&2
+  echo "ERROR: $BOX not found. Install official BoxProxy ($PKG, e.g. BoxProxy-26.12.14.dfd5404-arm64-v8a.apk from https://t.me/zero_o0/341) and open it once first." >&2
   exit 1
 fi
 EOF

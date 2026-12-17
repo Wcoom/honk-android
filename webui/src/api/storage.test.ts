@@ -28,11 +28,11 @@ it('keeps the keys browsers already hold', () => {
     'doona-api-token',
     'doona-rings-',
     'doona-connections-view',
-    'doona-activity-group',
-    'doona-global-outbound',
+    'doona-flows-columns',
     'doona-policy-folds',
     'doona-alive-only',
     'doona-getting-started',
+    'doona-device-aliases',
     'doona-session',
     'doona-saved',
     'doona-hub-pages'

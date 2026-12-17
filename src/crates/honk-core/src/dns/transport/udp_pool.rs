@@ -19,7 +19,7 @@ use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit, oneshot};
 use super::budget::{DnsSocketBudget, IdlePressureRelease};
 use super::owned_task::OwnedTask;
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 mod error_queue;
 
 const MAX_PENDING: usize = 1024;
@@ -78,7 +78,7 @@ struct Pending {
 
 enum Received {
     Datagram(usize),
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     ErrorQuote(usize, Option<io::Error>),
 }
 
@@ -87,6 +87,18 @@ fn socket_failed(error: &io::Error) -> bool {
         error.raw_os_error(),
         Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EIO)
     )
+}
+
+/// Errors on a connected UDP `send()` that indicate the bound local address or
+/// cached route is no longer valid (e.g. PPPoE reconnect or Android Wi-Fi/5G
+/// handoff). Excludes `EMSGSIZE` / transient errors so oversized datagrams
+/// fail only that query without tearing down a healthy socket (#606, #583).
+fn send_invalidated_socket(error: &io::Error) -> bool {
+    socket_failed(error)
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EADDRNOTAVAIL | libc::ENETDOWN)
+        )
 }
 
 struct State {
@@ -225,11 +237,19 @@ impl UdpPool {
         } else {
             socket2::Domain::IPV6
         };
-        let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+        let (socket, admission) = honk_outbound::util::open_outbound_socket(
+            Some(address.ip()),
+            domain,
+            socket2::Type::DGRAM,
+            None,
+        )
+        .await?;
         socket.set_nonblocking(true)?;
         #[cfg(target_os = "linux")]
-        honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())?;
-        #[cfg(target_os = "linux")]
+        if !admission.uses_protector() {
+            honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())?;
+        }
+        #[cfg(packet_datapath)]
         error_queue::enable(&socket, address.is_ipv6())?;
         let unspecified = if address.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -243,6 +263,7 @@ impl UdpPool {
             _extra: extra,
         });
         socket.connect(address).await?;
+        admission.epoch.check()?;
         let pool = Arc::new(Self {
             socket: Arc::clone(&socket),
             state: Mutex::new(State::new()),
@@ -293,7 +314,16 @@ impl UdpPool {
     pub async fn exchange(
         &self,
         query: &[u8],
-        reporter: Option<&honk_outbound::group::ScoreReporter>,
+        reporter: Option<&crate::observe::meter::CoreFlowMeter>,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.exchange_reported((query, Default::default()), reporter)
+            .await
+    }
+
+    pub(crate) async fn exchange_reported(
+        &self,
+        (query, submitted): super::WireQuery<'_>,
+        reporter: Option<&crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         if query.len() < 12 {
             anyhow::bail!("malformed DNS query");
@@ -320,7 +350,6 @@ impl UdpPool {
                 .ok_or_else(|| anyhow::anyhow!("UDP DNS registration nonce exhausted"))?;
             state.next_nonce = nonce;
             Self::set_occupied(&mut state, id, true);
-            state.last_activity = Instant::now();
             state.pending.insert(
                 id,
                 Pending {
@@ -340,12 +369,27 @@ impl UdpPool {
         let mut wire = query.to_vec();
         wire[..2].copy_from_slice(&id.to_be_bytes());
         tokio::time::timeout(self.timeout, async {
-            self.socket.send(&wire).await?;
+            if let Err(error) = self.socket.send(&wire).await {
+                if send_invalidated_socket(&error) {
+                    let code = error.raw_os_error();
+                    let stop_err = code
+                        .map(io::Error::from_raw_os_error)
+                        .unwrap_or_else(|| io::Error::new(error.kind(), error.to_string()));
+                    self.stop(stop_err);
+                }
+                return Err(error.into());
+            }
+            self.state.lock().last_activity = Instant::now();
+            submitted.record();
             if let Some(reporter) = reporter {
                 reporter.setup_succeeded();
                 reporter.tx(query.len() as u64);
             }
-            Self::received_reply(receiver.await)
+            let reply = Self::received_reply(receiver.await)?;
+            if let Some(meter) = reporter {
+                meter.rx(reply.len() as u64);
+            }
+            Ok(reply)
         })
         .await
         .map_err(|_| anyhow::anyhow!("UDP DNS query timed out after {:?}", self.timeout))?
@@ -392,18 +436,18 @@ impl UdpPool {
 
     async fn receive_loop(pool: Weak<Self>, socket: Arc<SocketOwner>, budget: DnsSocketBudget) {
         let mut buffer = vec![0; 65535];
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let mut quote = [0; 512];
         loop {
             let receive = async {
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 {
                     tokio::select! {
                         datagram = error_queue::receive_datagram(&socket, &mut buffer) => datagram.map(Received::Datagram),
                         error = error_queue::receive(&socket, &mut quote) => error.map(|(length, error)| Received::ErrorQuote(length, error)),
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(packet_datapath))]
                 {
                     socket.recv(&mut buffer).await.map(Received::Datagram)
                 }
@@ -426,7 +470,7 @@ impl UdpPool {
                         let _ = pending.reply.send(Ok(response));
                     }
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 Ok(Received::ErrorQuote(length, error)) => {
                     if let Some(error) = error
                         && let Some(pending) =
@@ -464,7 +508,9 @@ impl UdpPool {
 
     fn retire_id(state: &mut State, id: u16, retirement: Retirement, now: Instant) {
         Self::set_occupied(state, id, true);
-        state.last_activity = now;
+        if matches!(retirement, Retirement::Answered) {
+            state.last_activity = now;
+        }
         let (queue, quarantine) = match retirement {
             Retirement::Answered => (&mut state.answered, ANSWERED_QUARANTINE),
             Retirement::Abandoned => (&mut state.abandoned, ABANDONED_QUARANTINE),
@@ -943,5 +989,47 @@ mod tests {
         assert_eq!(budget.available_sockets(), 0);
         drop(socket);
         assert_eq!(budget.available_sockets(), 1);
+    }
+
+    #[test]
+    fn send_invalidated_socket_classifies_route_and_mtu_errors() {
+        for code in [
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::EADDRNOTAVAIL,
+            libc::ENETDOWN,
+            libc::EBADF,
+            libc::ENOTSOCK,
+            libc::EINVAL,
+            libc::EIO,
+        ] {
+            assert!(
+                send_invalidated_socket(&io::Error::from_raw_os_error(code)),
+                "errno {code} should stop the UDP pool for rebuild"
+            );
+        }
+        for code in [libc::EMSGSIZE, libc::EAGAIN, libc::EINTR] {
+            assert!(
+                !send_invalidated_socket(&io::Error::from_raw_os_error(code)),
+                "errno {code} must not tear down a healthy UDP pool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_failure_does_not_refresh_last_activity() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pool = UdpPool::new(server.local_addr().unwrap(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        let stale = Instant::now() - Duration::from_secs(30);
+        pool.state.lock().last_activity = stale;
+        // An oversized UDP datagram returns EMSGSIZE without sending.
+        let mut oversized = query(0x4242);
+        oversized.resize(65536, 0);
+        assert!(pool.exchange(&oversized, None).await.is_err());
+        assert_eq!(pool.state.lock().last_activity, stale);
+        assert!(!pool.is_stopped());
+        pool.close().await;
     }
 }

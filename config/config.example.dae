@@ -12,7 +12,7 @@
 # 3. 首次部署请将配套 geosite.dat 与 geoip.dat 放入 global.data_dir 目录：
 #      https://raw.githubusercontent.com/Wcoom/honk-rules-dat/release/geosite.dat
 #      https://raw.githubusercontent.com/Wcoom/honk-rules-dat/release/geoip.dat
-# 4. 将本文件复制为 /data/user/0/com.boxproxy.honk/files/box/honk/config.dae 并在 BoxProxy Honk 中启用。
+# 4. 将本文件复制为 /data/user/0/com.boxproxy.box/files/box/honk/config.dae 并在官方 BoxProxy 中启用。
 
 global {
   tproxy_port: 12345
@@ -33,7 +33,7 @@ global {
   # Android 无 /etc/resolv.conf，强烈建议同时配置主/备直连 Bootstrap DNS
   bootstrap_resolver: '223.5.5.5:53'
   fallback_resolver: '119.29.29.29:53'
-  data_dir: '/data/user/0/com.boxproxy.honk/files/box/honk/data'
+  data_dir: '/data/user/0/com.boxproxy.box/files/box/honk/data'
   preconnect_node_count: 2
   udp_warm_node_count: 2
 }

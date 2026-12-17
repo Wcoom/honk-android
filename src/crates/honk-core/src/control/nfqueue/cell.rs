@@ -27,6 +27,7 @@ impl FlowKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::control) struct PendingUdpIdentity {
+    pub(in crate::control) scope: honk_datapath::ScopeId,
     pub(super) key: FlowKey,
     pub(super) owner: crate::ebpf::UdpFlowOwner,
     pub(super) endpoint_generation: u64,
@@ -34,11 +35,13 @@ pub(in crate::control) struct PendingUdpIdentity {
 
 impl PendingUdpIdentity {
     pub(super) fn new(
+        scope: honk_datapath::ScopeId,
         key: FlowKey,
         owner: crate::ebpf::UdpFlowOwner,
         endpoint_generation: u64,
     ) -> Self {
         Self {
+            scope,
             key,
             owner,
             endpoint_generation,
@@ -142,6 +145,9 @@ pub(super) enum CellState {
     Pending {
         started_at: Instant,
         armed: bool,
+        /// Timestamp when `ArmDirect` committed in the kernel, giving the
+        /// post-arm activation phase its own `HARD_HOLD_TIMEOUT` budget (#596).
+        armed_at: Option<Instant>,
         cancelling: bool,
         verdicts: VecDeque<HeldVerdict>,
     },
@@ -194,6 +200,7 @@ impl FlowCell {
             state: Mutex::new(CellState::Pending {
                 started_at,
                 armed: false,
+                armed_at: None,
                 cancelling: false,
                 verdicts,
             }),

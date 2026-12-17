@@ -23,11 +23,13 @@ import {
   Badge,
   Button,
   Card,
+  ConfirmDialog,
   HelpRow,
   Disclosure,
   ErrorMessage,
   IconTip,
   Light,
+  Lights,
   Segmented,
   PageSkeleton,
   SkeletonBar,
@@ -45,6 +47,8 @@ import Lock from '../../ui/icons/Lock';
 import {NodeName} from '../../ui/NodeName';
 import {NodeText} from './group/NodeText';
 import {NodeGrid} from './Nodes';
+import {GroupTraffic, ScoreFacts} from './GroupFacts';
+import {ScoreRanking} from './ScoreRanking';
 import {GroupDialog} from './group/GroupDialog';
 import {CheckEdit} from './CheckEdit';
 import type {PageProps} from '../../shell/routes';
@@ -223,11 +227,29 @@ function PolicyDetail(props: PolicyGroupInput) {
                   ...(m.check.available ? [{id: 'check', label: t('policy.checkEdit'), isDisabled: m.check.busy, onAction: m.check.show}] : []),
                   {id: 'probe', label: m.probeText, isPending: m.probing, isDisabled: m.probeDisabled, reason: m.probeTip, onAction: m.probe},
                   ...(m.canProbeOptions ? [{id: 'probe-options', label: t('probe.options'), isDisabled: m.probeDisabled, onAction: m.openProbeOptions}] : []),
-                  ...(g.pinned ? [{id: 'release', label: t('policy.releaseOverride'), isPending: m.releasing, isDisabled: m.busy, onAction: m.release}] : [])
+                  ...(g.pinned ? [{id: 'release', label: t('policy.releaseOverride'), isPending: m.releasing, isDisabled: m.busy, onAction: m.release}] : []),
+                  ...(m.remove.available ? [{id: 'delete', label: t('policy.delete'), negative: true, isDisabled: m.busy, onAction: m.remove.show}] : [])
                 ]}
               />
+              <ConfirmDialog
+                title={t('policy.deleteTitle', {name: g.name})}
+                isOpen={m.remove.open}
+                onCancel={m.remove.cancel}
+                confirmLabel={t('policy.delete')}
+                isPending={m.remove.pending}
+                error={m.remove.problem}
+                onConfirm={m.remove.confirm}
+              >
+                <p className="rp-label">{t('policy.deleteHelp')}</p>
+              </ConfirmDialog>
             </div>
           </ActionHelp>
+          {m.switched && <Lights tone="info" lines={m.switched} />}
+          {/* The group's counters and a Score group's runtime facts stay folded until opened. */}
+          <Disclosure flush title={t('obs.stats')}>
+            <GroupTraffic name={g.name} paused={paused} />
+            {m.group?.runtime.score && <ScoreFacts score={m.group.runtime.score} />}
+          </Disclosure>
           {/* Members and what the group includes fold under a one-line summary of the current one; a pinned member shows
               its light with the health lights on the title row, so the summary keeps its line to itself. */}
           <Disclosure
@@ -264,6 +286,7 @@ function PolicyDetail(props: PolicyGroupInput) {
             {m.includes.filters && <FilterSummary filters={m.includes.filters} />}
             {network && <Toolbar>{network}</Toolbar>}
             {grid}
+            {m.group && <ScoreRanking g={m.group} />}
           </Disclosure>
         </>
       )}
@@ -357,6 +380,7 @@ export function Policies(props: PageProps) {
               focused={m.focus === card.id}
               nodes={m.nodes}
               providers={m.providers}
+              groups={m.groups}
               memberSources={m.memberSources}
               editRequested={m.focus === card.id && m.editRequested}
               seedNode={m.seedNode}

@@ -3,8 +3,9 @@ import type {Connection, ConnectionList} from '../../api/model';
 import {tagId} from '../shared/taggedId';
 import {ranked} from '../shared/ranked';
 import {enumLabel} from '../../i18n/enum';
-import {addU64, parseU64} from '../../api/u64';
-import {chainPath, connectionStates, nodeLabel, outboundLabel, sourceIp, type OutboundNames} from '../../api/selectors';
+import {addU64, parseU64, sumKnownU64} from '../../api/u64';
+import {chainPath, connectionStates, nodeLabel, outboundLabel, type OutboundNames} from '../../api/selectors';
+import {deviceKey} from '../shared/ranking';
 import {compareNames, formatBytes, formatRate} from '../../i18n/format';
 import {formatNumber, type Translator as LabelFn} from '../../i18n';
 import {ruleHref} from '../shared/link';
@@ -38,6 +39,10 @@ export function tableRows(rows: Connection[], view: ConnectionView, locale: stri
           return parseU64(row.download_bytes);
         case 'downRate':
           return parseU64(row.download_bytes_per_second);
+        case 'up':
+          return parseU64(row.upload_bytes);
+        case 'upRate':
+          return parseU64(row.upload_bytes_per_second);
         case 'age':
           return row.started_at ? Date.parse(row.started_at) : null;
         default:
@@ -65,7 +70,9 @@ export function tableRows(rows: Connection[], view: ConnectionView, locale: stri
     group,
     children,
     active: children.filter(c => c.state === 'active').length,
-    download: addU64(...children.map(c => c.download_bytes))
+    download: addU64(...children.map(c => c.download_bytes)),
+    upload: addU64(...children.map(c => c.upload_bytes)),
+    uploadRate: sumKnownU64(...children.map(c => c.upload_bytes_per_second))
   }));
 }
 
@@ -82,6 +89,8 @@ export type ConnectionRowView = {
   state: string;
   download: string;
   downloadRate: string;
+  upload: string;
+  uploadRate: string;
   startedAt: string | null;
 };
 type ConnectionGroupView = {id: string; group: string; children: ConnectionRowView[]; label: string; totals: Record<string, string>};
@@ -95,7 +104,8 @@ export function connectionTableView(
   locale: string,
   names: OutboundNames,
   rulesListed: boolean,
-  t: LabelFn
+  t: LabelFn,
+  devices: Readonly<Record<string, string>> = {}
 ): ConnectionTableRow[] {
   const project = (c: Connection): ConnectionRowView => {
     const hit = projected.get(c);
@@ -113,6 +123,8 @@ export function connectionTableView(
       state: enumLabel(connectionStates, c.state, t),
       download: formatBytes(c.download_bytes, locale),
       downloadRate: formatRate(c.download_bytes_per_second, locale),
+      upload: formatBytes(c.upload_bytes, locale),
+      uploadRate: formatRate(c.upload_bytes_per_second, locale),
       startedAt: c.started_at
     };
     projected.set(c, {locale, names, rulesListed, t, row});
@@ -125,8 +137,13 @@ export function connectionTableView(
           id: row.id,
           group: row.group,
           children: row.children.map(project),
-          label: t('conn.groupCount', {name: groupName(row.group, view.group as Exclude<ConnectionView['group'], 'none'>, t), n: row.children.length}),
-          totals: {down: formatBytes(row.download, locale), state: t('conn.activeCount', {n: row.active})}
+          label: t('conn.groupCount', {name: groupName(row.group, view.group as Exclude<ConnectionView['group'], 'none'>, t, devices), n: row.children.length}),
+          totals: {
+            down: formatBytes(row.download, locale),
+            up: formatBytes(row.upload, locale),
+            upRate: formatRate(row.uploadRate, locale),
+            state: t('conn.activeCount', {n: row.active})
+          }
         }
   );
 }
@@ -140,7 +157,9 @@ export function connectionsView(
   rule: string,
   out: string,
   locale: string,
-  t: LabelFn
+  t: LabelFn,
+  mac?: string,
+  devices: Readonly<Record<string, string>> = {}
 ) {
   // A link can filter by an outbound no open connection uses, such as one from the usage totals; it stays listed so the
   // picker still shows it.
@@ -152,6 +171,8 @@ export function connectionsView(
     const present = values.flatMap(value => (value ? [value] : []));
     return ranked(present, Infinity).top;
   };
+  // A device known by its MAC address filters by it and reads as its name or address (deviceNames).
+  const macs = new Set(rows.flatMap(c => (c.src_mac ? [c.src_mac] : [])));
   const outboundItems = [{id: 'all', label: t('conn.allOutbounds')}, ...[...outbounds].map(id => ({id, label: outboundLabel(id, t)}))];
   return {
     networks: [
@@ -165,8 +186,12 @@ export function connectionsView(
     picks: [
       {
         title: t('ui.device'),
-        value: tagId('src', src ?? ''),
-        items: seen(rows.map(c => sourceIp(c.src))).map(({key: ip, count}) => ({id: tagId('src', ip), label: ip, desc: formatNumber(count, locale)}))
+        value: mac ? tagId('mac', mac) : tagId('src', src ?? ''),
+        items: seen(rows.map(deviceKey)).map(({key, count}) =>
+          macs.has(key)
+            ? {id: tagId('mac', key), label: devices[key] || key, desc: formatNumber(count, locale)}
+            : {id: tagId('src', key), label: key, desc: formatNumber(count, locale)}
+        )
       },
       {
         title: t('ui.rule'),

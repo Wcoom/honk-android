@@ -26,7 +26,7 @@ test('DNS opens on its statistics, with each figure labelled and its sample coun
   await expect(page.getByRole('tab', {name: 'Resolution log'})).toHaveAttribute('aria-selected', 'true');
 });
 
-test('node latency groups two ways, shortens long groups and shows a tip on hover', async ({page}) => {
+test('node latency groups three ways, shortens long groups and shows a tip on hover', async ({page}) => {
   await page.goto('/#/nodes?tab=latency');
   await expect(page.getByRole('tab', {name: 'Latency'})).toHaveAttribute('aria-selected', 'true');
   await expect(fact(page, 'Lowest').locator('.rp-big')).toHaveText(/.+/);
@@ -40,7 +40,7 @@ test('node latency groups two ways, shortens long groups and shows a tip on hove
   const row = plot.getByRole('img', {name: /^.+, Latest latency: \d+ ms, Moving average: \d+ ms, Average of the last 10: \d+ ms$/}).first();
   await expect(row.locator('.rp-marker.ring')).toBeVisible();
   await row.hover();
-  for (const label of ['Moving average', 'Average of the last 10']) await expect(page.locator('.rp-charttip')).toContainText(label);
+  for (const label of ['Moving average', 'Average of the last 10']) await expect(page.locator('.rp-charttip-bounded')).toContainText(label);
   const showAll = plot.getByRole('region', {name: 'auto', exact: true}).getByRole('button', {name: /^Show all \d+$/});
   await expect(showAll).toBeVisible();
   const before = await plot.getByRole('img').count();
@@ -48,6 +48,12 @@ test('node latency groups two ways, shortens long groups and shows a tip on hove
   await expect.poll(() => plot.getByRole('img').count()).toBeGreaterThan(before);
   await page.getByRole('radio', {name: 'Protocol'}).click();
   await expect(plot.getByRole('region', {name: 'shadowsocks'})).toBeVisible();
+  // By region, each region heads its nodes with their count and median, fastest region first, the unknown one last.
+  await page.getByRole('radio', {name: 'Region'}).click();
+  const regions = plot.getByRole('region', {name: /: \d+ nodes?, median \d+ ms$/});
+  await expect(regions.first()).toBeVisible();
+  const medians = await regions.evaluateAll(list => list.map(region => Number(/median (\d+) ms$/.exec(region.getAttribute('aria-label') ?? '')?.[1])));
+  expect(medians).toEqual([...medians].sort((a, b) => a - b));
 });
 
 test('a long latency group keeps the focus on its node when new data reorders it, and the tip still works', async ({page}) => {
@@ -87,7 +93,7 @@ test('a long latency group keeps the focus on its node when new data reorders it
   const row = auto.locator(`.row[data-row="${id}"]`);
   await row.scrollIntoViewIfNeeded();
   await row.locator('.track').hover();
-  await expect(page.locator('.rp-charttip')).toContainText('Latest latency: 1 ms');
+  await expect(page.locator('.rp-charttip-bounded')).toContainText('Latest latency: 1 ms');
 });
 
 test('traffic is the first connections tab, and a point opens its connection in the list', async ({page}) => {
@@ -119,9 +125,9 @@ test('the traffic tab plots every node latency and marks the nodes current conne
   // The tip of a node in use counts its connections; hk-01 carries most of the mock's proxied traffic.
   for (let i = 0, n = await used.count(); i < n; i++) {
     await used.nth(i).hover();
-    if (((await page.locator('.rp-charttip').textContent()) ?? '').startsWith('hk-01')) break;
+    if (((await page.locator('.rp-charttip-bounded').textContent()) ?? '').startsWith('hk-01')) break;
   }
-  await expect(page.locator('.rp-charttip')).toContainText(/^hk-01.*Connections: \d+$/);
+  await expect(page.locator('.rp-charttip-bounded')).toContainText(/^hk-01.*Connections: \d+$/);
 });
 
 test('the weighted median counts the connections whose node has no latency', async ({page}) => {
@@ -391,21 +397,18 @@ for (const width of [1440, 390]) {
   });
 }
 
-test('activity draws all eight charts without loading a chart vendor', async ({page}) => {
+test('activity draws all six charts without loading a chart vendor', async ({page}) => {
   const requests: string[] = [];
   page.on('request', request => requests.push(request.url()));
   await page.clock.install();
   await page.goto('/#/activity');
   await expect(page.getByRole('application', {name: 'Traffic', exact: true})).toBeVisible();
   expect(requests.filter(url => /vendor-charts/.test(url))).toEqual([]);
-  // The CPU and latency lines draw from their second sample, the latency one after the next node list read.
+  // The latency line draws from its second sample, after the next node list read.
   await page.clock.runFor(61000);
-  // Activity's own eight, the memory card under the fold once it comes into view, as a widget card further down does.
-  await page.locator("main [data-module='memory']").scrollIntoViewIfNeeded();
-  const own = ['download', 'upload', 'connections', 'latency', 'cpu', 'history', 'outbounds', 'memory'].map(
-    id => `main [data-module='${id}'] .rp-activity-surface`
-  );
-  await expect(page.locator(own.join(', '))).toHaveCount(8);
+  // Activity's own six; the usage cards and the lists draw no chart in their default forms.
+  const own = ['download', 'upload', 'connections', 'latency', 'history', 'outbounds'].map(id => `main [data-module='${id}'] .rp-activity-surface`);
+  await expect(page.locator(own.join(', '))).toHaveCount(6);
   const traffic = page.getByRole('region', {name: 'Traffic', exact: true});
   const chart = traffic.getByRole('application');
   // The tip opens over the page, outside the card that clips the chart.
@@ -426,10 +429,40 @@ test('activity draws all eight charts without loading a chart vendor', async ({p
   await expect(overlay).toHaveCSS('transition-duration', '0.4s');
   await page.emulateMedia({reducedMotion: 'reduce'});
   await expect(overlay).toHaveCSS('transition-duration', '0s');
+  // Enter pins the sample; the next one's tip compares the two, and Escape unpins first, leaving the tip open.
   await page.keyboard.press('Enter');
-  await expect(overlay.getByRole('status')).toBeHidden();
-  await page.keyboard.press('Enter');
+  // A vertical line has no width, so Playwright reads it as hidden; its presence is what counts.
+  await expect(chart.locator('.rp-area-pin')).not.toHaveCount(0);
+  await page.keyboard.press('ArrowRight');
+  await expect(overlay.locator('thead th').last()).toHaveText('Change');
+  await page.keyboard.press('Escape');
+  await expect(chart.locator('.rp-area-pin')).toHaveCount(0);
   await expect(overlay.getByRole('status')).toBeVisible();
+  // The keys and the pointer share one tip: Escape closes what either opened, and with nothing shown it passes on, as
+  // to a dialog around the chart.
+  // The listener is in place before the key goes, whatever the machine's speed.
+  const escapePasses = async () => {
+    await page.evaluate(() => {
+      (window as unknown as {escaped: Promise<boolean>}).escaped = new Promise<boolean>(resolve =>
+        document.addEventListener('keydown', event => resolve(event.key === 'Escape'), {once: true})
+      );
+    });
+    return () => page.evaluate(() => (window as unknown as {escaped: Promise<boolean>}).escaped);
+  };
+  // Over the time axis, inside the chart but outside its plot.
+  const box = (await chart.boundingBox())!;
+  await chart.hover({position: {x: box.width / 2, y: box.height - 2}});
+  await expect(overlay.getByRole('status')).toBeHidden();
+  let passed = await escapePasses();
+  await page.keyboard.press('Escape');
+  expect(await passed()).toBe(true);
+  await chart.hover();
+  await expect(overlay.getByRole('status')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(overlay.getByRole('status')).toBeHidden();
+  passed = await escapePasses();
+  await page.keyboard.press('Escape');
+  expect(await passed()).toBe(true);
 });
 
 for (const lang of ['zh-TW', 'zh-CN']) {
@@ -437,10 +470,10 @@ for (const lang of ['zh-TW', 'zh-CN']) {
     test.use({storage: {'doona-lang': lang}});
     test('lists translated series in the legend order', async ({page}) => {
       await page.goto('/#/activity');
-      const memory = page.locator('[data-module=memory]');
-      await memory.scrollIntoViewIfNeeded();
-      await memory.getByRole('application').focus();
-      const first = (await memory
+      const history = page.locator('[data-module=history]');
+      await history.scrollIntoViewIfNeeded();
+      await history.getByRole('application').focus();
+      const first = (await history
         .locator('.rp-legend .it')
         .first()
         .evaluate(entry => entry.childNodes[1].textContent))!;
@@ -449,23 +482,22 @@ for (const lang of ['zh-TW', 'zh-CN']) {
   });
 }
 
-test('a sparkline shows the hovered sample in a tip and stays out of the focus order', async ({page}) => {
+// A tile whose figure reads the hovered sample shows no tip over it: the figure follows the pointer.
+test('a sparkline reads the hovered sample into its tile and stays out of the focus order', async ({page}) => {
   await page.goto('/#/activity');
   const tile = page.locator('.rp-card').filter({has: page.locator('.rp-spark'), hasText: 'Download'});
   const spark = tile.locator('.rp-spark svg');
   await spark.hover();
   await expect(spark.locator('circle')).toHaveAttribute('r', '4');
   await expect(spark).not.toHaveAttribute('tabindex');
-  const tip = tile.locator('.rp-charttip-bounded');
-  await expect(tip).toBeVisible();
-  await expect(tip.locator('li')).toHaveText(/^[\d.,]+ [KMGT]?B\/s$/);
-  await expect(tip.locator('p')).toHaveText(/\d{1,2}:\d{2}:\d{2}/);
+  await expect(tile.locator('.rp-big')).toHaveText(/^[\d.,]+ [KMGT]?B\/s$/);
+  await expect(tile.locator('.rp-charttip-bounded')).toHaveCount(0);
   await page.mouse.move(0, 0);
   await expect(spark.locator('circle')).toHaveCount(0);
-  await expect(tip).toHaveCount(0);
 });
 
-// The card clips what overflows it, so the tip has to open inwards at both ends of the line.
+// The card clips what overflows it, so the tip has to open inwards at both ends of the line. The latency tile's line
+// keeps its tip; the rate tiles read the sample into their figure.
 for (const [name, storage] of [
   ['on a phone', {}],
   ['mirrored on a phone', {'doona-mirror': 'on'}]
@@ -474,7 +506,7 @@ for (const [name, storage] of [
     test.use({storage, viewport: {width: 320, height: 800}});
     test('stays inside its card at both ends', async ({page}) => {
       await page.goto('/#/activity');
-      const tile = page.locator('.rp-card').filter({has: page.locator('.rp-spark'), hasText: 'Download'});
+      const tile = page.locator('[data-module=latency] > .rp-card');
       const spark = tile.locator('.rp-spark svg');
       await tile.scrollIntoViewIfNeeded();
       await expect(spark).toBeVisible();
@@ -499,7 +531,7 @@ for (const [name, storage] of [
     test('wraps inside its card when wider than it', async ({page}) => {
       await page.goto('/#/activity');
       await page.addStyleTag({content: '.rp-charttip-bounded [role=status] { padding-inline: 48px !important; }'});
-      const tile = page.locator('.rp-card').filter({has: page.locator('.rp-spark'), hasText: 'Download'});
+      const tile = page.locator('[data-module=latency] > .rp-card');
       const spark = tile.locator('.rp-spark svg');
       await tile.scrollIntoViewIfNeeded();
       await expect(spark).toBeVisible();

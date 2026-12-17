@@ -9,7 +9,9 @@ export type Version = Schema['Version'];
 export type ReportedCapabilities = Schema['Capabilities'];
 // Engine extensions are retained separately from the declared resource keys.
 type Resources = {
-  [K in keyof ReportedCapabilities['resources'] as string extends K ? never : K]-?: NonNullable<ReportedCapabilities['resources'][K]>;
+  [K in keyof ReportedCapabilities['resources'] as string extends K ? never : K extends `x-${string}` ? never : K]-?: NonNullable<
+    ReportedCapabilities['resources'][K]
+  >;
 };
 export type Capabilities = Omit<ReportedCapabilities, 'resources'> & {
   resources: Resources;
@@ -17,10 +19,18 @@ export type Capabilities = Omit<ReportedCapabilities, 'resources'> & {
   unreported?: ReadonlyArray<keyof Resources>;
 };
 export type Runtime = Schema['Runtime'];
+// honk's published outbound mode and pinned Global target, and the write that changes both.
+export type HonkRuntimeMode = components['responses']['HonkRuntimeMode']['content']['application/json'];
+export type HonkRuntimeModeWrite = operations['setHonkRuntimeMode']['requestBody']['content']['application/json'];
+// honk's own resources, which normalizeCapabilities keeps among the extensions under `x-honk`.
+export type HonkResources = NonNullable<ReportedCapabilities['resources']['x-honk']>;
 export type RuntimeOutbounds = Schema['RuntimeOutbounds'];
 export type TrafficHistory = Schema['TrafficHistory'];
 export type TrafficHistoryQuery = operations['getTrafficHistory']['parameters']['query'];
 export type MemoryHistory = Schema['MemoryHistory'];
+// honk's traffic by UTC hour, summed by local hour or day.
+export type HonkUsage = Schema['HonkUsage'];
+export type HonkUsageQuery = NonNullable<operations['getHonkTrafficUsage']['parameters']['query']>;
 export type MemoryHistoryQuery = operations['getMemoryHistory']['parameters']['query'];
 export type Datapath = Schema['Datapath'];
 export type DatapathDetail = components['parameters']['Detail'];
@@ -79,6 +89,7 @@ export type Operation =
   | SucceededOperation<'resume', NonNullable<Schema['ResumeSucceededOperation']['result']>>
   | SucceededOperation<'node_create', Schema['Node']>
   | SucceededOperation<'node_delete', Schema['DeleteCount']>
+  | SucceededOperation<'group_delete', Schema['DeleteCount']>
   | SucceededOperation<'provider_create', Schema['Provider']>
   | SucceededOperation<'provider_delete', Schema['DeleteCount']>;
 export type OperationState = Operation & {retryAfter?: number};
@@ -98,7 +109,8 @@ export type Provider = Schema['Provider'];
 export type ProviderList = Schema['ProviderList'];
 export type ProviderQuery = operations['listProviders']['parameters']['query'];
 export type ProviderCreate = Schema['ProviderCreate'];
-export type NodeCreate = Schema['NodeCreate'];
+// The contract takes a share link or a hop list; the add dialog creates from a link only.
+export type NodeCreate = Omit<Schema['NodeCreate'], 'link' | 'hops'> & {link: string};
 export type GeoData = Schema['GeoData'];
 export type GeoAssetKind = Schema['GeoAssetKind'];
 export type GeoDataSettings = Schema['GeoDataSettings'];
@@ -121,7 +133,11 @@ export type ConfigRevision = {
   content_sha256: string;
   bytes: number;
   sources: {path: string; sha256: string}[];
+  // Null until it is named. An engine that neither names revisions nor serves their files leaves it out.
+  name?: string | null;
 };
+// `parent` of a file is the index of the file that includes it, null for the main file.
+export type ConfigRevisionDetail = ConfigRevision & {files: {path: string; parent: number | null; sha256: string; content: string}[]};
 export type ConfigRevisionList = {active: number | null; max_revisions: number; revisions: ConfigRevision[]};
 export type ConfigSource = Schema['ConfigSource'];
 // The demo's own validation sends the values its words name as params; honk sends none.

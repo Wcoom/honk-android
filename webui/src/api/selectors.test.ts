@@ -1,5 +1,5 @@
 import {expect, it} from 'vitest';
-import type {ApiEvent, Connection, ConnectionList, GroupSummary} from './model';
+import type {ApiEvent, Connection, ConnectionList, GroupSummary, RuntimeOutbounds} from './model';
 import {
   addressPort,
   connectionRows,
@@ -8,9 +8,12 @@ import {
   eventSummary,
   logLevelLabels,
   logLevels,
+  macLiteral,
   memoryTone,
+  outboundTraffic,
   noNodeSources,
   nodeOwner,
+  preferredObservation,
   resolveSelectedLeaf,
   routineGap,
   shortId
@@ -104,6 +107,10 @@ it('reads the port of an address, including a bracketed IPv6 one', () => {
   expect(addressPort('10.0.0.2')).toBeUndefined();
   expect(addressPort(undefined)).toBeUndefined();
 });
+it('reads a MAC address in each form the backend accepts and writes it in lower case with colons', () => {
+  for (const text of ['00:00:5E:00:53:07', '00-00-5e-00-53-07', '0000.5e00.5307', '00005E005307']) expect(macLiteral(text)).toBe('00:00:5e:00:53:07');
+  for (const text of ['', '00:00:5e-00:53:07', '00:00:5e:00:53', '0000.5e00.530g', '10.0.0.7']) expect(macLiteral(text)).toBeUndefined();
+});
 
 it('names every operation status, queued included, and shows an unknown one as sent', () => {
   const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate('en', key, params);
@@ -144,4 +151,49 @@ it("keeps a connection row's identity across snapshots that re-read it unchanged
   expect(next[0]).toBe(first[0]);
   expect(next[2]).toBe(first[1]);
   expect(next[1]).not.toBe(first[1]);
+});
+
+it('takes the latest result per family of the preferred measurement, whatever its warmth', async () => {
+  const [node] = (await createMockApi().nodes({limit: 1})).nodes;
+  const base = {...node.health[0], transport: 'tcp' as const, purpose: 'data' as const, ip_version: 'ipv4' as const};
+  const at = (minute: number) => `2026-12-04T10:0${minute}:00Z`;
+  const failed = {
+    ...base,
+    measurement: 'http_headers' as const,
+    warmth: 'unknown' as const,
+    state: 'unavailable' as const,
+    latency_ms: null,
+    observed_at: at(1)
+  };
+  const probed = {...failed, warmth: 'cold' as const, state: 'healthy' as const, latency_ms: 198, observed_at: at(2)};
+  const warm = {...probed, warmth: 'warm' as const, observed_at: at(0)};
+  // A background check's failure does not hide a later cold probe, and a later cold failure replaces an earlier warm success.
+  expect(preferredObservation([failed, probed])).toBe(probed);
+  expect(preferredObservation([warm, {...failed, warmth: 'cold', observed_at: at(3)}])?.state).toBe('unavailable');
+  // Each family keeps its own latest result: an older IPv6 failure does not outweigh a later IPv4 success.
+  expect(preferredObservation([warm, probed, {...failed, ip_version: 'ipv6'}])).toBe(probed);
+  // A later bare connect to the server endpoint does not replace a measurement through the node.
+  expect(preferredObservation([failed, {...probed, measurement: 'tcp_connect', observed_at: at(4)}])).toBe(failed);
+});
+
+it('reads an outbound counters by kind and name, and none for a name listed twice', () => {
+  const row = (name: string, kind: 'group' | 'node' | 'builtin', download: string) => ({
+    name,
+    kind,
+    active_connections: 1,
+    total_connections: '3',
+    upload_bytes: '10',
+    download_bytes: download,
+    errors: '0'
+  });
+  const snapshot: RuntimeOutbounds = {
+    observed_at: '2026-01-01T00:00:00Z',
+    counter_since: '2026-01-01T00:00:00Z',
+    outbounds: [row('proxy', 'group', '100'), row('proxy', 'node', '200'), row('hk', 'node', '1'), row('hk', 'node', '2')]
+  };
+  expect(outboundTraffic(snapshot, 'group', 'proxy')?.download_bytes).toBe('100');
+  expect(outboundTraffic(snapshot, 'node', 'proxy')?.download_bytes).toBe('200');
+  expect(outboundTraffic(snapshot, 'node', 'hk')).toBeNull();
+  expect(outboundTraffic(snapshot, 'group', 'gone')).toBeNull();
+  expect(outboundTraffic(undefined, 'group', 'proxy')).toBeNull();
 });

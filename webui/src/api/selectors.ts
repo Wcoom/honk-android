@@ -31,9 +31,10 @@ export function safeHttpUrl(value: string): boolean {
   }
 }
 
-// Backends offer different TCP data probes: rank by warmth, then by measurement, preferring one that went through the
+// Backends offer different TCP data probes and keep each one's last result. Prefer the measurement that went through the
 // node over a bare connect to its server endpoint, which says nothing about a UDP-only protocol; unknown values sort
-// last. The IPv4 and IPv6 rows of the best kind fold into one state.
+// last. Within it each family's latest result counts whatever its warmth, so a background check's old failure does not
+// hide a later probe; warmth orders only results observed together.
 const warmthRank: Record<string, number> = {warm: 0, unknown: 1, mixed: 2, cold: 3};
 const measurementRank: Record<string, number> = {
   http_headers: 0,
@@ -48,10 +49,23 @@ const observationRank = (h: HealthObservation) => (warmthRank[h.warmth] ?? 1) * 
 // A group's tcp_connect probe reports a proxy chain member as unavailable with `no_node_address`: the chain has no
 // server endpoint of its own, so the row measured nothing and is not a failure.
 export const measured = (h: Pick<HealthObservation, 'error'>) => h.error !== 'no_node_address';
-export function preferredObservation<T extends HealthObservation>(health: T[]): T | undefined {
-  const data = health.filter(h => h.transport === 'tcp' && h.purpose === 'data' && measured(h));
-  const best = Math.min(...data.map(observationRank));
-  return foldFamilies(data.filter(h => observationRank(h) === best));
+const measurementOrder = (h: HealthObservation) => measurementRank[h.measurement] ?? 5;
+export const preferredObservation = <T extends HealthObservation>(health: T[]): T | undefined =>
+  preferredMeasurement(health.filter(h => h.transport === 'tcp' && h.purpose === 'data'));
+// The latest result of the best measurement among rows the caller has already narrowed to one kind of probe.
+export function preferredMeasurement<T extends HealthObservation>(rows: T[]): T | undefined {
+  const data = rows.filter(measured);
+  const best = Math.min(...data.map(measurementOrder));
+  return latestObservation(data.filter(h => measurementOrder(h) === best));
+}
+// Each family's latest row, the best ranked among rows observed together, with IPv4 and IPv6 folded into one state.
+function latestObservation<T extends HealthObservation>(rows: T[]): T | undefined {
+  const latest = new Map<T['ip_version'], T>();
+  for (const h of rows) {
+    const kept = latest.get(h.ip_version);
+    if (!kept || (Date.parse(h.observed_at) - Date.parse(kept.observed_at) || observationRank(kept) - observationRank(h)) > 0) latest.set(h.ip_version, h);
+  }
+  return foldFamilies([...latest.values()]);
 }
 // One state for the IPv4 and IPv6 rows of one measurement: available when any family answered, unavailable when every
 // family that finished failed, unknown only when none finished. The row returned carries that state, IPv4 first.
@@ -82,22 +96,42 @@ export function probeKinds<T extends HealthObservation>(health: T[]) {
     else kinds.set(key, {kind, transport: h.transport, rows: [h]});
   }
   return [...kinds.values()]
-    .map(({kind, transport, rows}) => {
-      const latest = new Map<T['ip_version'], number>();
-      for (const h of rows) latest.set(h.ip_version, Math.max(latest.get(h.ip_version) ?? -Infinity, Date.parse(h.observed_at)));
-      const current = rows.filter(h => Date.parse(h.observed_at) === latest.get(h.ip_version));
-      const best = Math.min(...current.map(observationRank));
-      return {kind, transport, observation: foldFamilies(current.filter(h => observationRank(h) === best))!};
-    })
+    .map(({kind, transport, rows}) => ({kind, transport, observation: latestObservation(rows)!}))
     .sort((a, b) => probeKindOrder.indexOf(a.kind) - probeKindOrder.indexOf(b.kind) || a.transport.localeCompare(b.transport));
 }
 export const healthMillis = (health: Pick<HealthObservation, 'state' | 'latency_ms'> | undefined) =>
   health?.state === 'healthy' && health.latency_ms != null ? health.latency_ms : undefined;
 export const compareLatency = (a: number | undefined, b: number | undefined) => (a ?? Infinity) - (b ?? Infinity) || 0;
 
+// One outbound's counters since the snapshot's `counter_since`. honk counts by the outbound's name and keeps a name's
+// counters across reloads, so a renamed group or node starts again under its new name and the old row stays.
+export type OutboundTraffic = Pick<
+  RuntimeOutbounds['outbounds'][number],
+  'upload_bytes' | 'download_bytes' | 'active_connections' | 'total_connections' | 'errors'
+>;
+const trafficIndex = new WeakMap<RuntimeOutbounds, Map<string, OutboundTraffic | null>>();
+// The counters a group or a node reads by its name, built once per snapshot for every card that asks. A name the
+// snapshot lists twice under one kind has no counters of its own, so it reads none.
+export function outboundTraffic(snapshot: RuntimeOutbounds | undefined, kind: 'group' | 'node', name: string): OutboundTraffic | null {
+  if (!snapshot) return null;
+  let index = trafficIndex.get(snapshot);
+  if (!index) {
+    index = new Map();
+    for (const row of snapshot.outbounds) {
+      const key = row.kind + ':' + row.name;
+      index.set(key, index.has(key) ? null : row);
+    }
+    trafficIndex.set(snapshot, index);
+  }
+  return index.get(kind + ':' + name) ?? null;
+}
+
+// The shares by the outbound a route names. honk also counts each connection under the node its group dialled, so the
+// node rows repeat the groups' bytes and stay out of the shares.
 export function outboundUsage(snapshot: RuntimeOutbounds | undefined) {
-  const total = snapshot ? addU64(...snapshot.outbounds.map(row => row.download_bytes)) : null;
-  const rows = (snapshot?.outbounds ?? []).map(row => ({
+  const routed = (snapshot?.outbounds ?? []).filter(row => row.kind !== 'node');
+  const total = snapshot ? addU64(...routed.map(row => row.download_bytes)) : null;
+  const rows = routed.map(row => ({
     name: row.name,
     kind: row.kind,
     bytes: parseU64(row.download_bytes),
@@ -112,6 +146,17 @@ export function outboundUsage(snapshot: RuntimeOutbounds | undefined) {
 export function simulatedAddress(result: DnsQueryResponse['results'][number]): string | null {
   if (result.type !== 'A' && result.type !== 'AAAA') return null;
   return (result.answers ?? []).find(answer => answer.type === result.type)?.data ?? null;
+}
+
+// A MAC address in any form honk's `mac` filter reads (colon, dash, dotted or bare hex, any case), written as honk
+// reports it: lower case with colons.
+export function macLiteral(text: string): string | undefined {
+  const value = text.trim().toLowerCase();
+  if (!/^(?:[\da-f]{2}([:-])[\da-f]{2}(?:\1[\da-f]{2}){4}|[\da-f]{4}\.[\da-f]{4}\.[\da-f]{4}|[\da-f]{12})$/.test(value)) return undefined;
+  return value
+    .replace(/[^\da-f]/g, '')
+    .match(/../g)!
+    .join(':');
 }
 
 export function ipLiteral(text: string): string | undefined {

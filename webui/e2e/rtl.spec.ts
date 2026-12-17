@@ -163,9 +163,16 @@ test.describe('right to left at 390px', () => {
 
     await page.locator('.rp-top').getByRole('button', {name: 'More options'}).click();
     const rows = page.locator('.rp-subitem');
-    // Three submenu rows, then Reload honk and Backend, which open a dialog and a popover and have no chevron.
-    await expect(rows).toHaveCount(5);
-    await expect(page.getByRole('menuitem')).toHaveText(['LanguageEnglish', 'ThemeLight', 'PaletteRosé Pine Moon', 'Reload honk', 'Backend']);
+    // Four submenu rows, then Reload honk and Backend, which open a dialog and a popover and have no chevron.
+    await expect(rows).toHaveCount(6);
+    await expect(page.getByRole('menuitem')).toHaveText([
+      'LanguageEnglish',
+      'ThemeLight',
+      'PaletteRosé Pine Moon',
+      'Switch configurationBackup 1',
+      'Reload honk',
+      'Backend'
+    ]);
     for (const row of await rows.all()) {
       const {x, width} = await box(row);
       expect(x).toBeGreaterThanOrEqual(0);
@@ -175,7 +182,7 @@ test.describe('right to left at 390px', () => {
     }
     // Each submenu's chevron points left.
     const chevrons = rows.locator('.rp-chev-end');
-    await expect(chevrons).toHaveCount(3);
+    await expect(chevrons).toHaveCount(4);
     for (const chevron of await chevrons.all()) expect(await turn(chevron)).toBe(1);
     // Into a submenu is the left arrow, and back out of it, which its chevron points to, the right.
     await page.getByRole('menuitem', {name: 'Theme'}).focus();
@@ -185,7 +192,7 @@ test.describe('right to left at 390px', () => {
     expect(await turn(back)).toBe(-1);
     await expect(page.getByRole('menuitemradio', {name: 'Light'})).toBeFocused();
     await page.keyboard.press('ArrowRight');
-    await expect(rows).toHaveCount(5);
+    await expect(rows).toHaveCount(6);
     await expect(page.getByRole('menuitem', {name: 'Theme'})).toBeFocused();
   });
 });
@@ -193,25 +200,25 @@ test.describe('right to left at 390px', () => {
 test('dashboard edge handles sit on the inline end and mirror their arrow keys', async ({page}) => {
   await page.setViewportSize({width: 1280, height: 900});
   await page.goto('/#/activity');
-  const cpu = page.locator('.rp-dashboard-cell[data-instance="cpu"]');
-  await expect(cpu.locator('.rp-tile-body')).toBeVisible();
+  const tile = page.locator('.rp-dashboard-cell[data-instance="download"]');
+  await expect(tile.locator('.rp-tile-body')).toBeVisible();
   await page.getByRole('button', {name: 'Edit dashboard', exact: true}).click();
-  const handle = cpu.getByRole('slider', {name: 'Resize width', exact: true});
-  await cpu.focus();
+  const handle = tile.getByRole('slider', {name: 'Resize width', exact: true});
+  await tile.focus();
   for (let i = 0; i < 5 && !(await handle.evaluate(node => node === document.activeElement)); i++) await page.keyboard.press('Tab');
   await expect(handle).toBeFocused();
-  const cell = await box(cpu);
+  const cell = await box(tile);
   const grip = await box(handle);
   expect(Math.abs(grip.x + grip.width / 2 - cell.x)).toBeLessThanOrEqual(1);
   const before = cell.width;
+  // The tile starts a quarter wide; the handle sits at the left, so left widens it.
+  await expect(tile).toHaveAttribute('data-width', '3');
   await page.keyboard.press('ArrowLeft');
-  await expect(cpu).toHaveAttribute('data-width', '1/4');
-  expect((await box(cpu)).width).toBeGreaterThan(before);
+  await expect(tile).toHaveAttribute('data-width', '4');
+  expect((await box(tile)).width).toBeGreaterThan(before);
+  await expect(handle).toHaveAttribute('aria-valuetext', '1/3');
+  // Back steps to the quarter again.
+  await page.keyboard.press('ArrowRight');
+  await expect(tile).toHaveAttribute('data-width', '3');
   await expect(handle).toHaveAttribute('aria-valuetext', '1/4');
-  // Back steps through a fifth to Auto, the first step.
-  await page.keyboard.press('ArrowRight');
-  await expect(cpu).toHaveAttribute('data-width', '1/5');
-  await page.keyboard.press('ArrowRight');
-  await expect(cpu).not.toHaveAttribute('data-width');
-  await expect(handle).toHaveAttribute('aria-valuetext', 'Auto');
 });

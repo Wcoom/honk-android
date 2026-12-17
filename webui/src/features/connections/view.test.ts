@@ -1,6 +1,6 @@
 import {expect, it} from 'vitest';
 import {connections} from '../../../mock/fixtures';
-import {closeSelection, connectionDetail, connectionStateHelp, connectionsExport, filterMenu} from './view';
+import {closeSelection, connectionDetail, connectionDetails, connectionStateHelp, connectionsExport, filterMenu} from './view';
 import {connectionsView} from './tableRows';
 import {translate, type Translator} from '../../i18n';
 const t: Translator = (key, params) => translate('en', key, params);
@@ -93,9 +93,17 @@ it.each([
   ['192.0.2.1:443', {ip: '192.0.2.1', address: '192.0.2.1:443'}],
   ['[2001:0DB8:0:0::1]:443', {ip: '2001:db8::1', address: '[2001:0DB8:0:0::1]:443'}],
   ['2001:db8::1', {ip: '2001:db8::1', address: '2001:db8::1'}],
-  ['10.0.0.1:443', '10.0.0.1:443'],
+  ['10.0.0.1:443', {ip: '10.0.0.1', address: '10.0.0.1:443'}],
   [undefined, undefined]
-])('prepares a lookup only in the public destination field: %s', (dst, value) => {
+])('gives an address its menu: %s', (dst, value) => {
   const detail = connectionDetail({...connections.tcp[0], network: 'tcp', dst}, 'en-US', t, new Map(), false);
   expect(detail?.sections.connection.find(([label]) => label === t('conn.f.dst'))?.[1]).toEqual(value);
+});
+
+it('lists the owner UID only when the backend reports one, zero included', () => {
+  const uid = (owner_uid: number | null) =>
+    connectionDetails({...connections.tcp[0], owner_uid}, 'en-US').connection.find(([key]) => key === 'conn.f.ownerUid')?.[1];
+  expect(uid(10042)).toBe('10042');
+  expect(uid(0)).toBe('0');
+  expect(uid(null)).toBeUndefined();
 });

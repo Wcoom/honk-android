@@ -22,6 +22,7 @@ fn pair(mut mock: MockEbpfBackend) -> (DecisionFixture, UdpInitLease, PendingUdp
     );
     let fixture = pending_fixture_with(41, mock);
     let lease = match fixture.pending.endpoints.reserve_owned_or_enqueue(
+        honk_datapath::ScopeId::HOST,
         key.client,
         key.destination,
         bytes::Bytes::from_static(b"second"),
@@ -171,6 +172,8 @@ async fn each_batch_item_rechecks_its_own_deadline_before_applying() {
             .backend
             .read()
             .await
+            .tc()
+            .unwrap()
             .conn_state_lookup(&second_id.tuples())
             .unwrap()
             .unwrap()
@@ -264,6 +267,8 @@ async fn cancelled_direct_waiter_leaves_its_lease_and_work_with_the_joined_pump(
             .backend
             .read()
             .await
+            .tc()
+            .unwrap()
             .conn_state_lookup(&fixture.identity.tuples())
             .unwrap()
             .unwrap()
@@ -303,7 +308,9 @@ async fn fence_release_failure_never_acknowledges_an_applied_batch_as_success() 
         *fixture.sink.lock(),
         vec![TestVerdict::Drop { id: 1 }, TestVerdict::Drop { id: 2 }]
     );
-    let backend = fixture.backend.read().await;
+    let backend = tokio::sync::RwLockReadGuard::map(fixture.backend.read().await, |backend| {
+        backend.tc().unwrap()
+    });
     assert!(
         backend
             .udp_flow_owner(
@@ -323,7 +330,9 @@ async fn fence_release_failure_never_acknowledges_an_applied_batch_as_success() 
 async fn cancelling_an_owned_armed_flow_waits_for_activation_instead_of_killing_it() {
     let fixture = pending_fixture(43);
     let pending = Arc::clone(&fixture.pending);
-    let reader = fixture.backend.read().await;
+    let reader = tokio::sync::RwLockReadGuard::map(fixture.backend.read().await, |backend| {
+        backend.tc().unwrap()
+    });
     let identity = fixture.identity;
     let activation =
         tokio::spawn(async move { pending.activate_direct(identity, fixture.lease, 0).await });
@@ -419,7 +428,9 @@ async fn cleanup_of_a_now_armed_request_does_not_stall_the_hold_watchdog() {
 #[tokio::test]
 async fn terminal_verdicts_are_settled_before_another_batched_flow_waits_to_activate() {
     let (fixture, second, second_id) = pair(MockEbpfBackend::new());
-    let reader = fixture.backend.read().await;
+    let reader = tokio::sync::RwLockReadGuard::map(fixture.backend.read().await, |backend| {
+        backend.tc().unwrap()
+    });
     let operation = async {
         tokio::join!(biased;
             fixture.pending.activate_direct(fixture.identity, fixture.lease, 0),
@@ -452,4 +463,75 @@ async fn terminal_verdicts_are_settled_before_another_batched_flow_waits_to_acti
     direct.unwrap();
     proxy.unwrap();
     fixture.pending.shutdown_commit_pump().await.unwrap();
+}
+
+#[tokio::test]
+async fn armed_direct_near_hold_deadline_completes_without_fatal() {
+    let mut fixture = pending_fixture(46);
+    {
+        let cell = fixture.pending.matching_cell(fixture.identity).unwrap();
+        let mut state = cell.state.lock();
+        let CellState::Pending { started_at, .. } = &mut *state else {
+            panic!("pending");
+        };
+        // Simulate policy evaluation consuming nearly the full pre-arm hold budget (#596).
+        *started_at = Instant::now() - HARD_HOLD_TIMEOUT + Duration::from_millis(30);
+    }
+    let pending = Arc::clone(&fixture.pending);
+    let identity = fixture.identity;
+    let reader = tokio::sync::RwLockReadGuard::map(fixture.backend.read().await, |backend| {
+        backend.tc().unwrap()
+    });
+    let activation =
+        tokio::spawn(async move { pending.activate_direct(identity, fixture.lease, 0x1200).await });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let backend = Arc::clone(&fixture.backend);
+    let (entered, blocked) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let blocker = tokio::spawn(async move {
+        let _writer = backend.write().await;
+        entered.send(()).unwrap();
+        released.await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    drop(reader);
+    blocked.await.unwrap();
+    // Hold backend past original started_at + HARD_HOLD_TIMEOUT, but well within armed_at budget.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    activation
+        .await
+        .unwrap()
+        .expect("post-arm activation should get its own activation window");
+    assert!(fixture.fatal.try_recv().is_err());
+    fixture.pending.shutdown_commit_pump().await.unwrap();
+}
+
+#[tokio::test]
+async fn expire_commit_does_not_kill_already_armed_flow() {
+    let mut fixture = pending_fixture(47);
+    let cell = fixture.pending.matching_cell(fixture.identity).unwrap();
+    {
+        let mut state = cell.state.lock();
+        let CellState::Pending {
+            armed, armed_at, ..
+        } = &mut *state
+        else {
+            panic!("pending");
+        };
+        *armed = true;
+        *armed_at = Some(Instant::now());
+    }
+    assert!(matches!(
+        fixture.pending.expire_commit(&cell),
+        PendingUdpDecisionError::ArmedInProgress
+    ));
+    assert!(fixture.fatal.try_recv().is_err());
+    assert!(matches!(
+        &*cell.state.lock(),
+        CellState::Pending { armed: true, .. }
+    ));
 }

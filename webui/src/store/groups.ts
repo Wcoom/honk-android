@@ -9,16 +9,22 @@ import {activationError, etag, finished, settle, readBackUnconfirmed, useAction}
 import {useSharedControl} from './sharedControl';
 import {optionsProbe, probeChoices, probeFallback, useProbeOptions, type ProbeOptions} from './probeOptions';
 import {nodeIndex, useNodes} from './nodes';
-import {useCapabilities} from './runtime';
+import {engineOf} from '../api/engines';
+import {useCapabilities, useVersion} from './runtime';
 // A probe refused after some batches finished: the batches that did finish, and the error that stopped the rest.
 export type PartialProbeError = LocalError & {cause: unknown; partialResult: ProbeResult; completed: number; total: number};
+// The selections each batch's response captured around it, in order. A switch between two batches, as a background
+// evaluation makes, falls outside every pair, so it is not taken for the test's.
+type ProbeSelections = Pick<ProbeResult, 'selection_before' | 'selection_after'>;
+export type GroupProbeResult = ProbeResult & {batches: ProbeSelections[]};
+const selections = ({selection_before, selection_after}: ProbeResult): ProbeSelections => ({selection_before, selection_after});
 export async function probeGroup(
   api: Api,
   capabilities: Capabilities,
   group: Group,
   signal: AbortSignal,
   request: ProbeRequest | null = optionsProbe(capabilities, {type: 'group', group_id: group.id})
-): Promise<ProbeResult> {
+): Promise<GroupProbeResult> {
   const limits = capabilities.resources.probes.limits;
   if (!request || !limits || request.transport.some(transport => !group.capabilities.probe_transports.includes(transport)))
     throw new LocalError('ui.probeUnsupported');
@@ -26,17 +32,20 @@ export async function probeGroup(
   const size = Math.min(limits.max_members_per_job, Math.floor(limits.max_results_per_job / dimensions));
   if (size < 1 || !group.members.length) throw new LocalError('ui.probeUnsupported');
   // honk cannot filter descendant IDs; flat groups can use direct IDs for the same leaves.
-  if (request.members === 'leaves' && (group.members.length <= size || group.members.some(member => member.kind === 'group')))
-    return finished(await settle(api, await api.startProbe(request, signal), signal), 'probe');
-  let result: ProbeResult | undefined;
+  if (request.members === 'leaves' && (group.members.length <= size || group.members.some(member => member.kind === 'group'))) {
+    const result = finished(await settle(api, await api.startProbe(request, signal), signal), 'probe');
+    return {...result, batches: [selections(result)]};
+  }
+  let result: GroupProbeResult | undefined;
   try {
     for (let offset = 0; offset < group.members.length; offset += size) {
       signal.throwIfAborted();
       const members = group.members.slice(offset, offset + size).map(member => member.id);
       const accepted = await api.startProbe({...request, members}, signal);
       const batch = finished(await settle(api, accepted, signal), 'probe');
-      if (!result) result = batch;
+      if (!result) result = {...batch, batches: [selections(batch)]};
       else {
+        result.batches.push(selections(batch));
         result.results.push(...batch.results);
         result.selection_after = batch.selection_after;
         result.selection_changed.tcp ||= batch.selection_changed.tcp;
@@ -107,6 +116,7 @@ export function useGroupControl(id: string, refetchGroups: () => unknown, refetc
   const stored = useProbeOptions();
   const api = getApi();
   const capabilities = useCapabilities().data;
+  const engine = engineOf(useVersion().data);
   const own = useNodes(!shared).data;
   const nodes = shared ? shared.nodes : own;
   const resource = useResource({key: ['group', {id}], every: poll.inventory, fetch: signal => api.group(id, signal)}, {paused});
@@ -114,6 +124,10 @@ export function useGroupControl(id: string, refetchGroups: () => unknown, refetc
   const data = useMemo(() => resource.data && groupActions(resource.data, capabilities), [resource.data, capabilities]);
   const [network, setNetwork] = useSharedControl<GroupSelectionRequest['network']>(`group-network:${id}`, 'both');
   const action = useAction<'selection' | 'probe' | 'config'>({shared: `group-action:${id}`});
+  // A delete reports its failure in its confirmation dialog rather than the card's toast, so it runs on its own.
+  const removal = useAction<'delete'>({rethrow: true});
+  const {run: runRemoval, cancel: cancelRemoval} = removal;
+  const removalPending = removal.busy === 'delete';
   const {run: act} = action;
   // Every control changes what the lists show, so all three refetch once it has gone through.
   const refetchShown = useCallback(() => Promise.all([refetch(), refetchGroups(), refetchNodes()]), [refetch, refetchGroups, refetchNodes]);
@@ -144,7 +158,7 @@ export function useGroupControl(id: string, refetchGroups: () => unknown, refetc
         : [null],
     [resource.data, nodes, nested, leaves]
   );
-  const request = optionsProbe(capabilities, {type: 'group', group_id: id}, stored, resource.data, protocols);
+  const request = optionsProbe(capabilities, {type: 'group', group_id: id}, stored, resource.data, protocols, engine);
   const limits = capabilities?.resources.probes.limits;
   const canProbe =
     request !== null &&
@@ -172,13 +186,14 @@ export function useGroupControl(id: string, refetchGroups: () => unknown, refetc
   return {
     ...resource,
     data,
+    engineId: engine.id,
     // The load error stays with the resource (shown inline); `actionError` is the last control that failed.
     actionError: action.error,
     network,
     setNetwork,
     busy: action.busy,
     canProbe,
-    probeChoices: resource.data ? probeChoices(capabilities, 'group', resource.data, protocols) : [],
+    probeChoices: resource.data ? probeChoices(capabilities, 'group', resource.data, protocols, engine) : [],
     select: useCallback(
       (member_id: string) => run('selection', signal => api.selectGroup(id, {member_id, network}, signal).catch(readBackUnconfirmed(refetchShown, signal))),
       [api, id, network, run, refetchShown]
@@ -193,7 +208,7 @@ export function useGroupControl(id: string, refetchGroups: () => unknown, refetc
           if (!capabilities || !resource.data || (!options && !canProbe)) throw new LocalError('ui.probeUnsupported');
           try {
             const chosen = options ?? stored;
-            const request = optionsProbe(capabilities, {type: 'group', group_id: id}, chosen, resource.data, protocols);
+            const request = optionsProbe(capabilities, {type: 'group', group_id: id}, chosen, resource.data, protocols, engine);
             const result = await probeGroup(api, capabilities, resource.data, signal, request);
             return {...result, fallback: request ? probeFallback(chosen.choice, request) : undefined};
           } catch (error) {
@@ -201,9 +216,34 @@ export function useGroupControl(id: string, refetchGroups: () => unknown, refetc
             throw error;
           }
         }),
-      [api, id, capabilities, resource.data, protocols, stored, canProbe, run, refetchShown]
+      [api, id, capabilities, engine, resource.data, protocols, stored, canProbe, run, refetchShown]
     ),
     patchConfig: patch,
+    canDelete: capabilities?.resources.groups.can_delete === true,
+    removing: removalPending,
+    // Resolves to true once the group is gone, after which the lists that showed it are read again; a 202 waits for the
+    // operation. A 409 or 403 removed nothing and is thrown with the backend's message. A 409 also reads the groups
+    // again, as a node write does, so a retry starts from what is there.
+    remove: useCallback(
+      () =>
+        runRemoval('delete', async signal => {
+          const result = await api.deleteGroup(id, signal).catch(error => {
+            if (error instanceof ApiError && error.status === 409 && error.code === 'state_conflict') void refetchGroups();
+            throw activationError(error) ?? error;
+          });
+          if ('operation_id' in result) finished(await settle(api, result, signal), 'group_delete');
+          void refetchGroups();
+          void refetchNodes();
+          return true as const;
+        }),
+      [api, id, runRemoval, refetchGroups, refetchNodes]
+    ),
+    // The backend may have removed the group before the cancel reached it, so the groups are read again rather than
+    // left to the next poll.
+    cancelRemove: useCallback(() => {
+      if (removalPending) void refetchGroups();
+      cancelRemoval();
+    }, [removalPending, refetchGroups, cancelRemoval]),
     // Turning off a value the group never set clears it again rather than writing false.
     setInterrupt: useCallback(
       (value: boolean) =>

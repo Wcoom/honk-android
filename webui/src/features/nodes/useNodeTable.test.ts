@@ -19,7 +19,7 @@ vi.mock('react-aria-components', async original => ({
   ...(await original<typeof import('react-aria-components')>()),
   useFilter: () => ({contains: (value: string, query: string) => value.includes(query)})
 }));
-vi.mock('../../store', () => ({useNodeProbe: () => probe}));
+vi.mock('../../store', () => ({useNodeProbe: () => probe, useCapabilities: () => ({data: undefined}), useRuntimeOutbounds: () => ({data: undefined})}));
 vi.mock('../../ui/ui', async original => ({...(await original<typeof import('../../ui/ui')>()), toast: vi.fn(), useLinked: () => undefined}));
 vi.mock('../../i18n', async original => {
   const actual = await original<typeof import('../../i18n')>();
@@ -217,4 +217,11 @@ it.each(['group', 'protocol', 'nodeIds'] as const)('clears selection when the %s
   else if (filter === 'protocol') read().setProtocol('vless');
   else overrides = {nodeIds: [nodes[1].id]};
   expect(read().selection.keys.size).toBe(0);
+});
+
+it('offers new group when the group module is writable even with no writable main', () => {
+  overrides = {source: {...input.source, writable: true, groupTarget: {id: 'module'} as NonNullable<typeof input.source.main>}};
+  expect(read().canCreate).toBe(true);
+  read().rows[0].join('/new');
+  expect(input.onNewGroup).toHaveBeenCalledWith(nodes[0]);
 });

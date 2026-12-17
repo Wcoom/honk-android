@@ -67,7 +67,13 @@ export function createMockApi(options: MockOptions = {}): MockApi {
       /* Storage can be unavailable. */
     }
   capabilities = options.capabilities ?? capabilities;
-  const runtime = createRuntime(capabilities, big, () => configuration.flowRecorder(), faults);
+  const runtime = createRuntime(
+    capabilities,
+    big,
+    () => configuration.flowRecorder(),
+    faults,
+    () => inventory.leaves()
+  );
   const geodata = createGeodataState(capabilities, () => inventory.groupIds(), faults);
   const configuration = createConfiguration(
     capabilities,
@@ -118,6 +124,7 @@ export function createMockApi(options: MockOptions = {}): MockApi {
     lifecycle,
     configuration.advance,
     configuration.editSource,
+    configuration,
     network.interrupt,
     geodata,
     faults,

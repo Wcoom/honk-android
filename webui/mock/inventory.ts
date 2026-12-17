@@ -8,8 +8,9 @@ import {found, createPager} from './common';
 import {patchGroupConfig, probeMembers, probeResult, resolveLeaf} from './control';
 import type {MockLifecycle} from './lifecycle';
 import type {MockGeodataState} from './geodata';
+import type {createConfiguration} from './configuration';
 import {activateInventory, writeGroupConfig} from './activation';
-import {quote} from '../src/dae/text';
+import {quote, scanConfig} from '../src/dae/text';
 import {quoteName} from '../src/dae/groups';
 import {readNodeEntries} from '../src/dae/nodes';
 import {readSubscriptionEntries} from '../src/dae/subscriptions';
@@ -23,15 +24,26 @@ function configLine(format: () => string): string {
   }
 }
 
-// Removal edits the main source only, as honk does.
-const removedFromMain = (find: (text: string) => {from: number; to: number} | undefined) => (text: string) => {
-  const entry = find(text);
-  if (!entry) throw new ApiError(404, 'capability_not_supported', 'Only entries of the main source can be removed');
+// An entry's text goes with its lines when nothing else shares them.
+const withoutEntry = (text: string, entry: {from: number; to: number}) => {
   const start = text.lastIndexOf('\n', entry.from - 1) + 1;
   const end = text.indexOf('\n', entry.to) + 1;
   const whole = /^[ \t\r]*$/.test(text.slice(start, entry.from)) && end > 0 && /^[ \t\r]*$/.test(text.slice(entry.to, end - 1));
   return whole ? text.slice(0, start) + text.slice(end) : text.slice(0, entry.from) + text.slice(entry.to);
 };
+// Removal edits the main source only, as honk does.
+const removedFromMain = (find: (text: string) => {from: number; to: number} | undefined) => (text: string) => {
+  const entry = find(text);
+  if (!entry) throw new ApiError(404, 'capability_not_supported', 'Only entries of the main source can be removed');
+  return withoutEntry(text, entry);
+};
+// Every declaration of the group in the source that declares it, last first so earlier offsets stay valid.
+const withoutGroup = (name: string) => (text: string) =>
+  scanConfig(text)
+    .blocks.filter(block => block.name === 'group')
+    .flatMap(block => block.children.filter(entry => entry.name === name))
+    .reverse()
+    .reduce(withoutEntry, text);
 // An entry goes first in its section; a source without the section gets one at the end, as a new group does.
 const intoSection = (text: string, section: string, line: string) => {
   const head = new RegExp(`^${section} \\{\\n`, 'm');
@@ -40,11 +52,13 @@ const intoSection = (text: string, section: string, line: string) => {
 type InventoryApi = Pick<
   Api,
   | 'nodes'
+  | 'node'
   | 'groups'
   | 'group'
   | 'selectGroup'
   | 'clearGroupOverride'
   | 'patchGroup'
+  | 'deleteGroup'
   | 'startProbe'
   | 'providers'
   | 'refreshProvider'
@@ -61,6 +75,7 @@ export function createInventory(
   {enqueue, log, pending}: Pick<MockLifecycle, 'enqueue' | 'log' | 'pending'>,
   advance: () => string,
   editSource: (edit: (text: string) => string, groupName?: string) => Promise<() => string>,
+  groupConfig: Pick<ReturnType<typeof createConfiguration>, 'groupDeclarations' | 'groupReferrers'>,
   interrupt: (groupId: string, network: 'tcp' | 'udp') => boolean,
   geodata: MockGeodataState,
   faults = false,
@@ -95,8 +110,30 @@ export function createInventory(
       const result = nodePage(query?.group_id ? nodes.filter(n => n.group_ids.includes(query.group_id!)) : nodes, query);
       // Each read is a fresh probe round, as each runtime read is a fresh sample, so a latency line keeps moving.
       const probed = new Date().toISOString();
-      const items = result.items.map(item => ({...item, health: item.health.map(row => ({...row, observed_at: probed}))}));
+      // DNS probes run on a slower round of their own, so their rows keep the time they were last probed.
+      const items = result.items.map(item => ({...item, health: item.health.map(row => (row.purpose === 'dns' ? row : {...row, observed_at: probed}))}));
       return {observed_at: observedAt, nodes: items, next_cursor: result.next_cursor};
+    },
+    // The node detail adds each health row's last successful samples (embed-v2), oldest first.
+    node: async (id, signal) => {
+      signal?.throwIfAborted();
+      const node = nodes.find(n => n.id === id);
+      if (!node) throw new ApiError(404, 'not_found', 'No such node');
+      const now = Date.now();
+      return {
+        ...structuredClone(node),
+        health: node.health.map(row => ({
+          ...row,
+          observed_at: new Date(now).toISOString(),
+          history:
+            row.latency_ms === null
+              ? []
+              : Array.from({length: 10}, (_, i) => ({
+                  observed_at: new Date(now - (9 - i) * 30_000).toISOString(),
+                  latency_ms: Math.round(row.latency_ms! * (1 + 0.18 * Math.sin(i * 1.7 + row.latency_ms!)))
+                }))
+        }))
+      };
     },
     groups: async signal => {
       signal?.throwIfAborted();
@@ -107,6 +144,7 @@ export function createInventory(
         icon: g.icon,
         config_revision: g.config_revision,
         policy: {...g.policy},
+        exit: g.config.exit,
         member_count: g.members.length,
         selection: {tcp_member_id: g.runtime.selection.tcp?.member_id ?? null, udp_member_id: g.runtime.selection.udp?.member_id ?? null}
       }));
@@ -204,6 +242,47 @@ export function createInventory(
         const revision = activate();
         return {group_id: groupId, config_revision: revision};
       });
+    },
+    // honk's order: an unknown id deletes nothing; a group declared in no source or more than once, or in a read-only
+    // source, is refused; then anything that still names it.
+    deleteGroup: async (groupId, signal) => {
+      signal?.throwIfAborted();
+      if (!capabilities.resources.groups.can_delete || !capabilities.resources.config.writable)
+        throw new ApiError(404, 'capability_not_supported', 'Group deletion is unavailable');
+      const group = groups.find(g => g.id === groupId);
+      if (!group) return {deleted: 0};
+      if (updating.has(groupId)) throw new ApiError(409, 'state_conflict', 'Group update is pending');
+      const declared = await groupConfig.groupDeclarations(group.name);
+      if (!declared.length) throw new ApiError(403, 'permission_denied', 'No source declares this group', null, {reason: 'not_source_owned'});
+      if (declared.length > 1)
+        throw new ApiError(409, 'state_conflict', 'This group is declared more than once', null, {
+          reason: 'declared_more_than_once',
+          sources: [...new Set(declared.map(source => source.path))]
+        });
+      if (!declared[0].writable)
+        throw new ApiError(403, 'permission_denied', 'The source declaring this group is not writable', null, {reason: declared[0].read_only_reason});
+      // Lists that name nothing are left out; the fallback flag always goes.
+      const refs = await groupConfig.groupReferrers(group.name);
+      const download = geodata.settings().download;
+      const details = Object.fromEntries(
+        Object.entries({
+          routing_rules: refs.routingRules,
+          routing_fallback: refs.routingFallback,
+          dns_upstreams: refs.dnsUpstreams,
+          groups: refs.groups.flatMap(name => groups.filter(g => g.name === name).map(g => g.id)),
+          download_routes: download.route === 'group' && download.group_id === groupId ? ['assets.geodata.route'] : [],
+          providers: refs.subscriptions.map(tag => providers.find(provider => provider.name === tag)?.id ?? tag)
+        }).filter(([, value]) => typeof value === 'boolean' || value.length)
+      );
+      if (refs.routingFallback || Object.keys(details).length > 1)
+        throw new ApiError(409, 'state_conflict', 'Configuration still names this group', null, details);
+      const activate = await editSource(withoutGroup(group.name), group.name);
+      log('info', 'honk::config', 'Group removed.', {group: group.name});
+      const finish = () => {
+        activate();
+        return {deleted: 1};
+      };
+      return acceptWrites ? enqueue('group_delete', finish) : finish();
     },
     startProbe: async (request, signal) => {
       signal?.throwIfAborted();
@@ -398,6 +477,7 @@ export function createInventory(
   };
   return {
     api,
+    leaves: () => ({nodes, groups}),
     groupNames: () => new Set(groups.map(group => group.name)),
     groupIds: () => new Set(groups.map(group => group.id)),
     activate: (text: string, revision: string) => activateInventory(text, revision, nodes, groups, providers)

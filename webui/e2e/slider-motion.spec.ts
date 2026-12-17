@@ -7,7 +7,7 @@ const cases: Array<{name: string; route: string; marker: string; pick: (page: Pa
   {
     name: 'segmented control',
     route: 'activity',
-    marker: '[data-instance="mode"] .rp-seg > .rp-slider',
+    marker: '[data-instance="exit"] .rp-seg > .rp-slider',
     pick: page => page.getByRole('radiogroup', {name: 'Outbound mode'}).getByRole('radio', {name: 'Global', exact: true}),
     axis: 'x'
   },
@@ -30,7 +30,8 @@ const cases: Array<{name: string; route: string; marker: string; pick: (page: Pa
 test.use({viewport: {width: 1920, height: 1080}, reducedMotion: 'no-preference'});
 
 for (const c of cases) {
-  test(`the ${c.name} marker slides to the item a pointer presses`, async ({page}) => {
+  test(`the ${c.name} marker slides to the item a pointer presses`, async ({page, browserName}) => {
+    test.skip(browserName !== 'chromium', 'slows the page animations through the DevTools protocol, which only Chromium offers');
     await page.goto(`/#/${c.route}`);
     const marker = page.locator(c.marker);
     const item = c.pick(page);

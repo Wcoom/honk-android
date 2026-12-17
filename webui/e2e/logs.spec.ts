@@ -1,4 +1,4 @@
-import {downloadText, expect, expectLoadFailures, fulfillStream, mockBackend, scrollTableToEnd, tableGeometry, test} from './fixtures';
+import {downloadText, expect, expectLoadFailures, fulfillStream, mockBackend, scrollTableToEnd, tableGeometry, test, grantClipboard} from './fixtures';
 
 test('logs filter the stream, pause incoming rows, export and clear', async ({page}) => {
   const {api} = await mockBackend(page);
@@ -205,8 +205,8 @@ test('the log toolbar opens the recording settings', async ({page}) => {
   await expect(page).toHaveURL(/#\/logs$/);
 });
 
-test('a log row copies its record as the export writes it without opening the detail', async ({page, context}) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+test('a log row copies its record as the export writes it without opening the detail', async ({page}) => {
+  await grantClipboard(page);
   const {api} = await mockBackend(page);
   const runtime = await api.runtime();
   await page.route('**/api/v1/logs?*', route =>
@@ -266,3 +266,20 @@ for (const width of [1280, 390]) {
     }
   });
 }
+
+test("the activity card notes this page's buffer and, apart from it, the backend replay capacity", async ({page}) => {
+  const {api} = await mockBackend(page);
+  const runtime = await api.runtime();
+  const replay = (await api.runtimeSettings()).log!.buffered_records!;
+  await page.route('**/api/v1/logs?*', route =>
+    fulfillStream(route, [
+      {id: 'ready:0', event: 'stream.ready', data: {instance_id: runtime.instance_id, observed_at: runtime.observed_at}},
+      {id: 'log:1', event: 'log', data: {ts: runtime.observed_at, level: 'warn', target: 'honk::dns', message: 'DNS slow', fields: null}}
+    ])
+  );
+  await page.goto('/#/logs');
+  const card = page.getByRole('region', {name: 'Log activity over time', exact: true});
+  await expect(card).toContainText(
+    `From the latest 1 record; this page keeps up to 1,000. The backend keeps up to ${replay.toLocaleString('en-US')} for replay.`
+  );
+});

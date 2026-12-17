@@ -2,6 +2,7 @@ import {groupConfigLabels, healthStatus, type OutboundCatalogue} from '../shared
 import {compareNames} from '../../i18n/format';
 import {enumLabel} from '../../i18n/enum';
 import type {Group, HealthObservation, JsonPatch, Node, ProbeResult, Provider} from '../../api/model';
+import type {Engine} from '../../api/engines';
 import type {Key} from '../../i18n';
 import {compareLatency, foldFamilies, healthMillis, measured, safeHttpUrl, type MessageRef} from '../../api/selectors';
 import {groupPolicyText} from '../shared/policyText';
@@ -10,13 +11,13 @@ import type {Help, NodeStatus, KvItem} from '../../ui/ui';
 import {builtinOutboundNames} from '../../dae/vocab';
 import {regionOf} from '../shared/geo';
 import type {PartialProbeError} from '../../store/groups';
-import {errorText} from '../../api/error';
+import {ApiError, errorText} from '../../api/error';
 import {within} from '../../shell/route';
 import {subscriptionNames} from '../shared/subscriptionNames';
 import type {SubscriptionText} from '../../dae/subscriptions';
 const units: Record<string, Key> = {check_interval: 'ui.seconds', idle_timeout: 'ui.seconds', tolerance: 'ui.latency'};
 // Known fields get a label and a unit; anything the contract adds later shows its raw name.
-export function groupConfigFields(group: Group): Array<[Key | MessageRef, string | MessageRef]> {
+export function groupConfigFields(group: Group, t: Translator): Array<[Key | MessageRef, string | MessageRef]> {
   return Object.entries(group.config)
     .filter(([, value]) => value !== null)
     .map(([key, value]) => {
@@ -24,6 +25,8 @@ export function groupConfigFields(group: Group): Array<[Key | MessageRef, string
       if (typeof value === 'boolean') return [label, {key: value ? 'ui.yes' : 'ui.no'}];
       if (typeof value === 'number' && units[key]) return [label, {key: units[key], params: {n: value}}];
       if (key === 'default_member_id') return [label, group.members.find(member => member.id === value)?.name ?? String(value)];
+      if (key === 'member_ids' && Array.isArray(value))
+        return [label, value.map(id => group.members.find(member => member.id === id)?.name ?? String(id)).join(t('ui.listSeparator'))];
       return [label, typeof value === 'object' ? JSON.stringify(value) : String(value)];
     });
 }
@@ -105,6 +108,27 @@ export function actionErrorText(error: Error, t: Translator, showRequestId = tru
   const {completed, total, cause} = error as PartialProbeError;
   const progress = t('policy.probePartial', {done: completed, n: total, error: errorText(cause, t, showRequestId)});
   return t('ui.valuePair', {label: errorText(error, t, showRequestId), value: progress});
+}
+// What a refused group delete says still names the group, one line each: groups and subscriptions by the names the
+// page has for their ids, routing rules by their 1-based place, and DNS upstreams and download routes as written.
+type Named = ReadonlyArray<{id: string; name: string}>;
+export function groupReferenceLines(error: unknown, groups: Named, providers: Named, t: Translator): string[] | undefined {
+  if (!(error instanceof ApiError && error.status === 409 && error.code === 'state_conflict')) return undefined;
+  const details = (error.details ?? {}) as Record<string, unknown>;
+  const list = (key: string, line: (item: string) => string) => {
+    const value = details[key];
+    return Array.isArray(value) ? value.map(item => line(String(item))) : [];
+  };
+  const nameOf = (items: Named, id: string) => items.find(item => item.id === id)?.name ?? id;
+  const lines = [
+    ...list('routing_rules', n => t('policy.deleteRef.rule', {n})),
+    ...(details.routing_fallback === true ? [t('policy.deleteRef.fallback')] : []),
+    ...list('dns_upstreams', name => t('policy.deleteRef.upstream', {name})),
+    ...list('groups', id => t('policy.deleteRef.group', {name: nameOf(groups, id)})),
+    ...list('download_routes', path => t('policy.deleteRef.download', {path})),
+    ...list('providers', id => t('policy.deleteRef.subscription', {name: nameOf(providers, id)}))
+  ];
+  return lines.length ? lines : undefined;
 }
 const unknownReasons = new Map<string | null, Key>([
   ['deadline', 'policy.probeReason.deadline'],
@@ -231,7 +255,14 @@ export function selectionSummary(g: Pick<Group, 'runtime'>, members: MemberView[
   const id = tcp ?? udp;
   return {text: t('policy.summary', {member: id ? name(id) : t('policy.noneSelected')})};
 }
-export function policyCardView(g: Group, members: MemberView[], network: 'both' | 'tcp' | 'udp', t: Translator, outbounds?: OutboundCatalogue) {
+export function policyCardView(
+  g: Group,
+  members: MemberView[],
+  network: 'both' | 'tcp' | 'udp',
+  t: Translator,
+  outbounds?: OutboundCatalogue,
+  engine: Engine['id'] = 'honk'
+) {
   const tcp = g.runtime.selection.tcp?.member_id;
   const udp = g.runtime.selection.udp?.member_id;
   const selectable = g.policy.kind === 'selector' && g.capabilities.can_select;
@@ -244,7 +275,7 @@ export function policyCardView(g: Group, members: MemberView[], network: 'both' 
   return {
     id: g.id,
     name: g.name,
-    policy: groupPolicyText(g.policy, t),
+    policy: groupPolicyText(g.policy, t, engine),
     selected: network === 'tcp' ? tcp : network === 'udp' ? udp : tcp === udp ? tcp : undefined,
     // Both networks on different members: neither is the selection, so each is marked with the network it carries.
     marks: network === 'both' && tcp && udp && tcp !== udp ? {[tcp]: t('ui.tcp'), [udp]: t('ui.udp')} : undefined,
@@ -261,7 +292,7 @@ export function policyCardView(g: Group, members: MemberView[], network: 'both' 
     healthy: t('policy.healthy', {n: healthy}),
     down: down ? t('policy.down', {n: down}) : null,
     untested: untested ? t('policy.untested', {n: untested}) : null,
-    fields: groupConfigFields(g)
+    fields: groupConfigFields(g, t)
       .filter(([key]) => !(interruptable && key === 'policy.cfg.interruptConnections'))
       .map(([key, value]): KvItem => ({
         label: typeof key === 'string' ? t(key) : t(key.key, key.params),

@@ -13,7 +13,15 @@ const extensions = {
       repo: 'Wcoom/honk-android',
       asset: 'honk-android-arm64',
       target: 'aarch64-unknown-linux-musl'
-    }
+    },
+    // The mock serves none of these yet; the contract requires each to be reported.
+    config_revision: {available: false},
+    node_share_link: {available: false},
+    provider_edit: {available: false},
+    runtime_mode: {available: false, writable: false},
+    runtime_usage: {available: true, retention_days: 90},
+    // embed-v2, temporary until the contract carries it (src/api/embedv2.ts).
+    exit_ip: {available: true}
   }
 };
 export const capabilities: Capabilities = {
@@ -86,7 +94,7 @@ export const capabilities: Capabilities = {
         'geodata'
       ]
     },
-    groups: {available: true, config_patch: true, selection: true, max_patch_operations: 32},
+    groups: {available: true, config_patch: true, selection: true, max_patch_operations: 32, can_delete: true},
     probes: {
       available: true,
       targets: ['node', 'group'],
@@ -159,7 +167,7 @@ export const capabilitiesBase: Capabilities = {
   profiles: ['base'],
   resources: {
     ...standardResources,
-    groups: {...capabilities.resources.groups, config_patch: false},
+    groups: {...capabilities.resources.groups, config_patch: false, can_delete: false},
     runtime_outbounds: {available: false},
     traffic_history: {available: false},
     memory_history: {available: false},

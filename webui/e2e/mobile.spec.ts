@@ -74,6 +74,9 @@ test('another page opens at its top, while a change within the page keeps the sc
     };
   }
   await page.goto('/#/activity');
+  // The page's own reads add cards above the reader's place, and WebKit moves the offset with them; the change under test
+  // starts from the settled page.
+  if (!isLive) await expect(page.getByRole('region', {name: 'Getting started'})).toBeVisible();
   // The tiles fill in as their reads arrive, so the page may not reach 400 px on the first try.
   await expect.poll(() => page.evaluate(() => (scrollTo(0, 400), scrollY))).toBe(400);
   await page.evaluate(() => {
@@ -148,10 +151,17 @@ test('language, theme and palette are each two taps away in the overflow menu', 
   const [moreRect, reportRect, firstRect] = [await box(more), await box(report), await box(top.locator('.rp-actions button:visible').first())];
   expect(moreRect.x + moreRect.width).toBeGreaterThan((await box(top)).width - 24);
   expect(reportRect.x + reportRect.width).toBeLessThanOrEqual(firstRect.x);
-  // The menu is three short rows, each naming its current value, then Reload honk and the Backend row; a row opens its
+  // The menu is four short rows, each naming its current value, then Reload honk and the Backend row; a row opens its
   // choices in the same popover.
   await more.click();
-  await expect(page.getByRole('menuitem')).toHaveText(['LanguageEnglish', 'ThemeLight', 'PaletteRosé Pine Moon', 'Reload honk', 'Backend']);
+  await expect(page.getByRole('menuitem')).toHaveText([
+    'LanguageEnglish',
+    'ThemeLight',
+    'PaletteRosé Pine Moon',
+    'Switch configurationBackup 1',
+    'Reload honk',
+    'Backend'
+  ]);
   // Reload from the menu still asks first.
   await page.getByRole('menuitem', {name: 'Reload honk'}).click();
   const confirm = page.getByRole('dialog', {name: 'Reload honk?'});
@@ -188,11 +198,11 @@ test.describe('with the scheme left to the system', () => {
       await expect(page.locator('html')).toHaveAttribute('data-scheme', scheme);
       await page.locator('.rp-top').getByRole('button', {name: 'More options'}).click();
       const icons = page.locator('.rp-subitem .ic > *');
-      await expect(icons).toHaveCount(5);
+      await expect(icons).toHaveCount(6);
       // Read until every icon settles: one read right after the menu opened once caught an icon 10px wide in CI.
       await expect
         .poll(() => icons.evaluateAll(els => els.map(el => [el.getBoundingClientRect().width, el.getBoundingClientRect().height])))
-        .toEqual(Array(5).fill([16, 16]));
+        .toEqual(Array(6).fill([16, 16]));
       await page.keyboard.press('Escape');
     }
   });
@@ -630,10 +640,15 @@ test('the DNS cache says in view that the backend cannot clear or delete entries
 
 test('the outbound mode keeps Apply disabled without a line until a mode is picked', async ({page}) => {
   await page.goto('/#/activity');
-  const apply = page.locator('[data-instance="mode"]').getByRole('button', {name: 'Apply', exact: true});
+  const apply = page.locator('[data-instance="exit"]').getByRole('button', {name: 'Apply', exact: true});
   await expect(apply).toBeDisabled();
   await expect(page.getByText('No changes to apply', {exact: true})).toHaveCount(0);
-  await page.getByRole('radiogroup', {name: 'Outbound mode'}).getByRole('radio', {name: 'Direct', exact: true}).click();
+  // On a phone the outbound card's mode control is its picker.
+  await page
+    .locator('[data-instance="exit"]')
+    .getByRole('button', {name: /Outbound mode/})
+    .click();
+  await page.getByRole('option', {name: 'Direct', exact: true}).click();
   await expect(apply).toBeEnabled();
 });
 

@@ -6,7 +6,7 @@ import {ChartTip, useChartTip} from './tip';
 import {useSelection} from './interaction';
 import {donutAngles} from './layout';
 
-export function DonutPlot({label, rows}: {label: string; rows: Array<{name: string; value: number | null; text: string; color: string}>}) {
+export function DonutPlot({label, rows}: {label: string; rows: Array<{id?: string; name: string; value: number | null; text: string; color: string}>}) {
   const t = useT();
   const [ref, size] = useContentSize<HTMLDivElement>(Math.round, 120);
   const {tip, showAt, hide} = useChartTip();
@@ -46,7 +46,7 @@ export function DonutPlot({label, rows}: {label: string; rows: Array<{name: stri
       lines: [t('ui.valuePair', {label: row.name, value: t('ui.share', {bytes: row.text, percent: String(row.value)})})]
     });
   });
-  const selection = useSelection(data.length, select, clear);
+  const selection = useSelection(data.length, select, clear, tip);
   return (
     <div ref={ref} style={{height: '100%', width: '100%', position: 'relative'}} onPointerLeave={selection.onPointerLeave}>
       <ChartTip tip={tip} />
@@ -63,11 +63,12 @@ export function DonutPlot({label, rows}: {label: string; rows: Array<{name: stri
           onFocus={data.length ? selection.onFocus : undefined}
           onBlur={selection.onBlur}
           onKeyDown={data.length ? selection.onKeyDown : undefined}
+          data-chart-keys={selection['data-chart-keys']}
         >
           <g transform={`translate(${width / 2},${height / 2})`}>
             {sectors.map((sector, index) => (
               <path
-                key={data[index].name}
+                key={data[index].id ?? data[index].name}
                 d={ring({...sector, endAngle: Math.min(sector.endAngle, sector.startAngle + (359.999 * Math.PI) / 180)}) ?? undefined}
                 fill={data[index].color}
                 stroke="none"

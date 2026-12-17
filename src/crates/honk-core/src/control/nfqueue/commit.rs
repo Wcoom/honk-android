@@ -174,7 +174,8 @@ impl PendingUdpVerdicts {
     pub(super) fn expire_commit(&self, cell: &Arc<FlowCell>) -> PendingUdpDecisionError {
         let armed = matches!(&*cell.state.lock(), CellState::Pending { armed: true, .. });
         if armed {
-            self.fail_armed(cell, cell.identity);
+            // Unarmed waiters/watchdog timeouts must never kill an actively
+            // armed flow whose `finish_armed_direct` is still activating (#596).
             PendingUdpDecisionError::ArmedInProgress
         } else {
             self.expire_unarmed_pending(cell, cell.identity)
@@ -232,10 +233,12 @@ impl PendingUdpVerdicts {
         }));
         completed.resize_with(batch.len(), || Completion::NotRun);
         let result = blocking_section(|| {
-            backend.commit_udp_batch(requests, &mut |index, apply| {
-                completed[index] = self.apply_pending_commit(&batch[index], apply)?;
-                Ok(())
-            })
+            backend
+                .tc_mut()?
+                .commit_udp_batch(requests, &mut |index, apply| {
+                    completed[index] = self.apply_pending_commit(&batch[index], apply)?;
+                    Ok(())
+                })
         });
         drop(backend);
         self.reject_expired_commits(expired);
@@ -323,6 +326,7 @@ impl PendingUdpVerdicts {
         }
         let CellState::Pending {
             armed,
+            armed_at,
             cancelling,
             verdicts,
             ..
@@ -346,6 +350,7 @@ impl PendingUdpVerdicts {
         let completion = match request.transition {
             UdpDecisionTransition::ArmDirect(_) => {
                 *armed = true;
+                *armed_at = Some(Instant::now());
                 Completion::Armed
             }
             UdpDecisionTransition::ActivateProxy(_, _) | UdpDecisionTransition::Block => {
@@ -411,6 +416,7 @@ fn commit_queue_rejects_work_beyond_its_hard_bound() {
         .take()
         .unwrap();
     let identity = PendingUdpIdentity::new(
+        honk_datapath::ScopeId::HOST,
         FlowKey::new(
             "192.0.2.1:40000".parse().unwrap(),
             "198.51.100.1:443".parse().unwrap(),

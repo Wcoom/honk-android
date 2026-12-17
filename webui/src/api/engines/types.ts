@@ -1,6 +1,18 @@
+import type {writeMode} from '../../dae/outboundMode';
+import type {ProbePolicy} from '../../dae/probes';
+import type {Key} from '../../i18n';
 import type {SettingsSection} from '../../dae/settings';
 import type {TextBlock} from '../../dae/text';
-import type {Capabilities, ConfigRevisionList, ConfigSource, EffectiveConfig, OperationAccepted, RuntimeSettings} from '../model';
+import type {
+  Capabilities,
+  ConfigRevision,
+  ConfigRevisionDetail,
+  ConfigRevisionList,
+  ConfigSource,
+  EffectiveConfig,
+  OperationAccepted,
+  RuntimeSettings
+} from '../model';
 
 // What the engine can be asked about: a capabilities resource, or an action that can be off while its resource is on,
 // named after the contract field that flags it: `manage` (nodes and providers `can_manage`), `subscriptions`
@@ -62,6 +74,7 @@ export type EngineReason =
   | {code: 'state-db-closed'; writeSwitch: string}
   // No setting turns the feature on.
   | {code: 'no-switch'}
+  | {code: 'source-read-only'; message: Key; settings: EngineSetting[]}
   // The running build does not have the feature.
   | {code: 'build-lacks'};
 
@@ -83,6 +96,10 @@ export type ConfigPaths = {
   [path: ConfigRoute<'export'>]: {get: {responses: {200: {content: {'text/plain': string}}}}};
   [path: ConfigRoute<'import'>]: {post: Reply<OperationAccepted, 202> & {requestBody: {content: {'application/json': {replace: boolean}}}}};
   [path: ConfigRoute<'revisions'>]: {get: Reply<ConfigRevisionList>};
+  [path: ConfigRoute<'revisions/{revision}'>]: {
+    get: Reply<ConfigRevisionDetail> & {parameters: {path: {revision: number}}};
+    patch: Reply<ConfigRevision> & {parameters: {path: {revision: number}}; requestBody: {content: {'application/json': {name: string | null}}}};
+  };
   [path: ConfigRoute<'revisions/{revision}/activate'>]: {post: Reply<OperationAccepted, 202> & {parameters: {path: {revision: number}}}};
 };
 // The engine extension that exports, imports and keeps revisions of the configuration.
@@ -94,6 +111,7 @@ export type EngineConfig = {
     export: ConfigRoute<'export'>;
     import: ConfigRoute<'import'>;
     revisions: ConfigRoute<'revisions'>;
+    revision: ConfigRoute<'revisions/{revision}'>;
     activate: ConfigRoute<'revisions/{revision}/activate'>;
   };
   // The export's file name, from its Content-Disposition.
@@ -102,8 +120,18 @@ export type EngineConfig = {
 
 // An engine's explanations for what the native API contract states without a reason. An engine that does not know a
 // reason says nothing, so the page falls back to what the contract says.
-export type Engine = {
-  id: 'honk' | 'unknown';
+export type Engine = ProbePolicy & {
+  id: 'dae' | 'honk' | 'unknown';
+  groupSource?(sources: ConfigSource[]): ConfigSource | null;
+  routing: {
+    modeSource(sources: ConfigSource[]): ConfigSource | undefined;
+    acceptsTarget?(name: string): boolean;
+    writeMode: typeof writeMode;
+    templates: 'whole-file' | 'routing-only';
+    readable?(text: string): boolean;
+    readOnlyNote?: Key;
+  } | null;
+  sourceReadOnlyNote?(source: ConfigSource): Key | undefined;
   // Seconds the engine keeps recording flow demand after the last client read or stream; null when it does not say.
   flowDemandGraceSeconds: number | null;
   // Why `subject` is off, given that the capabilities show it is; undefined when the engine does not say.
@@ -117,6 +145,8 @@ export type Engine = {
   // Whether the configuration text is dae's, which doona reads and writes; a page that infers settings from the text
   // or edits it by hand checks this first.
   daeText: boolean;
+  // The module addressed by node DELETE, or null for main-source deletion.
+  nodeModule: string | null;
   nodeLinkSchemes: readonly string[] | null;
   globalSettings: SettingsSection | null;
   // The global settings the engine applies only when it restarts, so a write that changes them is refused.

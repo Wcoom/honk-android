@@ -1,4 +1,4 @@
-import {useCallback, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import {MAX_PAGE, poll} from './cadence';
 import {ApiError, LocalError} from '../api/error';
 import {getApi} from '../api/index';
@@ -7,7 +7,8 @@ import {gated, pageSize, useResource, walk} from './resource';
 import {activationError, finished, settle, useAction, type SucceededResult} from './action';
 import {optionsProbe, probeChoices, probeDefaults, probeFallback, useProbeOptions} from './probeOptions';
 import {foldFamilies} from '../api/selectors';
-import {useCapabilities} from './runtime';
+import {engineOf} from '../api/engines';
+import {useCapabilities, useVersion} from './runtime';
 export function useNodes(enabled = true) {
   const api = getApi();
   return useResource(
@@ -166,18 +167,19 @@ export function useNodeProbe(refetch: () => void) {
   const stored = useProbeOptions();
   const api = getApi();
   const capabilities = useCapabilities();
+  const engine = engineOf(useVersion().data);
   const {busy, run, cancel} = useAction<string>({rethrow: true});
-  const choices = useCallback((node: Node) => probeChoices(capabilities.data, 'node', undefined, [node.protocol]), [capabilities.data]);
+  const choices = useCallback((node: Node) => probeChoices(capabilities.data, 'node', undefined, [node.protocol], engine), [capabilities.data, engine]);
   const one = useCallback(
     async (node: Node, options: typeof stored, signal: AbortSignal) => {
-      const request = optionsProbe(capabilities.data, {type: 'node', node_id: node.id}, options, undefined, [node.protocol]);
+      const request = optionsProbe(capabilities.data, {type: 'node', node_id: node.id}, options, undefined, [node.protocol], engine);
       if (!request) return;
       const accepted = await api.startProbe(request, signal);
       const result = await settle(api, accepted, signal);
       refetch();
       return {...finished(result, 'probe'), fallback: probeFallback(options.choice, request)};
     },
-    [api, capabilities.data, refetch]
+    [api, capabilities.data, engine, refetch]
   );
   const probe = useCallback((node: Node, options = stored) => run(node.id, signal => one(node, options, signal)), [stored, run, one]);
   const probeMany = useCallback(
@@ -210,8 +212,22 @@ export function useNodeProbe(refetch: () => void) {
 }
 export function useGeodata(enabled = true) {
   const api = getApi();
+  // Events announce the end of an update, not its start by another client or the schedule, so an enabled read repeats
+  // at the inventory pace to catch one starting, and at the live pace while one runs. A failed read keeps the last
+  // data: it stops the repeating and no longer counts the update as running, until a manual retry or an event read
+  // succeeds. The cadence is kept here, not in the resource's `every`, which would resubscribe on each change.
   const resource = useResource({key: ['geodata'], every: 0, fetch: signal => api.geodata(signal)}, {enabled});
   const {refetch} = resource;
+  const failed = !!resource.error;
+  const reported = !!resource.data?.updating && !failed;
+  const interval = !enabled || failed ? 0 : reported ? poll.live : poll.inventory;
+  useEffect(() => {
+    if (!interval) return;
+    const id = setInterval(() => {
+      if (!document.hidden) void refetch();
+    }, interval);
+    return () => clearInterval(id);
+  }, [interval, refetch]);
   // One update per backend: the Settings card and a refused write's repair show the same one busy, and it outlives
   // the page that started it.
   const {busy, run} = useAction<'update'>({rethrow: true, shared: 'geodata-update'});
@@ -225,5 +241,5 @@ export function useGeodata(enabled = true) {
       }),
     [api, run, refetch]
   );
-  return {...resource, busy: busy !== null, update};
+  return {...resource, busy: busy !== null || reported, update};
 }

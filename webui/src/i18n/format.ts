@@ -16,25 +16,21 @@ export function relativeStart(startedAt: string | null, locale: string, now = Da
 }
 // The catalogue language for an Intl locale, for formatters that take a locale.
 const langOf = (locale: string) => languages.find(language => language.locale === locale)?.id ?? REFERENCE_LANG;
-const durationUnits = new Map<string, Intl.NumberFormat>();
-/** Seconds (a UInt64 string) as days / hours / minutes; below a minute, seconds. */
+/** Seconds (a UInt64 string) as days / hours / minutes; below a minute, seconds. The catalogue spells each unit, so
+ * every browser spaces a number from its unit alike: ICU data differs, and Safari writes zh-TW `9天`. */
 export function formatDuration(seconds: string | null, locale: string): string {
   if (seconds === null) return '—';
   const total = parseU64(seconds);
   if (total === null) return '—';
+  const lang = langOf(locale);
   const d = total / 86400n,
     h = (total % 86400n) / 3600n,
     m = (total % 3600n) / 60n;
-  const unit = (value: bigint, name: string) => {
-    const key = locale + '/' + name;
-    let formatter = durationUnits.get(key);
-    if (!formatter) durationUnits.set(key, (formatter = new Intl.NumberFormat(locale, {style: 'unit', unit: name, unitDisplay: 'short'})));
-    return formatter.format(value);
-  };
-  if (d > 0n) return translate(langOf(locale), 'ui.duration.dayHour', {days: unit(d, 'day'), hours: unit(h, 'hour')});
-  if (h > 0n) return translate(langOf(locale), 'ui.duration.hourMinute', {hours: unit(h, 'hour'), minutes: unit(m, 'minute')});
-  if (m > 0n) return unit(m, 'minute');
-  return unit(total, 'second');
+  const unit = (n: bigint, key: Key) => translate(lang, key, {n});
+  if (d > 0n) return translate(lang, 'ui.duration.dayHour', {days: unit(d, 'ui.duration.day'), hours: unit(h, 'ui.duration.hour')});
+  if (h > 0n) return translate(lang, 'ui.duration.hourMinute', {hours: unit(h, 'ui.duration.hour'), minutes: unit(m, 'ui.duration.minute')});
+  if (m > 0n) return unit(m, 'ui.duration.minute');
+  return unit(total, 'ui.duration.second');
 }
 // The reader's date order. Automatic follows the browser's first language tag, so an English interface in an
 // Australian browser writes 27/10/26. Day-Month-Year and Month-Day-Year stand for a locale that writes that order, so
@@ -201,7 +197,7 @@ export function formatUnit(value: number | bigint, locale: string, unit: UnitKey
 // Decimal units, scaled in bigint so counters above 2^53 stay exact: one decimal below ten of a unit, whole numbers
 // above. A number (a chart value) is rounded to whole bytes. A value that rounds up to 1000 of a unit takes the next.
 // Null for a missing or negative value.
-function scaleBytes(input: string | bigint | number | null, units: readonly UnitKey[]) {
+function scaleBytes(input: string | bigint | number | null | undefined, units: readonly UnitKey[]) {
   const value =
     typeof input === 'number' ? (Number.isFinite(input) && input >= 0 ? BigInt(Math.round(input)) : null) : typeof input === 'bigint' ? input : parseU64(input);
   if (value === null || value < 0n) return null;
@@ -216,11 +212,11 @@ function scaleBytes(input: string | bigint | number | null, units: readonly Unit
     ? {value: Number(tenths) / 10, digits: 1, unit: units[unit]}
     : {value: (value + scale / 2n) / scale, digits: 0, unit: units[unit]};
 }
-function scaledBytes(input: string | bigint | number | null, locale: string, units: readonly UnitKey[]): string {
+function scaledBytes(input: string | bigint | number | null | undefined, locale: string, units: readonly UnitKey[]): string {
   const scaled = scaleBytes(input, units);
   return scaled ? formatUnit(scaled.value, locale, scaled.unit, scaled.digits) : '—';
 }
-export function formatBytes(input: string | bigint | number | null, locale: string): string {
+export function formatBytes(input: string | bigint | number | null | undefined, locale: string): string {
   return scaledBytes(input, locale, byteUnits);
 }
 // Used bytes out of a whole, the unit written once when both sides share it: 70 / 268 MB, but 461 GB / 1.1 TB.

@@ -118,6 +118,7 @@ test('saving mock reloads and restores the default activity route', async ({page
   await expect(page).toHaveURL(/#\/activity$/);
   // A saved demo profile signs in with its published account, filled in, before the default route.
   await page.goto('/#/');
+  await page.getByRole('radio', {name: 'View the demo'}).click();
   await expect(page.locator('.rp-login-page')).toContainText('Demo account: demo');
   await Promise.all([page.waitForEvent('load'), page.getByRole('button', {name: 'Sign in', exact: true}).click()]);
   await expect(page.locator('.rp-nav[href="#/activity"]')).toHaveAttribute('aria-current', 'page');
@@ -598,8 +599,9 @@ test('About doona lists its links in full-width rows on a phone and keeps its fo
   );
   expect(rows).toHaveLength(3);
   for (const row of rows) expect(row).toEqual(rows[0]);
-  const modal = await dialog.locator('xpath=ancestor::*[contains(@class,"rp-modal")]').boundingBox();
-  expect(844 - (modal!.y + modal!.height)).toBeGreaterThanOrEqual(24);
+  // The dialog is a bottom sheet on a phone, flush with the edge; its footer's padding keeps Close clear of it.
+  const close = await dialog.getByRole('button', {name: 'Close', exact: true}).boundingBox();
+  expect(844 - (close!.y + close!.height)).toBeGreaterThanOrEqual(24);
 });
 
 test('appearance uses labeled pickers with balanced insets and matching type', async ({page}) => {

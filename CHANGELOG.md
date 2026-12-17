@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.0.14 (2026-12-17)
+
+### 合并上游 `daeuniverse/honk`（`7b124ba0`）与 `Zakkaus/doona`（`6e4aef1`）
+- **合并上游 `daeuniverse/honk` 主线 `8b0687bc..7b124ba0`（29 个提交）**：
+  - 完整合入 `#483` sans-io netstack、XDP/TUN 架构与 `honk-dns`/`honk-matcher`/`honk-io`/`honk-datapath`/`honk-netstack`/`honk-xsk` 分拆，接入原生 `/api/v1/x-honk/runtime/mode`、`config_revision`、`node_share_link`、`provider_edit`、`runtime_usage` 接口及 `ci/ebpf-objects.sh` 多对象 eBPF 构建（`honk-ebpf` / `honk-host` / `honk-tun`）；
+  - 完整保留全部 Android GKI 6.1+ / 6.6+ eBPF 数据面适配（`BTF_FUNC_GLOBAL` 校验器优化、高通蜂窝 `sk->sk_mark` 旁路、直连 `TC_ACT_UNSPEC`、WAN/LAN 原生 `direct(must)` UDP 过期续传、ARM64 `kprobe` UDP 追踪、Netlink `clsact`/BTF 回退与根 cgroup 自动升级）、独立 cgroup 内存遥测、核心在线更新（`/api/v1/x-honk/core/update`）与 DNS 韧性补丁，清理早期废弃的 `--host-tproxy` 选项。
+- **合并上游 `Zakkaus/doona` 内嵌前端主线 `2e43b66..6e4aef1`（24 个提交）**：
+  - 接入上游 `#731` 原生 `/api/v1/x-honk/runtime/mode` 出站模式切换、`#734` 新版总览/小组件布局与 `#733` 大小写路径规范化，移除旧版改写配置文件的模式补丁，完整保留标准版与 Lite 版「核心更新」面板。
+
+### 取消自定义 Rust 重构版 BoxProxy 并全面回归官方原版 BoxProxy（Closes #6, #7）
+- 官方原版 **BoxProxy（`com.boxproxy.box`，`>= 26.12.14.dfd5404` / `v386`，官方链接：<https://t.me/zero_o0/341>）** 已原生内置支持 `honk` 核心、`ebpf` 模式、Doona WebUI 及 `Wcoom/honk-android` 核心更新源。
+- 移除本仓库自维护的 `boxproxy/` 纯 Rust 工作区、`build-boxctl.sh`、`build-boxproxy-apk.sh` 与 `patches/boxctl-honk.patch`（同步彻底消除自定义 `boxctl`/`boxbpf-rs` 引发的 `#6`、`#7` 问题），将 `config/config.example.dae`、`.github/workflows/ci.yml`、`skill/honk-android/` 及全部文档路径统一迁移至官方 `com.boxproxy.box`（`/data/user/0/com.boxproxy.box/files/box` 与 `/data/adb/service.d/boxproxy-box.sh`）。
+
+### 前瞻修复 6 项上游 `daeuniverse/honk` 未决 Issues（含回归测试）
+- **`#569`**：修复 `control/reload/transaction.rs` 在 `install_health`（`sync_group_check_urls`）之后才调用 `invalidate_group_health_observations()` 导致热重载后 `HealthHistory` 观测纪元永久为 `None`、探活结果不再更新的缺陷。
+- **`#583` / `#606`**：修复 `dns/transport/udp_pool.rs` 在 PPPoE 重拨或手机 Wi-Fi↔5G 切网触发 `ENETUNREACH`/`EADDRNOTAVAIL`/`ENETDOWN` 时未停止旧 socket 导致直连 UDP DNS 永久卡死的缺陷，并修复 `send()` 失败及 `Retirement::Abandoned` 错误刷新 `last_activity` 的问题（保留 `EMSGSIZE` 不误杀健康 socket）。
+- **`#605`**：修复 `native_api/offline.rs` 离线准入未对跨订阅重复节点去重导致多订阅包含相同节点时地理数据更新报 `dependency_validation_failed` 的缺陷，并在 `geodata.rs` 记录具体诊断原因。
+- **`#596`**：修复 `control/nfqueue/{cell,commit,transition,watchdog}.rs` 中 `ArmDirect` 后复用预武装 `started_at + HARD_HOLD_TIMEOUT` 截止线以及 `expire_commit` 在看门狗/取消竞态中误调用 `fail_armed` 引发 `DirectArmed flow lost its initializer before activation` 致命退出的缺陷。
+- **`#617`**：修复 `lib.rs`、`control/reload/transaction.rs`、`subscription.rs` 中单个节点 TLS 预检失败（如非法 `pinSHA256`）导致整个节点集或订阅被整批拒绝的缺陷，改为 fail-closed 丢弃单个异常节点并输出含节点名与原因的告警。
+- **`#611`**：将 `control/dns_control.rs` 的 `SERVFAIL` WARN 日志改为 `{error:#}` 输出完整错误原因链，配合 `dns/transport/doh.rs` 的 25s/5s HTTP/2 PING 保活主动淘汰陈旧代理 H2 会话。
+
+### 构建与验证（宿主机全量校验；本次无连接 ADB 真机）
+- **eBPF 多对象构建与栈深校验**：`sh src/ci/ebpf-objects.sh build legacy-tc` 通过（`honk-ebpf` 3.0 MB、`honk-host` 27 KB < 32 KB、`honk-tun` 667 KB，均含 `.BTF` 与 `.receipt`）；`stackmap.py` 确认全部 TC 调用链栈深 ≤ 416B（`wan_egress` 416B、`lan_ingress` 352B、`wan_ingress` 288B），路由 TC 函数 `memset`/`memcpy`/`memmove` 调用为 0。
+- **Rust 测试全通过**：`honk-core`（`--features ebpf,native-api,clash-api,rprx` 回归套件 **175/175**）、`honk-config`（**304/304**）、`honk-dns`（**44/44**）、`honk-ebpf-common`（**26/26**）、`honk-outbound`（**1,453/1,453**，2 ignored）全部通过，0 失败。
+- **Doona WebUI 全通过**：标准版与 Lite 版 `pnpm build`、`pnpm typecheck`、`pnpm check:i18n`、`pnpm check:case` 与 **253 个测试文件 / 4,509 项单元测试** 全部通过。
+- **ARM64 静态产物与补丁**：`./build.sh` 成功编译 `honk-core`（44,302,480 字节，static stripped `aarch64` ELF，内嵌多对象 eBPF 与 Doona 标准版/Lite 版前端）；基于 `7b124ba0` 重新生成 [`patches/honk-android.patch`](./patches/honk-android.patch)（81 个文件、8,789 行），正向与反向 `git apply --check` 均通过。
+
 ## v1.0.13 (2026-12-03)
 
 ### 修复 LAN UDP 强制直连过期丢包、非 Android 兼容性与仓库/CI 全量基线（Closes #4）

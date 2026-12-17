@@ -1,5 +1,7 @@
 import type {
   ConfigExport,
+  ConfigRevision,
+  ConfigRevisionDetail,
   ConfigRevisionList,
   Version,
   Capabilities,
@@ -9,6 +11,8 @@ import type {
   TrafficHistoryQuery,
   MemoryHistory,
   MemoryHistoryQuery,
+  HonkUsage,
+  HonkUsageQuery,
   Datapath,
   DatapathDetail,
   RuntimeMemory,
@@ -58,15 +62,18 @@ import type {
   CoreUpdateStatus,
   CoreUpdateApplyResult
 } from './model';
-import type {RoutingTraceRequest, RoutingTraceResponse} from './model';
+import type {HonkRuntimeMode, HonkRuntimeModeWrite, RoutingTraceRequest, RoutingTraceResponse} from './model';
 import type {components} from './types';
 import type {EngineConfig} from './engines';
+import type {ExitIpRequest, ExitIpResult} from './embedv2';
 
 export interface Api {
   // The engine's configuration extension, through the routes `config` names.
   exportConfig(config: EngineConfig, signal?: AbortSignal): Promise<ConfigExport>;
   importConfig(config: EngineConfig, replace: boolean, signal?: AbortSignal): Promise<OperationAccepted>;
   configRevisions(config: EngineConfig, signal?: AbortSignal): Promise<ConfigRevisionList>;
+  configRevision(config: EngineConfig, revision: number, signal?: AbortSignal): Promise<ConfigRevisionDetail>;
+  renameConfigRevision(config: EngineConfig, revision: number, name: string | null, signal?: AbortSignal): Promise<ConfigRevision>;
   activateConfigRevision(config: EngineConfig, revision: number, signal?: AbortSignal): Promise<OperationAccepted>;
   coreUpdateStatus(refresh?: boolean, signal?: AbortSignal): Promise<CoreUpdateStatus>;
   applyCoreUpdate(force?: boolean, signal?: AbortSignal): Promise<CoreUpdateApplyResult>;
@@ -75,11 +82,17 @@ export interface Api {
   capabilities(signal?: AbortSignal): Promise<Capabilities>;
   runtime(signal?: AbortSignal): Promise<Runtime>;
   runtimeOutbounds(signal?: AbortSignal): Promise<RuntimeOutbounds>;
+  runtimeMode(signal?: AbortSignal): Promise<HonkRuntimeMode>;
+  setRuntimeMode(body: HonkRuntimeModeWrite, signal?: AbortSignal): Promise<HonkRuntimeMode>;
   trafficHistory(query?: TrafficHistoryQuery, signal?: AbortSignal): Promise<TrafficHistory>;
   memoryHistory(query?: MemoryHistoryQuery, signal?: AbortSignal): Promise<MemoryHistory>;
+  usage(query: HonkUsageQuery, signal?: AbortSignal): Promise<HonkUsage>;
+  /** embed-v2: the public address a node's or a group's TCP traffic leaves by; temporary until the contract carries it. */
+  exitIp(request: ExitIpRequest, signal?: AbortSignal): Promise<ExitIpResult>;
   datapath(detail?: DatapathDetail, signal?: AbortSignal): Promise<Datapath>;
   runtimeMemory(signal?: AbortSignal): Promise<RuntimeMemory>;
   nodes(query?: NodeQuery, signal?: AbortSignal): Promise<NodeList>;
+  node(id: string, signal?: AbortSignal): Promise<Node>;
   groups(signal?: AbortSignal): Promise<GroupSummary[]>;
   group(id: string, signal?: AbortSignal): Promise<Group>;
   selectGroup(groupId: string, selection: GroupSelectionRequest, signal?: AbortSignal): Promise<GroupSelectionResult>;
@@ -109,6 +122,7 @@ export interface Api {
   deleteProvider(providerId: string, signal?: AbortSignal): Promise<DeleteCount | OperationAccepted>;
   createNode(request: NodeCreate, signal?: AbortSignal): Promise<Node | OperationAccepted>;
   deleteNode(nodeId: string, signal?: AbortSignal): Promise<DeleteCount | OperationAccepted>;
+  deleteGroup(groupId: string, signal?: AbortSignal): Promise<DeleteCount | OperationAccepted>;
   geodata(signal?: AbortSignal): Promise<GeoData>;
   /** The running generation's rule dictionary; ids match routing trace and flow evidence. */
   rules(signal?: AbortSignal): Promise<RuleList>;
