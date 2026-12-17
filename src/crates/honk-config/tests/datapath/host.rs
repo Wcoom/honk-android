@@ -269,9 +269,11 @@ fn removed_host_xsk_mode_reports_migration_in_each_format() {
 
 #[test]
 fn host_bypass_mark_is_checked_by_operator_and_assembled_validation() {
+    // [honk-android] Default effective_so_mark() is 0x1000_0000 (DAE_BYPASS_MARK)
+    // so low 16 bits remain 0 for Android netd policy routing.
     for (raw, effective) in [
-        (None::<u32>, Some(0x100)),
-        (Some(0), Some(0x100)),
+        (None::<u32>, Some(0x1000_0000)),
+        (Some(0), Some(0x1000_0000)),
         (Some(0x200), Some(0x200)),
         (Some(0x37ff_ffff), Some(0x37ff_ffff)),
         (Some(0x0800_0000), None),
@@ -322,7 +324,7 @@ fn documented_host_only_configuration_is_admitted() {
         let config = parse_dae_config(example).unwrap();
         config.validate().unwrap();
         assert!(!config.global.nfqueue_enable);
-        assert_eq!(config.required_socket_mark(), Some(0x100));
+        assert_eq!(config.required_socket_mark(), Some(0x1000_0000));
         let datapath = config.datapath.unwrap();
         let datapath = datapath.xdp().unwrap();
         assert!(datapath.lan.is_empty() && datapath.wan.is_empty());
