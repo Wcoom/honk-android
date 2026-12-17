@@ -1305,6 +1305,97 @@ trait DaemonManagement: Send {
     async fn shutdown(&mut self, failed: Option<&control::ControlPlane>);
 }
 
+#[cfg(feature = "native-api")]
+const BOXPROXY_CONFIG_WRITE_OVERRIDE: &str =
+    "experimental {\n    native_api {\n        config_write: false\n    }\n}";
+
+/// Resolve the user-authored `.dae` file when official BoxProxy (`boxctl`)
+/// launches `honk` via a generated `run/state/config/startup-config.dae` copy
+/// with an appended `config_write: false` override block.
+#[cfg(feature = "native-api")]
+fn resolve_boxproxy_source_config(
+    startup_config: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    if startup_config.file_name().and_then(|n| n.to_str()) != Some("startup-config.dae") {
+        return None;
+    }
+    let startup_text = std::fs::read_to_string(startup_config).ok()?;
+    if !startup_text
+        .trim_end()
+        .ends_with(BOXPROXY_CONFIG_WRITE_OVERRIDE)
+    {
+        return None;
+    }
+    let honk_dir = data_dir.parent()?;
+    let mut candidates = Vec::new();
+    let default_cfg = honk_dir.join("config.dae");
+    if default_cfg.is_file() {
+        candidates.push(default_cfg);
+    }
+    if let Ok(entries) = std::fs::read_dir(honk_dir) {
+        let mut others: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dae"))
+                    && !candidates.contains(path)
+            })
+            .collect();
+        others.sort();
+        candidates.extend(others);
+    }
+    for candidate in candidates {
+        let Ok(source_text) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        let prefix = source_text.trim_end();
+        if !prefix.is_empty() && startup_text.starts_with(prefix) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// On Android, auto-promote `--store file` to `--store db` when the user's
+/// config explicitly enables authorized `native_api.config_write: true`,
+/// including when launched through official BoxProxy's generated
+/// `startup-config.dae` wrapper.
+#[cfg(feature = "native-api")]
+fn maybe_upgrade_android_store(cli: &mut Cli) {
+    if cli.store != ConfigStore::File {
+        return;
+    }
+    let default_data_dir = std::path::Path::new(honk_config::paths::DEFAULT_DATA_DIR);
+    let boxproxy_source = resolve_boxproxy_source_config(&cli.config, &cli.data_dir);
+    let candidate = boxproxy_source.as_deref().unwrap_or(cli.config.as_path());
+    let Ok(peek) = load_operator_config(&candidate.to_string_lossy(), &mut Vec::new()) else {
+        return;
+    };
+    if !(peek.experimental.native_api.enabled
+        && peek.experimental.native_api.config_write
+        && peek.experimental.native_api.admin_authorized())
+    {
+        return;
+    }
+    let declared = std::path::Path::new(&peek.global.data_dir);
+    if cli.data_dir == default_data_dir && !peek.global.data_dir.is_empty() {
+        cli.data_dir = declared.to_path_buf();
+    }
+    // Fail safe: only auto-promote when `global.data_dir` matches `--data-dir`
+    // or was left at its default `/var/lib/honk` (which `align_data_dir` adopts).
+    if declared != cli.data_dir && declared != default_data_dir {
+        return;
+    }
+    if let Some(source) = boxproxy_source {
+        cli.config = source;
+    }
+    cli.store = ConfigStore::Db;
+}
+
+#[allow(unused_mut)]
 pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
     cli.validate_object_option()?;
     ensure_android_ca_certs_env();
@@ -1316,17 +1407,8 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
     #[cfg(feature = "native-api")]
-    if cli.store == ConfigStore::File
-        && !std::path::Path::new("/var/lib").is_dir()
-        && let Ok(peek) = load_operator_config(&cli.config.to_string_lossy(), &mut Vec::new())
-        && peek.experimental.native_api.enabled
-        && peek.experimental.native_api.config_write
-        && peek.experimental.native_api.admin_authorized()
-    {
-        if !peek.global.data_dir.is_empty() {
-            cli.data_dir = PathBuf::from(&peek.global.data_dir);
-        }
-        cli.store = ConfigStore::Db;
+    if !std::path::Path::new("/var/lib").is_dir() {
+        maybe_upgrade_android_store(&mut cli);
     }
     let mut diagnostics = Vec::new();
     #[cfg(feature = "native-api")]
@@ -2651,5 +2733,94 @@ trojan://PASSWORD@example.com:443?pinSHA256=invalid#bad\n";
                 .any(|d| d.code == "invalid-tls-config" && !d.terminal),
             "{diagnostics:?}"
         );
+    }
+
+    #[cfg(feature = "native-api")]
+    #[test]
+    fn boxproxy_startup_config_promotes_to_db_when_user_config_allows_writes() {
+        use clap::Parser as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let honk_dir = root.path().join("honk");
+        let data_dir = honk_dir.join("data");
+        let run_cfg_dir = root.path().join("run").join("state").join("config");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&run_cfg_dir).unwrap();
+
+        let user_cfg = honk_dir.join("config.dae");
+        let user_text = format!(
+            "global {{\n  data_dir: '{}'\n}}\nexperimental {{\n  native_api {{\n    enabled: true\n    listen: '127.0.0.1:9527'\n    allow_anonymous_loopback: true\n    config_write: true\n  }}\n}}\nrouting {{ fallback: direct }}\n",
+            data_dir.display()
+        );
+        std::fs::write(&user_cfg, &user_text).unwrap();
+
+        let startup_cfg = run_cfg_dir.join("startup-config.dae");
+        let startup_text = format!(
+            "{user_text}\n\nglobal {{\n    data_dir: '{}'\n}}\nexperimental {{\n    native_api {{\n        config_write: false\n    }}\n}}\n",
+            data_dir.display()
+        );
+        std::fs::write(&startup_cfg, &startup_text).unwrap();
+
+        let mut cli = Cli::try_parse_from([
+            "honk-core",
+            "-c",
+            startup_cfg.to_str().unwrap(),
+            "-d",
+            data_dir.to_str().unwrap(),
+            "--store",
+            "file",
+        ])
+        .unwrap();
+        super::maybe_upgrade_android_store(&mut cli);
+        assert_eq!(cli.store, super::ConfigStore::Db);
+        assert_eq!(cli.config, user_cfg);
+        assert_eq!(cli.data_dir, data_dir);
+
+        // User explicitly setting `config_write: false` keeps read-only file store.
+        std::fs::write(&user_cfg, user_text.replace("config_write: true", "config_write: false"))
+            .unwrap();
+        std::fs::write(
+            &startup_cfg,
+            startup_text.replace("config_write: true", "config_write: false"),
+        )
+        .unwrap();
+        let mut cli_ro = Cli::try_parse_from([
+            "honk-core",
+            "-c",
+            startup_cfg.to_str().unwrap(),
+            "-d",
+            data_dir.to_str().unwrap(),
+            "--store",
+            "file",
+        ])
+        .unwrap();
+        super::maybe_upgrade_android_store(&mut cli_ro);
+        assert_eq!(cli_ro.store, super::ConfigStore::File);
+        assert_eq!(cli_ro.config, startup_cfg);
+
+        // Explicit mismatched `data_dir` stays fail-safe in file store.
+        let bad_user = user_text.replace(&data_dir.display().to_string(), "/tmp/other-honk-data");
+        std::fs::write(&user_cfg, &bad_user).unwrap();
+        std::fs::write(
+            &startup_cfg,
+            format!(
+                "{bad_user}\n\nglobal {{\n    data_dir: '{}'\n}}\nexperimental {{\n    native_api {{\n        config_write: false\n    }}\n}}\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let mut cli_mismatch = Cli::try_parse_from([
+            "honk-core",
+            "-c",
+            startup_cfg.to_str().unwrap(),
+            "-d",
+            data_dir.to_str().unwrap(),
+            "--store",
+            "file",
+        ])
+        .unwrap();
+        super::maybe_upgrade_android_store(&mut cli_mismatch);
+        assert_eq!(cli_mismatch.store, super::ConfigStore::File);
+        assert_eq!(cli_mismatch.config, startup_cfg);
     }
 }

@@ -63,7 +63,7 @@
   - 允许守护进程 `--store db` 与本机回环 `clash_api`（`127.0.0.1:9090`）共存，同时驱动官方 BoxProxy 原生「面板」与「WebUI（Doona）」。
   - `native_api/store/startup.rs` 将 `same_data_dir` 升级为 `align_data_dir`：配置未显式声明 `global.data_dir`（仍为默认 `/var/lib/honk`）时自动采用 `--data-dir` 并同步忽略首次导入校验差异，显式配置为不同目录时仍严格拒绝，解决默认配置搭配 `-d <dir> --store db` 启动直接退出的问题。
   - `native_api/dns/cache.rs` 如实上报 `coverage.persistent`（改为读取 `state.dns.persistence().is_some()` 而非硬编码 `false`），使 Doona 准确显示 DNS 持久化缓存状态。
-  - Android 平台（非 `/var/lib` 数据目录）在满足管理授权时自动提升为 `ConfigStore::Db` 并默认启用常驻后台流程记录（`RecorderMode::On`）。
+  - Android 平台（无 `/var/lib`）在满足管理授权时自动提升为 `ConfigStore::Db` 并默认启用常驻后台流程记录（`RecorderMode::On`）；针对官方 BoxProxy（`boxctl`）以生成的 `run/state/config/startup-config.dae`（末尾强制追加 `config_write: false`）与 `--store file` 拉起 `honk` 的行为，自动匹配同目录真实用户 `.dae` 源配置（要求前缀完全匹配且用户显式配置 `config_write: true`、通过管理授权且 `data_dir` 与 `--data-dir` 一致或为默认值）后还原源路径并提升为 `--store db`，在用户关闭 `config_write` 或启用 BoxProxy 配置改写时保持只读/文件模式零干扰。
 - `crates/honk-core/src/lib.rs`（`ensure_dedicated_cgroup()`）、`crates/honk-core/src/native_api/telemetry.rs`：
   - 当 `honk-core` 运行于 Android 根 cgroup 时，自动开启 `cgroup.subtree_control` `+memory` 并迁入独立叶子 cgroup `/sys/fs/cgroup/honk`（无 cgroup v2 memory 时回退 cgroup v1 memory 挂载点），同时声明 `cgroup.limit_bytes` 使 Doona 完整显示内存板块全部指标。
 - `crates/honk-core/src/native_api/{core_update.rs,types.rs}`、`crates/honk-core/src/{main.rs,native_api.rs}` 与 `webui/`：
