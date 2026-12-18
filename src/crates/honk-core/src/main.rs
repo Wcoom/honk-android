@@ -45,9 +45,26 @@ fn main() -> anyhow::Result<()> {
     #[cfg(all(feature = "jemalloc", target_os = "linux"))]
     disable_transparent_huge_pages()?;
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    // Cap worker threads on mobile/Android (no /var/lib) to reduce cross-cluster
+    // IPIs and avoid waking prime big cores for background timers; overridable
+    // via HONK_WORKER_THREADS.
+    let worker_threads = std::env::var("HONK_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .or_else(|| {
+            (!std::path::Path::new("/var/lib").is_dir()).then(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().min(4))
+                    .unwrap_or(4)
+            })
+        });
+    if let Some(n) = worker_threads {
+        builder.worker_threads(n);
+    }
+    let runtime = builder.build()?;
     block_on_worker(&runtime, async_main())
 }
 

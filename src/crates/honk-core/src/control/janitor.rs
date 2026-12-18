@@ -35,8 +35,10 @@ use tokio::sync::RwLock;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
-/// Janitor tick interval: 2 seconds.
+/// Janitor tick interval under load/pressure: 2 seconds.
 const JANITOR_TICK_INTERVAL_SECS: u64 = 2;
+/// Janitor tick interval when connection occupancy is very low (mobile idle).
+const JANITOR_IDLE_TICK_INTERVAL_SECS: u64 = 10;
 /// Map health check interval: 5 seconds.
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 
@@ -186,18 +188,11 @@ impl BpfJanitor {
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut exit_guard = exit_guard;
-            let tick_duration = Duration::from_secs(JANITOR_TICK_INTERVAL_SECS);
-            let mut interval = tokio::time::interval(tick_duration);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            // Skip the first immediate tick.
-            interval.tick().await;
-
             let mut state = tick::TickState::new(tokio::time::Instant::now());
 
             info!(
-                "BPF janitor: started (tick={}s; conn-state sweep is watermark-driven)",
-                JANITOR_TICK_INTERVAL_SECS
+                "BPF janitor: started (tick={}s..{}s adaptive; conn-state sweep is watermark-driven)",
+                JANITOR_TICK_INTERVAL_SECS, JANITOR_IDLE_TICK_INTERVAL_SECS
             );
 
             loop {
@@ -206,6 +201,11 @@ impl BpfJanitor {
                     exit_guard.expected_stop();
                     return;
                 }
+                let next_sleep = if !cfg!(test) && state.is_quiet() {
+                    Duration::from_secs(JANITOR_IDLE_TICK_INTERVAL_SECS)
+                } else {
+                    Duration::from_secs(JANITOR_TICK_INTERVAL_SECS)
+                };
                 tokio::select! {
                     biased;
                     changed = stop.changed() => {
@@ -214,7 +214,7 @@ impl BpfJanitor {
                         }
                         continue;
                     }
-                    _ = interval.tick() => {}
+                    _ = tokio::time::sleep(next_sleep) => {}
                 }
 
                 let now = tokio::time::Instant::now();

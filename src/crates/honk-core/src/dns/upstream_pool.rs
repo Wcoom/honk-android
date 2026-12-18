@@ -557,6 +557,14 @@ impl UpstreamPool {
         for entry in self.entries.values() {
             let mut state = entry.udp.lock();
             for family in state.pools.iter_mut().flatten() {
+                if family
+                    .shards
+                    .first()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|pool| pool.is_stopped())
+                {
+                    retired.extend(family.shards[0].take());
+                }
                 for shard in &mut family.shards[1..] {
                     if shard.as_ref().is_some_and(|pool| {
                         pool.is_stopped()

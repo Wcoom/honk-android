@@ -31,7 +31,9 @@ pub(crate) async fn start_backend(
     #[cfg(feature = "legacy-tc")]
     if !packet && !cli.mock_ebpf {
         // The object uses the real ifindex; attach host ingress before moving its peer.
-        let (guard, dae0) = crate::daens::create_dae0_link()?;
+        let (guard, dae0) = crate::daens::create_dae0_link_with_forwarding(
+            !config.global.lan_interface.is_empty(),
+        )?;
         info!(
             "dae0 link created before eBPF load (ifindex={})",
             dae0.ifindex()

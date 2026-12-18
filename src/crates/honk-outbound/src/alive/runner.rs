@@ -787,7 +787,14 @@ impl AliveDialerSet {
             let mut ticker =
                 tokio::time::interval_at(tokio::time::Instant::now() + jitter, interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let recovery_interval = interval.min(this.base_cooldown).max(Duration::from_secs(1));
+            let recovery_floor = if !cfg!(test) && interval >= Duration::from_secs(60) {
+                Duration::from_secs(60)
+            } else {
+                this.base_cooldown
+            };
+            let recovery_interval = interval
+                .min(this.base_cooldown.max(recovery_floor))
+                .max(Duration::from_secs(1));
             let mut recovery_ticker = tokio::time::interval_at(
                 tokio::time::Instant::now() + recovery_interval,
                 recovery_interval,

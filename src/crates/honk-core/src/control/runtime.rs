@@ -73,10 +73,11 @@ pub(super) async fn accept_tcp_with_admission(
 }
 
 const TCP_ADMISSION_SCALE_INTERVAL: Duration = Duration::from_secs(1);
+const TCP_ADMISSION_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[cfg(target_os = "linux")]
 fn open_fd_count() -> Option<usize> {
-    // ponytail: one procfs scan per second avoids a platform-specific fd broker.
+    // ponytail: procfs scan runs on spawn_blocking and is skipped when idle.
     let count = std::fs::read_dir("/proc/self/fd").ok()?.count();
     Some(count.saturating_sub(1))
 }
@@ -127,11 +128,21 @@ pub(super) async fn run_tcp_admission_scaler(
     target_cell: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let mut target = target_cell.load(std::sync::atomic::Ordering::Acquire);
-    let mut interval = tokio::time::interval(TCP_ADMISSION_SCALE_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let active_threshold = (budget.active_tcp_flows / 4).max(16);
     loop {
-        interval.tick().await;
-        if let Some(open_fds) = open_fd_count() {
+        let active_permits = target.saturating_sub(semaphore.available_permits());
+        let delay = if active_permits >= active_threshold || target != budget.active_tcp_flows {
+            TCP_ADMISSION_SCALE_INTERVAL
+        } else {
+            TCP_ADMISSION_IDLE_INTERVAL
+        };
+        tokio::time::sleep(delay).await;
+        let active_permits = target.saturating_sub(semaphore.available_permits());
+        // When completely idle at baseline budget, skip scanning /proc/self/fd to save stime.
+        if active_permits == 0 && target == budget.active_tcp_flows {
+            continue;
+        }
+        if let Ok(Some(open_fds)) = tokio::task::spawn_blocking(open_fd_count).await {
             resize_tcp_admission(&semaphore, &mut target, budget, &stats, open_fds);
             target_cell.store(target, std::sync::atomic::Ordering::Release);
         }
@@ -460,8 +471,25 @@ impl ControlPlane {
                 };
                 let _reload = self.reload_lock.lock().await;
                 self.dns_controller.resources().pool.invalidate();
+                self.connection_pool.clear();
+                #[cfg(feature = "socket-protect")]
+                {
+                    let live = self.published.load();
+                    if let Err(error) = live
+                        .runtime_registry
+                        .invalidate_network_state(|runtime_registry| {
+                            self.published.publish(PublishedGeneration {
+                                runtime_registry,
+                                ..(*live).clone()
+                            });
+                        })
+                        .await
+                    {
+                        warn!(%error, "network-triggered outbound session invalidation failed");
+                    }
+                }
                 let applied = match new_config {
-                    _ if !Arc::ptr_eq(&snapshot, &self.published.load()) => false,
+                    _ if !Arc::ptr_eq(&snapshot.config, &self.published.load().config) => false,
                     Some(new_config) => {
                         info!("refreshing DNS ECS after network change");
                         match self

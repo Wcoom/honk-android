@@ -85,19 +85,35 @@ enum Received {
 fn socket_failed(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EIO)
+        Some(
+            libc::EBADF
+                | libc::ENOTSOCK
+                | libc::EINVAL
+                | libc::EIO
+                | libc::ECONNRESET
+                | libc::ENOTCONN
+                | libc::EPIPE
+        )
     )
 }
 
 /// Errors on a connected UDP `send()` that indicate the bound local address or
 /// cached route is no longer valid (e.g. PPPoE reconnect or Android Wi-Fi/5G
-/// handoff). Excludes `EMSGSIZE` / transient errors so oversized datagrams
-/// fail only that query without tearing down a healthy socket (#606, #583).
+/// handoff / netd SOCK_DESTROY). Excludes `EMSGSIZE` / transient errors so
+/// oversized datagrams fail only that query without tearing down a healthy
+/// socket (#606, #583).
 fn send_invalidated_socket(error: &io::Error) -> bool {
     socket_failed(error)
         || matches!(
             error.raw_os_error(),
-            Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EADDRNOTAVAIL | libc::ENETDOWN)
+            Some(
+                libc::ENETUNREACH
+                    | libc::EHOSTUNREACH
+                    | libc::EADDRNOTAVAIL
+                    | libc::ENETDOWN
+                    | libc::ECONNREFUSED
+                    | libc::EPERM
+            )
         )
 }
 
@@ -438,6 +454,7 @@ impl UdpPool {
         let mut buffer = vec![0; 65535];
         #[cfg(packet_datapath)]
         let mut quote = [0; 512];
+        let mut consecutive_unknown_errors: u32 = 0;
         loop {
             let receive = async {
                 #[cfg(packet_datapath)]
@@ -462,6 +479,7 @@ impl UdpPool {
             }
             match event {
                 Ok(Received::Datagram(length)) => {
+                    consecutive_unknown_errors = 0;
                     if let Some(pending) =
                         pool.take_pending(&buffer[..length], Retirement::Answered)
                     {
@@ -472,6 +490,7 @@ impl UdpPool {
                 }
                 #[cfg(packet_datapath)]
                 Ok(Received::ErrorQuote(length, error)) => {
+                    consecutive_unknown_errors = 0;
                     if let Some(error) = error
                         && let Some(pending) =
                             pool.take_pending(&quote[..length], Retirement::Abandoned)
@@ -487,10 +506,20 @@ impl UdpPool {
                     pool.stop(error);
                     break;
                 }
-                Err(_) => {
+                Err(error) => {
                     // recv may report a delayed packet error without its quote. The
                     // error-queue branch owns attribution; no pending query is removed.
-                    tokio::task::yield_now().await;
+                    // Bound repeated unattributed errors so a permanently broken socket
+                    // cannot tight-spin a worker thread.
+                    consecutive_unknown_errors = consecutive_unknown_errors.saturating_add(1);
+                    if consecutive_unknown_errors >= 64 {
+                        pool.stop(error);
+                        break;
+                    } else if consecutive_unknown_errors >= 8 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
         }

@@ -725,15 +725,41 @@ impl SupervisorState {
         self.fetches.len() + self.publications.len()
     }
 
+    fn next_due_deadline(&self) -> Option<Instant> {
+        let earliest = self
+            .providers
+            .values()
+            .filter_map(|provider| match provider.schedule {
+                ProviderSchedule::RefreshEligible(Some(next)) => Some(next),
+                _ => None,
+            })
+            .min()?;
+        if self.observations.auto_update.load(Ordering::Acquire) {
+            Some(earliest)
+        } else {
+            let poll = if cfg!(test) {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(60)
+            };
+            Some(earliest.max(Instant::now() + poll))
+        }
+    }
+
     async fn run(
         mut self,
         mut commands: mpsc::Receiver<SupervisorCommand>,
         merge_tx: mpsc::Sender<ControlCommand>,
     ) {
-        let mut ticks = tokio::time::interval(Duration::from_secs(1));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.start_pending(MAX_ACTIVE_FETCHES);
+            let next_deadline = self.next_due_deadline();
+            let sleep = async {
+                match next_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(SupervisorCommand::Reconcile { authorized, done }) => {
@@ -797,7 +823,7 @@ impl SupervisorState {
                     },
                     None => {}
                 },
-                _ = ticks.tick() => {
+                _ = sleep => {
                     if !self.observations.auto_update.load(Ordering::Acquire) { continue; }
                     let now = Instant::now();
                     let due: Vec<_> = self.providers.iter_mut().filter_map(|(id, provider)| {

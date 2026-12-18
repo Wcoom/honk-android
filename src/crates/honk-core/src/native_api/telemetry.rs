@@ -588,59 +588,134 @@ async fn read_memory(proc_self: &Path) -> MemoryReading {
     }
 }
 
-fn read_memory_sync(proc_self: &Path) -> MemoryReading {
-    let rss = bounded_read(proc_self.join("status"), 64 * 1024)
-        .as_deref()
-        .and_then(rss);
-    let mut reading = MemoryReading {
-        rss,
-        cgroup: None,
-        ebpf: ebpf_bytes(proc_self).map(|bytes| (bytes, SystemTime::now())),
-    };
-    if let Some((directory, _)) = process_cgroup(proc_self) {
-        let current = bounded_read(directory.join("memory.current"), 128);
-        let limit = cgroup_limit(&directory);
-        let events = bounded_read(directory.join("memory.events"), 16 * 1024);
-        let scope = cgroup_scope(&directory);
-        let current = current.as_deref().and_then(unsigned);
-        let events = events.as_deref().map(cgroup_events).unwrap_or([None; 3]);
-        if current.is_some() || limit.is_some() || events.iter().any(Option::is_some) {
-            reading.cgroup = Some(CgroupReading {
-                scope,
-                current,
-                limit: limit.flatten(),
-                limit_readable: limit.is_some(),
-                events,
-            });
-            return reading;
-        }
+const EBPF_MEMLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+enum CachedCgroupDir {
+    V2(PathBuf),
+    V1(PathBuf),
+    None,
+}
+
+static LIVE_CGROUP_CACHE: Mutex<Option<(Instant, CachedCgroupDir)>> = Mutex::new(None);
+static LIVE_EBPF_CACHE: Mutex<Option<(Instant, Option<(u64, SystemTime)>)>> = Mutex::new(None);
+
+fn read_cgroup_v2(directory: &Path) -> Option<CgroupReading> {
+    let current = bounded_read(directory.join("memory.current"), 128);
+    let limit = cgroup_limit(directory);
+    let events = bounded_read(directory.join("memory.events"), 16 * 1024);
+    let scope = cgroup_scope(directory);
+    let current = current.as_deref().and_then(unsigned);
+    let events = events.as_deref().map(cgroup_events).unwrap_or([None; 3]);
+    if current.is_some() || limit.is_some() || events.iter().any(Option::is_some) {
+        Some(CgroupReading {
+            scope,
+            current,
+            limit: limit.flatten(),
+            limit_readable: limit.is_some(),
+            events,
+        })
+    } else {
+        None
+    }
+}
+
+fn read_cgroup_v1(directory: &Path) -> Option<CgroupReading> {
+    let current = bounded_read(directory.join("memory.usage_in_bytes"), 128);
+    let limit = bounded_read(directory.join("memory.limit_in_bytes"), 128);
+    let failcnt = bounded_read(directory.join("memory.failcnt"), 128);
+    let oom_control = bounded_read(directory.join("memory.oom_control"), 16 * 1024);
+    let scope = cgroup_scope(directory);
+    let current = current.as_deref().and_then(unsigned);
+    let raw_limit = limit.as_deref().and_then(unsigned);
+    let limit_readable = raw_limit.is_some();
+    let limit_value = raw_limit.filter(|&value| value < CGROUP_V1_UNLIMITED_THRESHOLD);
+    let events = cgroup_v1_events(failcnt.as_deref(), oom_control.as_deref());
+    if current.is_some() || limit_readable || events.iter().any(Option::is_some) {
+        Some(CgroupReading {
+            scope,
+            current,
+            limit: limit_value,
+            limit_readable,
+            events,
+        })
+    } else {
+        None
+    }
+}
+
+fn resolve_and_read_cgroup(proc_self: &Path) -> (CachedCgroupDir, Option<CgroupReading>) {
+    if let Some((directory, _)) = process_cgroup(proc_self)
+        && let Some(reading) = read_cgroup_v2(&directory)
+    {
+        return (CachedCgroupDir::V2(directory), Some(reading));
     }
     let membership = bounded_read(proc_self.join("cgroup"), 64 * 1024);
     let mounts = bounded_read(proc_self.join("mountinfo"), 256 * 1024);
     if let (Some(membership_text), Some(mounts_text)) = (membership.as_deref(), mounts.as_deref())
         && let Some(directory) = cgroup_v1_memory_directory(membership_text, mounts_text)
+        && let Some(reading) = read_cgroup_v1(&directory)
     {
-        let current = bounded_read(directory.join("memory.usage_in_bytes"), 128);
-        let limit = bounded_read(directory.join("memory.limit_in_bytes"), 128);
-        let failcnt = bounded_read(directory.join("memory.failcnt"), 128);
-        let oom_control = bounded_read(directory.join("memory.oom_control"), 16 * 1024);
-        let scope = cgroup_scope(&directory);
-        let current = current.as_deref().and_then(unsigned);
-        let raw_limit = limit.as_deref().and_then(unsigned);
-        let limit_readable = raw_limit.is_some();
-        let limit_value = raw_limit.filter(|&value| value < CGROUP_V1_UNLIMITED_THRESHOLD);
-        let events = cgroup_v1_events(failcnt.as_deref(), oom_control.as_deref());
-        if current.is_some() || limit_readable || events.iter().any(Option::is_some) {
-            reading.cgroup = Some(CgroupReading {
-                scope,
-                current,
-                limit: limit_value,
-                limit_readable,
-                events,
-            });
-        }
+        return (CachedCgroupDir::V1(directory), Some(reading));
     }
-    reading
+    (CachedCgroupDir::None, None)
+}
+
+fn read_memory_sync(proc_self: &Path) -> MemoryReading {
+    let is_live = proc_self == Path::new("/proc/self");
+    let rss = bounded_read(proc_self.join("status"), 64 * 1024)
+        .as_deref()
+        .and_then(rss);
+    let ebpf = if is_live {
+        let now = Instant::now();
+        let cached = LIVE_EBPF_CACHE
+            .lock()
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < EBPF_MEMLOCK_REFRESH_INTERVAL)
+            .map(|(_, value)| *value);
+        match cached {
+            Some(value) => value,
+            None => {
+                let fresh = ebpf_bytes(proc_self).map(|bytes| (bytes, SystemTime::now()));
+                *LIVE_EBPF_CACHE.lock() = Some((now, fresh));
+                fresh
+            }
+        }
+    } else {
+        ebpf_bytes(proc_self).map(|bytes| (bytes, SystemTime::now()))
+    };
+    let cgroup = if is_live {
+        let now = Instant::now();
+        let cached_dir = {
+            let guard = LIVE_CGROUP_CACHE.lock();
+            match guard.as_ref() {
+                Some((_, CachedCgroupDir::V2(p))) => Some(CachedCgroupDir::V2(p.clone())),
+                Some((_, CachedCgroupDir::V1(p))) => Some(CachedCgroupDir::V1(p.clone())),
+                Some((at, CachedCgroupDir::None))
+                    if now.saturating_duration_since(*at) < EBPF_MEMLOCK_REFRESH_INTERVAL =>
+                {
+                    Some(CachedCgroupDir::None)
+                }
+                _ => None,
+            }
+        };
+        let fast = match cached_dir {
+            Some(CachedCgroupDir::V2(dir)) => read_cgroup_v2(&dir).map(Some),
+            Some(CachedCgroupDir::V1(dir)) => read_cgroup_v1(&dir).map(Some),
+            Some(CachedCgroupDir::None) => Some(None),
+            None => None,
+        };
+        match fast {
+            Some(reading) => reading,
+            None => {
+                let (kind, reading) = resolve_and_read_cgroup(proc_self);
+                *LIVE_CGROUP_CACHE.lock() = Some((now, kind));
+                reading
+            }
+        }
+    } else {
+        resolve_and_read_cgroup(proc_self).1
+    };
+    MemoryReading { rss, cgroup, ebpf }
 }
 
 #[cfg(test)]

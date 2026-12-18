@@ -1148,7 +1148,13 @@ async fn build_policy_plane(
         .with_socket_budget(dns_socket_budget.clone())
         .with_timeouts(
             std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
-            std::time::Duration::from_millis(config.global.connect_timeout_ms),
+            std::time::Duration::from_millis(
+                config
+                    .global
+                    .connect_timeout_ms
+                    .saturating_mul(2)
+                    .max(6_000),
+            ),
         ),
     );
     for u in &config.dns.upstream {

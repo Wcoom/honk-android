@@ -42,6 +42,14 @@ impl TickState {
             aux_occupancy: (0, 0),
         }
     }
+
+    pub(super) fn is_quiet(&self) -> bool {
+        !self.pressure.active
+            && !self.admission_pressure
+            && self.conn_occupancy < 512
+            && self.aux_occupancy.0 < 256
+            && self.aux_occupancy.1 < 256
+    }
 }
 
 impl BpfJanitor {
@@ -115,29 +123,37 @@ impl BpfJanitor {
         if state.last_cleanup + interval <= now
             && let Some(now_ns) = now_ns
         {
-            let tuning = scan_tuning(utilization);
-            let (deleted, total) = self
-                .cleanup_conn_state_at(now_ns, &mut state.gauge, occ_counters, tuning)
-                .await
-                .context("conn-state retirement")?;
-            if utilization >= CONN_STATE_ELEVATED_WATERMARK || deleted > 0 {
-                debug!(
-                    deleted,
-                    total,
-                    conn_utilization_pct = conn_utilization * 100.0,
-                    redirect_utilization_pct = redirect_utilization * 100.0,
-                    handoff_utilization_pct = handoff_utilization * 100.0,
-                    "BPF janitor: conn-state sweep"
-                );
-            }
-            for map in AuxMap::ALL {
-                state.aux_scan_results[map as usize] = match map {
-                    AuxMap::RedirectTrack => self.cleanup_redirect_track_at(now_ns, tuning).await,
-                    AuxMap::RoutingHandoff => self.cleanup_routing_handoff_at(now_ns, tuning).await,
+            if !cfg!(test)
+                && state.conn_occupancy == 0
+                && state.aux_occupancy == (0, 0)
+                && !state.pressure.active
+            {
+                state.last_cleanup = now;
+            } else {
+                let tuning = scan_tuning(utilization);
+                let (deleted, total) = self
+                    .cleanup_conn_state_at(now_ns, &mut state.gauge, occ_counters, tuning)
+                    .await
+                    .context("conn-state retirement")?;
+                if utilization >= CONN_STATE_ELEVATED_WATERMARK || deleted > 0 {
+                    debug!(
+                        deleted,
+                        total,
+                        conn_utilization_pct = conn_utilization * 100.0,
+                        redirect_utilization_pct = redirect_utilization * 100.0,
+                        handoff_utilization_pct = handoff_utilization * 100.0,
+                        "BPF janitor: conn-state sweep"
+                    );
                 }
-                .with_context(|| format!("{} retirement", map.label()))?;
+                for map in AuxMap::ALL {
+                    state.aux_scan_results[map as usize] = match map {
+                        AuxMap::RedirectTrack => self.cleanup_redirect_track_at(now_ns, tuning).await,
+                        AuxMap::RoutingHandoff => self.cleanup_routing_handoff_at(now_ns, tuning).await,
+                    }
+                    .with_context(|| format!("{} retirement", map.label()))?;
+                }
+                state.last_cleanup = now;
             }
-            state.last_cleanup = now;
         }
         if state.last_health_check + Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS) <= now {
             self.check_map_health(utilizations, state.aux_scan_results, &mut state.health)

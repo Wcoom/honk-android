@@ -5,9 +5,9 @@
 //! Query ID is forced to 0 on the wire (cache-friendly) and restored for the
 //! intercepted client.
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use h2::client::{SendRequest, handshake};
@@ -36,9 +36,16 @@ struct H2Session {
     sender: Mutex<Option<H2Sender>>,
     driver: OwnedTask,
     carrier_failure: Option<Arc<OnceLock<SharedError>>>,
+    created_at: Instant,
+    last_activity_secs: Arc<AtomicU64>,
 }
 
 impl H2Session {
+    fn touch(&self) {
+        self.last_activity_secs
+            .store(self.created_at.elapsed().as_secs(), Ordering::Release);
+    }
+
     fn h2_error(&self, stage: &str, error: h2::Error) -> anyhow::Error {
         h2_error(stage, error, self.carrier_failure.as_deref())
     }
@@ -222,6 +229,7 @@ impl DohClient {
                 };
                 match ready {
                     Ok(sender) => {
+                        session.touch();
                         if reused {
                             super::lifecycle::attached();
                         }
@@ -327,10 +335,12 @@ fn h2_error(
     anyhow::Error::msg(context)
 }
 
-/// [honk-android] Periodic HTTP/2 PING keepalive so cellular CGNAT idle drops
-/// are detected proactively instead of stalling the next DoH query for >5s.
+/// [honk-android] Periodic HTTP/2 PING keepalive while active so cellular CGNAT
+/// idle drops are detected proactively, plus an idle close ceiling so standby
+/// devices do not wake Wi-Fi/5G radios every 25s all night.
 const DOH_H2_PING_INTERVAL: Duration = Duration::from_secs(25);
 const DOH_H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
+const DOH_H2_IDLE_CLOSE_SECS: u64 = 90;
 
 async fn spawn_h2<S>(
     tls: S,
@@ -344,6 +354,9 @@ where
         .await
         .map_err(|error| h2_error("HTTP/2 handshake", error, carrier_failure.as_deref()))?;
     let ping_pong = conn.ping_pong();
+    let created_at = Instant::now();
+    let last_activity_secs = Arc::new(AtomicU64::new(0));
+    let keepalive_activity = Arc::clone(&last_activity_secs);
     let driver = OwnedTask::spawn(
         async move {
             let keepalive = async {
@@ -358,6 +371,18 @@ where
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
+                    let idle_secs = created_at
+                        .elapsed()
+                        .as_secs()
+                        .saturating_sub(keepalive_activity.load(Ordering::Acquire));
+                    if idle_secs >= DOH_H2_IDLE_CLOSE_SECS {
+                        debug!(
+                            idle_secs,
+                            transport = "doh",
+                            "DoH HTTP/2 session idle; closing to save standby power"
+                        );
+                        break;
+                    }
                     match tokio::time::timeout(
                         DOH_H2_PING_TIMEOUT,
                         ping_pong.ping(h2::Ping::opaque()),
@@ -403,6 +428,8 @@ where
         sender: Mutex::new(Some(sender)),
         driver,
         carrier_failure,
+        created_at,
+        last_activity_secs,
     })
 }
 

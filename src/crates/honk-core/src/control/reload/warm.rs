@@ -18,6 +18,8 @@ impl WarmTask {
 }
 
 const SELECTOR_WARM_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
+const SELECTOR_WARM_IDLE_CUTOFF: Duration = Duration::from_secs(60);
+const SELECTOR_WARM_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub(in crate::control) struct SelectorWarmResources {
     pub(in crate::control) generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
@@ -76,6 +78,9 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
         resources,
         mut stop,
     } = context;
+    let mut last_totals: Option<(u64, u64)> = None;
+    let mut last_traffic_at = std::time::Instant::now();
+    let mut woken_by_notify = true;
     loop {
         let changed = notify.notified();
         tokio::pin!(changed);
@@ -83,24 +88,41 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
         if *stop.borrow() || resources.generation.is_shutdown() {
             return;
         }
-        let (connect_timeout, candidates) = {
-            let current = published.load();
-            let config = &current.config;
-            let manager = &current.group_manager;
-            (
-                Duration::from_millis(config.global.connect_timeout_ms),
-                selector_warm_candidates(config, manager, &resources.generation),
-            )
-        };
-        reconcile_selector_warm(candidates, &resources, connect_timeout, &mut stop).await;
+        let totals = resources.stats.traffic_totals();
+        let now = std::time::Instant::now();
+        if totals.is_some() && totals != last_totals {
+            last_totals = totals;
+            last_traffic_at = now;
+        }
+        let idle = !cfg!(test)
+            && !woken_by_notify
+            && totals.is_some()
+            && now.saturating_duration_since(last_traffic_at) >= SELECTOR_WARM_IDLE_CUTOFF;
+        if !idle {
+            let (connect_timeout, candidates) = {
+                let current = published.load();
+                let config = &current.config;
+                let manager = &current.group_manager;
+                (
+                    Duration::from_millis(config.global.connect_timeout_ms),
+                    selector_warm_candidates(config, manager, &resources.generation),
+                )
+            };
+            reconcile_selector_warm(candidates, &resources, connect_timeout, &mut stop).await;
+        }
         if *stop.borrow() || resources.generation.is_shutdown() {
             return;
         }
-        tokio::select! {
+        let sleep_for = if idle {
+            SELECTOR_WARM_IDLE_POLL_INTERVAL
+        } else {
+            SELECTOR_WARM_RECONCILE_INTERVAL
+        };
+        woken_by_notify = tokio::select! {
             _ = stop.changed() => return,
-            _ = changed => {}
-            _ = tokio::time::sleep(SELECTOR_WARM_RECONCILE_INTERVAL) => {}
-        }
+            _ = changed => true,
+            _ = tokio::time::sleep(sleep_for) => false,
+        };
     }
 }
 

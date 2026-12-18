@@ -110,9 +110,9 @@ fi
 # 当 HONK_DOONA_DIR 指向已拉取的 doona 资源（及 -lite 同级目录）时启用 native-ui（内嵌 Doona），
 # 否则启用 native-api（仍支持通过 experimental.native_api.ui 指定本地目录加载 Doona）。
 if [ -n "${HONK_DOONA_DIR:-}" ] && [ -d "$HONK_DOONA_DIR" ] && [ -d "${HONK_DOONA_DIR}-lite" ]; then
-    FEATURES="ebpf,rprx,clash-api,native-ui,jemalloc"
+    FEATURES="ebpf,rprx,clash-api,native-ui,jemalloc,socket-protect"
 else
-    FEATURES="ebpf,rprx,clash-api,native-api,jemalloc"
+    FEATURES="ebpf,rprx,clash-api,native-api,jemalloc,socket-protect"
 fi
 cargo build --release -p honk-core --no-default-features --features "$FEATURES" \
     --target aarch64-unknown-linux-musl "$@"

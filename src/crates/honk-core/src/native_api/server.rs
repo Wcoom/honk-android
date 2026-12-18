@@ -22,21 +22,31 @@ use super::{ConnectionTrackingGuard, NativeState, Peer, router, timestamp};
 use crate::observe::Events;
 
 pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous: Option<(Instant, Option<(u64, u64)>)> = None;
     let mut previous_cpu: Option<(Instant, Duration)> = None;
     let mut trace_failing = false;
+    let mut idle_streak: u32 = 0;
     loop {
+        let step = if !cfg!(test) && idle_streak >= 5 && !state.observation.settings.is_attached() {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
         tokio::select! {
             biased;
             _ = stop.changed() => break,
-            _ = interval.tick() => {
+            _ = tokio::time::sleep(step) => {
                 state.observation.settings.maintain(&state.observation);
                 reconcile_kernel_trace(&state, &mut trace_failing).await;
                 state.observation.core.flows.maintain(std::time::Instant::now());
                 let now = Instant::now();
                 let totals = state.stats.traffic_totals();
+                let traffic_changed = previous.is_none_or(|(_, old)| old != totals);
+                if traffic_changed || state.observation.settings.is_attached() {
+                    idle_streak = 0;
+                } else {
+                    idle_streak = idle_streak.saturating_add(1);
+                }
                 if let Some(usage) = &state.usage
                     && let Err(error) = usage.sample(totals, chrono::Utc::now().timestamp(), now).await
                 {

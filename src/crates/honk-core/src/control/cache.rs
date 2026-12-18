@@ -217,6 +217,8 @@ impl ControlPlane {
         let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let mut missing = Missing::default();
+            let mut last_samples: Vec<(String, u64, u64)> = Vec::new();
+            let mut ticks_since_maint: u32 = 5;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.tick().await;
             loop {
@@ -235,7 +237,7 @@ impl ControlPlane {
                             .collect::<std::collections::HashMap<uuid::Uuid, String>>(),
                     )
                 };
-                let samples = if db.is_some() {
+                let mut current_samples: Vec<(String, u64, u64)> = if db.is_some() {
                     alive
                         .store()
                         .latency_snapshot()
@@ -255,21 +257,33 @@ impl ControlPlane {
                 } else {
                     Vec::new()
                 };
-                let (state, db) = (Arc::clone(&state), db.clone());
-                missing = tokio::task::spawn_blocking(move || {
-                    maintenance_tick(
-                        &state,
-                        db.as_deref(),
-                        &live,
-                        samples,
-                        &mut missing,
-                        owners,
-                        unix_now(),
-                    );
-                    missing
-                })
-                .await
-                .unwrap_or_default();
+                current_samples.sort_by(|a, b| a.0.cmp(&b.0));
+                let samples_changed = current_samples != last_samples;
+                ticks_since_maint = ticks_since_maint.saturating_add(1);
+                if samples_changed || ticks_since_maint >= 5 {
+                    let samples_to_write = if samples_changed {
+                        last_samples = current_samples.clone();
+                        current_samples
+                    } else {
+                        Vec::new()
+                    };
+                    ticks_since_maint = 0;
+                    let (state, db) = (Arc::clone(&state), db.clone());
+                    missing = tokio::task::spawn_blocking(move || {
+                        maintenance_tick(
+                            &state,
+                            db.as_deref(),
+                            &live,
+                            samples_to_write,
+                            &mut missing,
+                            owners,
+                            unix_now(),
+                        );
+                        missing
+                    })
+                    .await
+                    .unwrap_or_default();
+                }
                 tokio::select! {
                     _ = &mut stop => break,
                     _ = interval.tick() => {}
