@@ -2259,9 +2259,18 @@ index f07d879..1492529 100644
          self.trace_enabled
      }
 diff --git a/crates/honk-core/src/control/routing_matcher/codegen.rs b/crates/honk-core/src/control/routing_matcher/codegen.rs
-index 3dc4c4a..0b72dd4 100644
+index 3dc4c4a..314b9a9 100644
 --- a/crates/honk-core/src/control/routing_matcher/codegen.rs
 +++ b/crates/honk-core/src/control/routing_matcher/codegen.rs
+@@ -20,7 +20,7 @@ use honk_ebpf_common::{
+     ROUTE_TRACE_VERSION, ROUTE_TRACE_WORDS, ROUTING_FACT_CAPACITY, ROUTING_FEATURE_DOMAIN,
+     ROUTING_FEATURE_DOMAIN_REROUTE, ROUTING_FEATURE_PROCESS, ROUTING_INPUT_ALLOW_DIRECT_FINALITY,
+     ROUTING_INPUT_MAC_PRESENT, ROUTING_MARK_KEEP, ROUTING_MARK_SET, ROUTING_PROCESS_MAX_LEN,
+-    RoutingDecision, RoutingInput,
++    RoutingDecision, RoutingInput, TASK_COMM_LEN,
+ };
+ 
+ const R0: u8 = 0;
 @@ -35,6 +35,8 @@ const R8: u8 = 8;
  const R9: u8 = 9;
  const R10: u8 = 10;
@@ -2271,7 +2280,7 @@ index 3dc4c4a..0b72dd4 100644
  const BPF_INSTRUCTION_CAPACITY: usize = 1_000_000;
  const PSEUDO_MAP_FD: u8 = 1;
  /// Bytes of one `DomainRouting` bitmap, copied out of a map value.
-@@ -43,6 +45,12 @@ const FACT_BYTES: i16 = (ROUTING_FACT_CAPACITY / 8) as i16;
+@@ -43,6 +45,35 @@ const FACT_BYTES: i16 = (ROUTING_FACT_CAPACITY / 8) as i16;
  const STACK_KEY: i16 = -(4 * FACT_BYTES) - 32;
  /// Domain lookup key: the 16-byte destination address.
  const STACK_DOMAIN_KEY: i16 = STACK_KEY - 16;
@@ -2281,10 +2290,44 @@ index 3dc4c4a..0b72dd4 100644
 +const STACK_TC_PKT: i16 = STACK_TC_CTX - 8;
 +/// Compat-5x tail-call map lookup key `0u32` (4 bytes, 8-byte aligned slot).
 +const STACK_TC_ZERO: i16 = STACK_TC_PKT - 8;
++/// Compat-5x chained tail-call spilled per-CPU `ChainScratch` map pointer (8 bytes).
++const STACK_TC_CHAIN_SCRATCH: i16 = STACK_TC_ZERO - 8;
++/// Byte offset of `ready_mask: u32` inside the per-CPU chain scratch value.
++const CHAIN_SCRATCH_READY_OFFSET: i16 = 4 * FACT_BYTES;
++/// Per-CPU scratch value size (bytes) carrying fact bitmaps and the `READY` mask
++/// across chained `compat-5x` tail-call routing chunks:
++/// `[0..32)` Domain, `[32..64)` Destination, `[64..96)` Source, `[96..128)` Mac,
++/// `[128..132)` `READY` mask, `[132..136)` alignment padding.
++pub const COMPAT_CHAIN_SCRATCH_SIZE: u32 = (4 * FACT_BYTES as u32) + 8;
++/// Default per-chunk BPF instruction budget for `compat-5x` tail-call routing.
++/// On ARM64 Linux < 6.1 (before upstream commit 19f68ed6dc switched `kcalloc`
++/// to `kvcalloc`), `bpf_int_jit_compile()` allocates `(prog->len + 1) * 4` bytes
++/// of physically contiguous memory. Keeping each chunk <= 3,500 instructions
++/// bounds `ctx.offset` to <= 16 KiB (order-2, below `PAGE_ALLOC_COSTLY_ORDER`).
++pub const COMPAT_DEFAULT_CHUNK_MAX_INSNS: usize = 3_500;
++/// Emergency per-chunk BPF instruction budget for fragmented Linux < 6.1 ARM64
++/// devices where even order-2 `kcalloc` fails with `ENOTSUPP (524)`.
++/// `(960 + 1) * 4 = 3,844` bytes fits in a single 4 KiB page (order-0).
++pub const COMPAT_FALLBACK_CHUNK_MAX_INSNS: usize = 960;
++/// Maximum routing chunks in a `compat-5x` tail-call chain. Static `compat-5x`
++/// stages use at most 5 tail calls per packet out of Linux 5.4/5.10's 32-hop
++/// `MAX_TAIL_CALL_CNT` budget, leaving comfortable headroom at 24 chunks.
++pub const COMPAT_MAX_ROUTING_CHUNKS: usize = 24;
  const INPUT_SRC_IP: i16 = std::mem::offset_of!(RoutingInput, src_ip) as i16;
  const INPUT_DST_IP: i16 = std::mem::offset_of!(RoutingInput, dst_ip) as i16;
  const INPUT_MAC: i16 = std::mem::offset_of!(RoutingInput, mac) as i16;
-@@ -98,6 +106,18 @@ pub struct RoutingMapFds {
+@@ -86,6 +117,10 @@ impl FactKind {
+     const fn area(self) -> i16 {
+         -(self as i16 + 1) * FACT_BYTES
+     }
++
++    const fn chain_offset(self) -> i16 {
++        (self as i16) * FACT_BYTES
++    }
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+@@ -98,6 +133,55 @@ pub struct RoutingMapFds {
      pub domain: i32,
  }
  
@@ -2300,10 +2343,63 @@ index 3dc4c4a..0b72dd4 100644
 +    pub cont_offset: i16,
 +}
 +
++/// Map FDs for chaining multiple `compat-5x` `SCHED_CLS` tail-call routing chunks.
++#[derive(Debug, Clone, Copy)]
++pub struct TailCallChainFds {
++    pub chain_prog_array: i32,
++    pub chain_scratch_map: i32,
++}
++
++#[derive(Debug, Clone)]
++struct PlannedChunkRule {
++    rule_index: usize,
++    rule_slot: usize,
++    domain_prefix_before: bool,
++    insns: usize,
++}
++
++#[derive(Debug, Clone)]
++struct RoutingChunkSlice {
++    rules: Vec<PlannedChunkRule>,
++    includes_fallback: bool,
++}
++
++/// Precomputed split of a `RoutingPushPlan` into 1..=`COMPAT_MAX_ROUTING_CHUNKS`
++/// `SCHED_CLS` tail-call routing chunks.
++#[derive(Debug, Clone)]
++pub struct TailCallRoutingChunkPlan {
++    chunks: Vec<RoutingChunkSlice>,
++    fallback_trace_slot: usize,
++    final_domain_prefix: bool,
++    unconditional_match: bool,
++}
++
++impl TailCallRoutingChunkPlan {
++    pub fn chunk_count(&self) -> usize {
++        self.chunks.len()
++    }
++}
++
  #[derive(Debug, Clone)]
  pub struct RoutingSourceLine {
      pub insn_offset: u32,
-@@ -293,6 +313,11 @@ impl Assembler {
+@@ -133,6 +217,7 @@ struct Assembler {
+     fixups: Vec<(usize, Label)>,
+     trace_layout: Option<KernelTraceLayout>,
+     host_scratch: bool,
++    max_pname_len: usize,
+ }
+ 
+ impl Assembler {
+@@ -144,6 +229,7 @@ impl Assembler {
+             fixups: Vec::new(),
+             trace_layout: None,
+             host_scratch: false,
++            max_pname_len: ROUTING_PROCESS_MAX_LEN,
+         }
+     }
+ 
+@@ -293,6 +379,11 @@ impl Assembler {
          self.emit(BPF_JMP | BPF_CALL, 0, 0, 0, helper)?;
          Ok(())
      }
@@ -2315,26 +2411,24 @@ index 3dc4c4a..0b72dd4 100644
      fn exit(&mut self) -> anyhow::Result<()> {
          self.emit(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)?;
          Ok(())
-@@ -325,7 +350,39 @@ pub fn emit_routing_program(
+@@ -325,7 +416,389 @@ pub fn emit_routing_program(
      plan: &RoutingPushPlan,
      fds: RoutingMapFds,
  ) -> anyhow::Result<RoutingBytecode> {
 -    emit_routing_program_inner(plan, fds, false, false, false, true)
-+    emit_routing_program_inner(plan, fds, false, false, false, true, None)
++    emit_routing_program_inner(
++        plan,
++        fds,
++        false,
++        false,
++        false,
++        true,
++        None,
++        ROUTING_PROCESS_MAX_LEN,
++    )
 +}
 +
-+/// Emit a standalone `BPF_PROG_TYPE_SCHED_CLS` tail-call routing program for
-+/// Linux 5.4 / 5.10 / 5.15 kernels that lack ARM64 BPF trampoline (`freplace`).
-+///
-+/// Entry: `R1 = *mut __sk_buff`. Looks up `PKT_SCRATCH_KEY[0]`, sets
-+/// `R6 = &pkt.routing_input` and `R7 = &pkt.route_witness.output`, runs the
-+/// exact same compiled rule body, stores status `0` into `pkt.route_status`,
-+/// and tail-calls `COMPAT_STAGE_PROGS[pkt.route_cont_id]`.
-+pub fn emit_tailcall_routing_program(
-+    plan: &RoutingPushPlan,
-+    fds: RoutingMapFds,
-+    tail_call: TailCallRoutingFds,
-+) -> anyhow::Result<RoutingBytecode> {
++fn validate_tail_call_fds(tail_call: TailCallRoutingFds) -> anyhow::Result<()> {
 +    ensure!(
 +        tail_call.pkt_scratch_map >= 0,
 +        "invalid pkt_scratch_map fd {}",
@@ -2352,36 +2446,625 @@ index 3dc4c4a..0b72dd4 100644
 +            && tail_call.cont_offset >= 0,
 +        "tail-call ParsedPacket offsets must be non-negative"
 +    );
-+    emit_routing_program_inner(plan, fds, false, false, false, true, Some(tail_call))
++    Ok(())
++}
++
++/// Emit a standalone `BPF_PROG_TYPE_SCHED_CLS` tail-call routing program for
++/// Linux 5.4 / 5.10 / 5.15 kernels that lack ARM64 BPF trampoline (`freplace`).
++///
++/// Entry: `R1 = *mut __sk_buff`. Looks up `PKT_SCRATCH_KEY[0]`, sets
++/// `R6 = &pkt.routing_input` and `R7 = &pkt.route_witness.output`, runs the
++/// exact same compiled rule body, stores status `0` into `pkt.route_status`,
++/// and tail-calls `COMPAT_STAGE_PROGS[pkt.route_cont_id]`.
++pub fn emit_tailcall_routing_program(
++    plan: &RoutingPushPlan,
++    fds: RoutingMapFds,
++    tail_call: TailCallRoutingFds,
++) -> anyhow::Result<RoutingBytecode> {
++    validate_tail_call_fds(tail_call)?;
++    // `compat-5x` normalizes `SocketIdentity.pname` from a fixed 16-byte
++    // `TASK_COMM_LEN` buffer (`normalize_process_name_compat`), so `pname_len`
++    // is always <= 16 at runtime.
++    emit_routing_program_inner(
++        plan,
++        fds,
++        false,
++        false,
++        false,
++        true,
++        Some(tail_call),
++        TASK_COMM_LEN,
++    )
++}
++
++/// Plan how to split a `compat-5x` tail-call routing policy into 1..=24
++/// `SCHED_CLS` chunks whose instruction counts stay under `max_chunk_insns`
++/// (avoiding Linux < 6.1 ARM64 `kcalloc` high-order allocation failures).
++pub fn plan_tailcall_routing_chunks(
++    plan: &RoutingPushPlan,
++    max_chunk_insns: usize,
++) -> anyhow::Result<TailCallRoutingChunkPlan> {
++    validate_plan(plan)?;
++    ensure!(max_chunk_insns > 0, "max_chunk_insns must be non-zero");
++
++    let dummy_fds = RoutingMapFds {
++        destination_v4: 0,
++        destination_v6: 0,
++        source_v4: 0,
++        source_v6: 0,
++        mac: 0,
++        domain: 0,
++    };
++    let dummy_tc = TailCallRoutingFds {
++        pkt_scratch_map: 0,
++        stage_prog_array: 0,
++        input_offset: 0,
++        output_offset: 0,
++        status_offset: 0,
++        cont_offset: 0,
++    };
++    let dummy_chain = TailCallChainFds {
++        chain_prog_array: 0,
++        chain_scratch_map: 0,
++    };
++    let trace_layout = plan.trace_layout();
++    let domain_reroute = plan.features & ROUTING_FEATURE_DOMAIN_REROUTE != 0;
++
++    // Measure exact per-rule instruction counts under `compat-5x` (`TASK_COMM_LEN`).
++    let mut planned_rules = Vec::new();
++    let mut domain_prefix = false;
++    let mut trace_slot = 0usize;
++    let mut unconditional_match = false;
++
++    for (rule_index, rule) in plan.rules.iter().enumerate() {
++        let rule_slot = trace_slot;
++        trace_slot += 1 + rule.conditions.len();
++        if rule.folded_false() {
++            continue;
++        }
++        let domain_prefix_before = domain_prefix;
++        let mut measure = Assembler::new();
++        measure.trace_layout = trace_layout.clone();
++        measure.max_pname_len = TASK_COMM_LEN;
++        let epilogue = measure.label();
++        let conditional = emit_tailcall_rule(
++            &mut measure,
++            rule,
++            rule_slot,
++            domain_reroute,
++            &mut domain_prefix,
++            epilogue,
++            &dummy_fds,
++        )?;
++        measure.bind(epilogue);
++        let insns = measure.insns.len();
++        planned_rules.push(PlannedChunkRule {
++            rule_index,
++            rule_slot,
++            domain_prefix_before,
++            insns,
++        });
++        if !conditional {
++            unconditional_match = true;
++            break;
++        }
++    }
++
++    let fallback_trace_slot = trace_slot;
++    let final_domain_prefix = domain_prefix;
++
++    // Measure single-chunk overhead and multi-chunk overhead accurately.
++    let single_prologue_insns = {
++        let mut asm = Assembler::new();
++        asm.trace_layout = trace_layout.clone();
++        asm.max_pname_len = TASK_COMM_LEN;
++        emit_tailcall_chunk0_prologue(&mut asm, plan, &dummy_fds, dummy_tc, None)?;
++        asm.insns.len()
++    };
++    let chunk0_prologue_insns = {
++        let mut asm = Assembler::new();
++        asm.trace_layout = trace_layout.clone();
++        asm.max_pname_len = TASK_COMM_LEN;
++        emit_tailcall_chunk0_prologue(&mut asm, plan, &dummy_fds, dummy_tc, Some(dummy_chain))?;
++        asm.insns.len()
++    };
++    let cont_prologue_insns = {
++        let mut asm = Assembler::new();
++        asm.trace_layout = trace_layout.clone();
++        asm.max_pname_len = TASK_COMM_LEN;
++        emit_tailcall_continuation_prologue(&mut asm, plan, dummy_tc, dummy_chain, true)?;
++        asm.insns.len()
++    };
++    let fallthrough_insns = {
++        let mut asm = Assembler::new();
++        emit_tailcall_chain_fallthrough(&mut asm, dummy_chain, 1)?;
++        asm.insns.len()
++    };
++    let epilogue_insns = {
++        let mut asm = Assembler::new();
++        let ep = asm.label();
++        emit_tailcall_match_epilogue(&mut asm, ep, dummy_tc)?;
++        asm.insns.len()
++    };
++    let fallback_insns = if unconditional_match {
++        0
++    } else {
++        let mut asm = Assembler::new();
++        asm.trace_layout = trace_layout;
++        let ep = asm.label();
++        emit_tailcall_fallback(
++            &mut asm,
++            plan,
++            fallback_trace_slot,
++            domain_reroute && !final_domain_prefix,
++            ep,
++        )?;
++        asm.bind(ep);
++        asm.insns.len()
++    };
++
++    let total_rule_insns: usize = planned_rules.iter().map(|r| r.insns).sum();
++    let single_total = single_prologue_insns + total_rule_insns + fallback_insns + epilogue_insns;
++    if single_total <= max_chunk_insns || planned_rules.is_empty() {
++        return Ok(TailCallRoutingChunkPlan {
++            chunks: vec![RoutingChunkSlice {
++                rules: planned_rules,
++                includes_fallback: !unconditional_match,
++            }],
++            fallback_trace_slot,
++            final_domain_prefix,
++            unconditional_match,
++        });
++    }
++
++    let pack = |budget: usize| -> Vec<RoutingChunkSlice> {
++        let mut chunks: Vec<RoutingChunkSlice> = Vec::new();
++        let mut cur_rules: Vec<PlannedChunkRule> = Vec::new();
++        let mut cur_rule_insns = 0usize;
++
++        for rule in &planned_rules {
++            let overhead = if chunks.is_empty() {
++                chunk0_prologue_insns + fallthrough_insns + epilogue_insns
++            } else {
++                cont_prologue_insns + fallthrough_insns + epilogue_insns
++            };
++            if !cur_rules.is_empty() && overhead + cur_rule_insns + rule.insns > budget {
++                chunks.push(RoutingChunkSlice {
++                    rules: std::mem::take(&mut cur_rules),
++                    includes_fallback: false,
++                });
++                cur_rule_insns = 0;
++            }
++            cur_rule_insns += rule.insns;
++            cur_rules.push(rule.clone());
++        }
++        if !cur_rules.is_empty() {
++            chunks.push(RoutingChunkSlice {
++                rules: cur_rules,
++                includes_fallback: false,
++            });
++        }
++
++        if !unconditional_match {
++            let chunk_count = chunks.len();
++            if let Some(last) = chunks.last_mut() {
++                let last_rule_insns: usize = last.rules.iter().map(|r| r.insns).sum();
++                let last_prologue = if chunk_count == 1 {
++                    chunk0_prologue_insns
++                } else {
++                    cont_prologue_insns
++                };
++                if last_prologue + last_rule_insns + fallback_insns + epilogue_insns <= budget {
++                    last.includes_fallback = true;
++                } else {
++                    chunks.push(RoutingChunkSlice {
++                        rules: Vec::new(),
++                        includes_fallback: true,
++                    });
++                }
++            }
++        }
++        chunks
++    };
++
++    let mut chunks = pack(max_chunk_insns);
++    if chunks.len() > COMPAT_MAX_ROUTING_CHUNKS {
++        // Binary-search the smallest per-chunk budget that fits within the
++        // Linux 5.4/5.10 tail-call chain cap.
++        let mut lo = max_chunk_insns;
++        let mut hi = single_total.max(max_chunk_insns);
++        while lo < hi {
++            let mid = lo + (hi - lo) / 2;
++            if pack(mid).len() <= COMPAT_MAX_ROUTING_CHUNKS {
++                hi = mid;
++            } else {
++                lo = mid + 1;
++            }
++        }
++        chunks = pack(lo);
++    }
++
++    Ok(TailCallRoutingChunkPlan {
++        chunks,
++        fallback_trace_slot,
++        final_domain_prefix,
++        unconditional_match,
++    })
++}
++
++/// Emit 1..=`COMPAT_MAX_ROUTING_CHUNKS` `BPF_PROG_TYPE_SCHED_CLS` programs for
++/// `compat-5x` tail-call routing according to `chunk_plan`.
++///
++/// When `chunk_plan.chunk_count() == 1`, `chain` may be `None` and a single
++/// self-contained program is emitted with zero chain map overhead.
++/// When `chunk_plan.chunk_count() > 1`, `chain` must supply the per-generation
++/// `PROG_ARRAY` and 136-byte `PERCPU_ARRAY` FDs.
++pub fn emit_tailcall_routing_chunks(
++    plan: &RoutingPushPlan,
++    fds: RoutingMapFds,
++    tail_call: TailCallRoutingFds,
++    chain: Option<TailCallChainFds>,
++    chunk_plan: &TailCallRoutingChunkPlan,
++) -> anyhow::Result<Vec<RoutingBytecode>> {
++    validate_plan(plan)?;
++    validate_map_fds(&fds, true)?;
++    validate_tail_call_fds(tail_call)?;
++    ensure!(
++        !chunk_plan.chunks.is_empty(),
++        "tail-call routing chunk plan must not be empty"
++    );
++
++    if chunk_plan.chunks.len() == 1 {
++        return Ok(vec![emit_tailcall_routing_program(plan, fds, tail_call)?]);
++    }
++
++    let chain = chain.context("multi-chunk tail-call routing requires chain map FDs")?;
++    ensure!(
++        chain.chain_prog_array >= 0,
++        "invalid chain_prog_array fd {}",
++        chain.chain_prog_array
++    );
++    ensure!(
++        chain.chain_scratch_map >= 0,
++        "invalid chain_scratch_map fd {}",
++        chain.chain_scratch_map
++    );
++
++    let domain_reroute = plan.features & ROUTING_FEATURE_DOMAIN_REROUTE != 0;
++    let trace_layout = plan.trace_layout();
++    let total_chunks = chunk_plan.chunks.len();
++    let mut programs = Vec::with_capacity(total_chunks);
++
++    for (chunk_idx, slice) in chunk_plan.chunks.iter().enumerate() {
++        let is_first = chunk_idx == 0;
++        let is_last = chunk_idx + 1 == total_chunks;
++        let mut asm = Assembler::new();
++        asm.trace_layout = trace_layout.clone();
++        asm.max_pname_len = TASK_COMM_LEN;
++        let epilogue = asm.label();
++
++        asm.source(0, format!("routing chunk {chunk_idx}/{total_chunks} prologue"));
++        if is_first {
++            emit_tailcall_chunk0_prologue(&mut asm, plan, &fds, tail_call, Some(chain))?;
++        } else {
++            emit_tailcall_continuation_prologue(
++                &mut asm,
++                plan,
++                tail_call,
++                chain,
++                !slice.rules.is_empty(),
++            )?;
++        }
++
++        let mut domain_prefix = slice
++            .rules
++            .first()
++            .map_or(chunk_plan.final_domain_prefix, |r| r.domain_prefix_before);
++        let mut ended_unconditional = false;
++        for planned in &slice.rules {
++            let rule = &plan.rules[planned.rule_index];
++            let conditional = emit_tailcall_rule(
++                &mut asm,
++                rule,
++                planned.rule_slot,
++                domain_reroute,
++                &mut domain_prefix,
++                epilogue,
++                &fds,
++            )?;
++            if !conditional {
++                ended_unconditional = true;
++                break;
++            }
++        }
++
++        if !ended_unconditional {
++            if is_last {
++                if slice.includes_fallback && !chunk_plan.unconditional_match {
++                    emit_tailcall_fallback(
++                        &mut asm,
++                        plan,
++                        chunk_plan.fallback_trace_slot,
++                        domain_reroute && !chunk_plan.final_domain_prefix,
++                        epilogue,
++                    )?;
++                }
++            } else {
++                emit_tailcall_chain_fallthrough(&mut asm, chain, (chunk_idx + 1) as i32)?;
++            }
++        }
++
++        emit_tailcall_match_epilogue(&mut asm, epilogue, tail_call)?;
++        programs.push(asm.finish()?);
++    }
++
++    Ok(programs)
  }
  
  /// Host callers reserve the output's unused trace payload as scratch under their busy guard.
-@@ -334,7 +391,7 @@ pub fn emit_host_routing_program(
+@@ -334,7 +807,16 @@ pub fn emit_host_routing_program(
      plan: &RoutingPushPlan,
      fds: RoutingMapFds,
  ) -> anyhow::Result<RoutingBytecode> {
 -    emit_routing_program_inner(plan, fds, true, false, false, true)
-+    emit_routing_program_inner(plan, fds, true, false, false, true, None)
++    emit_routing_program_inner(
++        plan,
++        fds,
++        true,
++        false,
++        false,
++        true,
++        None,
++        ROUTING_PROCESS_MAX_LEN,
++    )
  }
  
  /// Emit gateway classification using canonical predicates and map-backed scratch.
-@@ -355,6 +412,7 @@ pub fn emit_gateway_routing_program(
+@@ -355,6 +837,8 @@ pub fn emit_gateway_routing_program(
          true,
          dns_shadow && plan.has_domain_rules,
          allow_process,
 +        None,
++        ROUTING_PROCESS_MAX_LEN,
      )
      .map_err(std::io::Error::other)?;
      Ok(GatewayBytecode {
-@@ -438,6 +496,7 @@ fn emit_routing_program_inner(
+@@ -431,6 +915,220 @@ fn validate_map_fds(fds: &RoutingMapFds, domain: bool) -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
++fn emit_tailcall_pkt_lookup(asm: &mut Assembler, tc: TailCallRoutingFds) -> anyhow::Result<()> {
++    // Standalone SCHED_CLS entry: R1 is `*mut __sk_buff`.
++    asm.stx_dw(R10, R1, STACK_TC_CTX)?;
++    asm.st_imm(R10, STACK_TC_ZERO, 0)?;
++    asm.load_map_fd_reg(R1, tc.pkt_scratch_map)?;
++    asm.mov_reg(R2, R10)?;
++    asm.add_imm(R2, i32::from(STACK_TC_ZERO))?;
++    asm.call(MAP_LOOKUP_ELEM)?;
++    let pkt_ok = asm.label();
++    asm.jump(BPF_JNE, R0, 0, pkt_ok)?;
++    asm.mov_imm(R0, TC_ACT_SHOT_IMM)?;
++    asm.exit()?;
++    asm.bind(pkt_ok);
++    asm.stx_dw(R10, R0, STACK_TC_PKT)?;
++    asm.mov_reg(R6, R0)?;
++    asm.add_imm(R6, i32::from(tc.input_offset))?;
++    asm.mov_reg(R7, R0)?;
++    asm.add_imm(R7, i32::from(tc.output_offset))?;
++    Ok(())
++}
++
++fn emit_tailcall_chain_lookup(
++    asm: &mut Assembler,
++    chain: TailCallChainFds,
++) -> anyhow::Result<()> {
++    asm.load_map_fd_reg(R1, chain.chain_scratch_map)?;
++    asm.mov_reg(R2, R10)?;
++    asm.add_imm(R2, i32::from(STACK_TC_ZERO))?;
++    asm.call(MAP_LOOKUP_ELEM)?;
++    let chain_ok = asm.label();
++    asm.jump(BPF_JNE, R0, 0, chain_ok)?;
++    asm.mov_imm(R0, TC_ACT_SHOT_IMM)?;
++    asm.exit()?;
++    asm.bind(chain_ok);
++    asm.stx_dw(R10, R0, STACK_TC_CHAIN_SCRATCH)?;
++    Ok(())
++}
++
++fn emit_tailcall_chunk0_prologue(
++    asm: &mut Assembler,
++    plan: &RoutingPushPlan,
++    fds: &RoutingMapFds,
++    tc: TailCallRoutingFds,
++    chain: Option<TailCallChainFds>,
++) -> anyhow::Result<()> {
++    emit_tailcall_pkt_lookup(asm, tc)?;
++    if let Some(chain) = chain {
++        emit_tailcall_chain_lookup(asm, chain)?;
++    }
++    asm.st_imm(R7, DIRECT_MARK_INDEX, u32::MAX as i32)?;
++    asm.st_imm(R7, OUTBOUND, plan.fallback.outbound as i32)?;
++    asm.st_imm(R7, MARK, 0)?;
++    asm.st_imm(R7, MARK_KIND, ROUTING_MARK_KEEP as i32)?;
++    asm.st_imm(R7, MUST, 0)?;
++    asm.st_imm(
++        R7,
++        DOMAIN_FINAL,
++        (!plan.has_domain_rules || plan.features & ROUTING_FEATURE_DOMAIN_REROUTE == 0) as i32,
++    )?;
++    asm.st_imm(R7, RULE_ID, u32::MAX as i32)?;
++    asm.ldx_w(READY, R7, MARK)?;
++    for kind in [FactKind::Destination, FactKind::Source, FactKind::Mac] {
++        for word in 0..FACT_BYTES / 8 {
++            asm.ldx_w(R1, R7, MARK)?;
++            asm.stx_dw(R10, R1, kind.area() + word * 8)?;
++        }
++    }
++    emit_trace_init(asm)?;
++    if plan.has_domain_rules {
++        emit_fact_lookup(asm, FactKind::Domain, fds)?;
++        if chain.is_some() {
++            asm.ldx_dw(R4, R10, STACK_TC_CHAIN_SCRATCH)?;
++            for word in 0..FACT_BYTES / 8 {
++                asm.ldx_dw(R1, R10, FactKind::Domain.area() + word * 8)?;
++                asm.stx_dw(R4, R1, FactKind::Domain.chain_offset() + word * 8)?;
++            }
++        }
++    }
++    Ok(())
++}
++
++fn emit_tailcall_continuation_prologue(
++    asm: &mut Assembler,
++    plan: &RoutingPushPlan,
++    tc: TailCallRoutingFds,
++    chain: TailCallChainFds,
++    restore_facts: bool,
++) -> anyhow::Result<()> {
++    emit_tailcall_pkt_lookup(asm, tc)?;
++    if restore_facts {
++        emit_tailcall_chain_lookup(asm, chain)?;
++        // `R0` is the verified non-null `chain_scratch_map` value pointer.
++        // Loading `READY` from a map value keeps it verifier-unknown for state merging.
++        asm.ldx_w(READY, R0, CHAIN_SCRATCH_READY_OFFSET)?;
++        if plan.has_domain_rules {
++            for word in 0..FACT_BYTES / 8 {
++                asm.ldx_dw(R1, R0, FactKind::Domain.chain_offset() + word * 8)?;
++                asm.stx_dw(R10, R1, FactKind::Domain.area() + word * 8)?;
++            }
++        }
++        for kind in [FactKind::Destination, FactKind::Source, FactKind::Mac] {
++            for word in 0..FACT_BYTES / 8 {
++                asm.ldx_dw(R1, R0, kind.chain_offset() + word * 8)?;
++                asm.stx_dw(R10, R1, kind.area() + word * 8)?;
++            }
++        }
++    }
++    if asm.trace_layout.is_some() {
++        asm.ldx_w(R9, R7, TRACE_FLAGS)?;
++        asm.and_imm(R9, ROUTE_TRACE_ENABLED as i32)?;
++    }
++    Ok(())
++}
++
++fn emit_tailcall_rule(
++    asm: &mut Assembler,
++    rule: &super::KernelRule,
++    rule_slot: usize,
++    domain_reroute: bool,
++    domain_prefix: &mut bool,
++    epilogue: Label,
++    fds: &RoutingMapFds,
++) -> anyhow::Result<bool> {
++    asm.source(rule.id + 1, rule.source.as_str());
++    let fail = asm.label();
++    let mut conditional = false;
++    for (rank, (_, condition)) in rule.runtime_conditions().enumerate() {
++        *domain_prefix |= matches!(condition.predicate, KernelPredicate::Domain(_));
++        let pass = asm.label();
++        if asm.trace_layout.is_some() {
++            let missed = asm.label();
++            emit_condition(asm, condition, pass, missed, fds)?;
++            asm.bind(missed);
++            emit_trace_outcome(asm, rule_slot + 1 + rank, ROUTE_TRACE_NOT_MATCHED)?;
++            asm.ja(fail)?;
++        } else {
++            emit_condition(asm, condition, pass, fail, fds)?;
++        }
++        conditional = true;
++        asm.bind(pass);
++        emit_trace_outcome(asm, rule_slot + 1 + rank, ROUTE_TRACE_MATCHED)?;
++    }
++    emit_trace_outcome(asm, rule_slot, ROUTE_TRACE_MATCHED)?;
++    emit_action(
++        asm,
++        rule.action,
++        Some(rule.id),
++        domain_reroute && !*domain_prefix,
++    )?;
++    emit_trace_or(asm, TRACE_FLAGS, ROUTE_TRACE_COMPLETE)?;
++    asm.mov_imm(R0, 0)?;
++    asm.ja(epilogue)?;
++    if conditional {
++        asm.bind(fail);
++        emit_trace_outcome(asm, rule_slot, ROUTE_TRACE_NOT_MATCHED)?;
++    }
++    Ok(conditional)
++}
++
++fn emit_tailcall_fallback(
++    asm: &mut Assembler,
++    plan: &RoutingPushPlan,
++    trace_slot: usize,
++    refine_direct_finality: bool,
++    epilogue: Label,
++) -> anyhow::Result<()> {
++    asm.source(0, "fallback");
++    emit_trace_outcome(asm, trace_slot, ROUTE_TRACE_MATCHED)?;
++    emit_action(asm, plan.fallback, None, refine_direct_finality)?;
++    emit_trace_or(asm, TRACE_FLAGS, ROUTE_TRACE_COMPLETE)?;
++    asm.mov_imm(R0, 0)?;
++    asm.ja(epilogue)?;
++    Ok(())
++}
++
++fn emit_tailcall_chain_fallthrough(
++    asm: &mut Assembler,
++    chain: TailCallChainFds,
++    next_chunk_index: i32,
++) -> anyhow::Result<()> {
++    asm.ldx_dw(R4, R10, STACK_TC_CHAIN_SCRATCH)?;
++    asm.stx_w(R4, READY, CHAIN_SCRATCH_READY_OFFSET)?;
++    for kind in [FactKind::Destination, FactKind::Source, FactKind::Mac] {
++        for word in 0..FACT_BYTES / 8 {
++            asm.ldx_dw(R1, R10, kind.area() + word * 8)?;
++            asm.stx_dw(R4, R1, kind.chain_offset() + word * 8)?;
++        }
++    }
++    asm.ldx_dw(R1, R10, STACK_TC_CTX)?;
++    asm.load_map_fd_reg(R2, chain.chain_prog_array)?;
++    asm.mov_imm(R3, next_chunk_index)?;
++    asm.call(TAIL_CALL_HELPER)?;
++    asm.mov_imm(R0, TC_ACT_SHOT_IMM)?;
++    asm.exit()?;
++    Ok(())
++}
++
++fn emit_tailcall_match_epilogue(
++    asm: &mut Assembler,
++    epilogue: Label,
++    tc: TailCallRoutingFds,
++) -> anyhow::Result<()> {
++    asm.bind(epilogue);
++    asm.ldx_dw(R4, R10, STACK_TC_PKT)?;
++    asm.stx_w(R4, R0, tc.status_offset)?;
++    asm.ldx_w(R3, R4, tc.cont_offset)?;
++    asm.ldx_dw(R1, R10, STACK_TC_CTX)?;
++    asm.load_map_fd_reg(R2, tc.stage_prog_array)?;
++    asm.call(TAIL_CALL_HELPER)?;
++    asm.mov_imm(R0, TC_ACT_SHOT_IMM)?;
++    asm.exit()?;
++    Ok(())
++}
++
+ fn emit_routing_program_inner(
+     plan: &RoutingPushPlan,
+     fds: RoutingMapFds,
+@@ -438,27 +1136,35 @@ fn emit_routing_program_inner(
      gateway: bool,
      dns_shadow: bool,
      allow_process: bool,
 +    tail_call: Option<TailCallRoutingFds>,
++    max_pname_len: usize,
  ) -> anyhow::Result<RoutingBytecode> {
      validate_plan(plan)?;
      validate_map_fds(&fds, !gateway)?;
-@@ -449,16 +508,37 @@ fn emit_routing_program_inner(
+ 
+     let mut asm = Assembler::new();
+     asm.host_scratch = host_scratch;
++    asm.max_pname_len = max_pname_len;
+     asm.trace_layout = if host_scratch {
+         None
      } else {
          plan.trace_layout()
      };
@@ -2391,25 +3074,10 @@ index 3dc4c4a..0b72dd4 100644
 -        let nonnull = asm.label();
 -        asm.jump(BPF_JNE, register, 0, nonnull)?;
 -        asm.mov_imm(R0, -libc::EFAULT)?;
-+    if let Some((_, tc)) = tail_call_epilogue {
-+        // Standalone SCHED_CLS entry: R1 is `*mut __sk_buff`.
-+        asm.stx_dw(R10, R1, STACK_TC_CTX)?;
-+        asm.st_imm(R10, STACK_TC_ZERO, 0)?;
-+        asm.load_map_fd_reg(R1, tc.pkt_scratch_map)?;
-+        asm.mov_reg(R2, R10)?;
-+        asm.add_imm(R2, i32::from(STACK_TC_ZERO))?;
-+        asm.call(MAP_LOOKUP_ELEM)?;
-+        let pkt_ok = asm.label();
-+        asm.jump(BPF_JNE, R0, 0, pkt_ok)?;
-+        asm.mov_imm(R0, TC_ACT_SHOT_IMM)?;
-         asm.exit()?;
+-        asm.exit()?;
 -        asm.bind(nonnull);
-+        asm.bind(pkt_ok);
-+        asm.stx_dw(R10, R0, STACK_TC_PKT)?;
-+        asm.mov_reg(R6, R0)?;
-+        asm.add_imm(R6, i32::from(tc.input_offset))?;
-+        asm.mov_reg(R7, R0)?;
-+        asm.add_imm(R7, i32::from(tc.output_offset))?;
++    if let Some((_, tc)) = tail_call_epilogue {
++        emit_tailcall_pkt_lookup(&mut asm, tc)?;
 +    } else {
 +        for register in [R1, R2] {
 +            let nonnull = asm.label();
@@ -2426,7 +3094,7 @@ index 3dc4c4a..0b72dd4 100644
      if asm.host_scratch {
          asm.mov_reg(R9, R2)?;
          asm.add_imm(R9, i32::from(HOST_SCRATCH_END))?;
-@@ -495,6 +575,7 @@ fn emit_routing_program_inner(
+@@ -495,6 +1201,7 @@ fn emit_routing_program_inner(
      let domain_reroute = plan.features & ROUTING_FEATURE_DOMAIN_REROUTE != 0;
      let mut domain_prefix = false;
      let mut trace_slot = 0;
@@ -2434,7 +3102,7 @@ index 3dc4c4a..0b72dd4 100644
      for rule in &plan.rules {
          let rule_slot = trace_slot;
          trace_slot += 1 + rule.conditions.len();
-@@ -582,32 +663,52 @@ fn emit_routing_program_inner(
+@@ -582,33 +1289,45 @@ fn emit_routing_program_inner(
              emit_trace_or(&mut asm, TRACE_FLAGS, ROUTE_TRACE_COMPLETE)?;
              if gateway {
                  emit_gateway_terminal(&mut asm, rule.action, dns_shadow)?;
@@ -2469,6 +3137,7 @@ index 3dc4c4a..0b72dd4 100644
 -        emit_gateway_terminal(&mut asm, plan.fallback, dns_shadow)?;
 -    } else {
 -        asm.mov_imm(R0, 0)?;
+-        asm.exit()?;
 +    if !unconditional_match {
 +        // Keep the prologue's zero MARK available to seed lazy fact areas.
 +        asm.source(0, "fallback");
@@ -2491,22 +3160,30 @@ index 3dc4c4a..0b72dd4 100644
 +        }
 +    }
 +    if let Some((epilogue, tc)) = tail_call_epilogue {
-+        asm.bind(epilogue);
-+        asm.ldx_dw(R4, R10, STACK_TC_PKT)?;
-+        asm.stx_w(R4, R0, tc.status_offset)?;
-+        asm.ldx_w(R3, R4, tc.cont_offset)?;
-+        asm.ldx_dw(R1, R10, STACK_TC_CTX)?;
-+        asm.load_map_fd_reg(R2, tc.stage_prog_array)?;
-+        asm.call(TAIL_CALL_HELPER)?;
-+        asm.mov_imm(R0, TC_ACT_SHOT_IMM)?;
-         asm.exit()?;
++        emit_tailcall_match_epilogue(&mut asm, epilogue, tc)?;
      }
      asm.finish()
+ }
+@@ -953,7 +1672,13 @@ fn emit_process_names(
+             continue;
+         }
+         let next_name = (index + 1 < names.len()).then(|| asm.label());
+-        for offset in 0..=ROUTING_PROCESS_MAX_LEN - bytes.len() {
++        // Bound unrolled substring offsets to the active runtime's maximum
++        // `pname_len` (64 bytes for argv0, 16 bytes for `compat-5x` thread comm).
++        // Needles longer than `max_pname_len` keep a single offset-0 guard so
++        // `on_true` remains structurally reachable for the verifier while always
++        // branching to `next_name`/`on_false` at runtime.
++        let max_offset = asm.max_pname_len.saturating_sub(bytes.len());
++        for offset in 0..=max_offset {
+             let next = asm.label();
+             asm.jump(
+                 BPF_JLT,
 diff --git a/crates/honk-core/src/control/routing_matcher/codegen/tests.rs b/crates/honk-core/src/control/routing_matcher/codegen/tests.rs
-index 80e9f47..e22687c 100644
+index 80e9f47..afddd78 100644
 --- a/crates/honk-core/src/control/routing_matcher/codegen/tests.rs
 +++ b/crates/honk-core/src/control/routing_matcher/codegen/tests.rs
-@@ -429,3 +429,79 @@ fn assembler_accepts_signed_jump_range_endpoints() {
+@@ -429,3 +429,663 @@ fn assembler_accepts_signed_jump_range_endpoints() {
      too_far_backward.ja(target).unwrap();
      assert!(too_far_backward.finish().is_err());
  }
@@ -2583,6 +3260,590 @@ index 80e9f47..e22687c 100644
 +            -min_fp_off <= 512,
 +            "stack depth {} exceeds 512 bytes",
 +            -min_fp_off
++        );
++    }
++}
++
++#[test]
++fn tailcall_routing_caps_pname_unroll_to_task_comm_len() {
++    let fds = RoutingMapFds {
++        destination_v4: 11,
++        destination_v6: 12,
++        source_v4: 13,
++        source_v6: 14,
++        mac: 15,
++        domain: 16,
++    };
++    let tc = TailCallRoutingFds {
++        pkt_scratch_map: 21,
++        stage_prog_array: 22,
++        input_offset: 96,
++        output_offset: 224,
++        status_offset: 568,
++        cont_offset: 572,
++    };
++    let rules = vec![
++        rule(
++            json!({"process_name": ["dnsmasq", "clash", "curl", "com.example.very.long.android.app"]}),
++            "direct",
++        ),
++        rule(
++            json!({"process_name": ["sshd", "nginx", "systemd", "adb"]}),
++            "proxy",
++        ),
++    ];
++    let router = Router::new(&rules, "direct").unwrap();
++    let ids = std::collections::HashMap::from([("direct".to_string(), 0u8), ("proxy".into(), 1)]);
++    let plan = RoutingPushPlan::compile(&router, &ids, DialMode::Ip).unwrap();
++
++    let full = emit_routing_program(&plan, fds).unwrap();
++    let compat = emit_tailcall_routing_program(&plan, fds, tc).unwrap();
++
++    assert!(
++        compat.insns.len() * 3 < full.insns.len(),
++        "compat-5x comm-bounded pname codegen ({}) should be far smaller than 64-byte argv0 ({})",
++        compat.insns.len(),
++        full.insns.len()
++    );
++}
++
++#[test]
++fn tailcall_routing_chunks_match_single_program_bit_for_bit() {
++    use std::collections::HashMap;
++
++    const PKT_MAP_FD: i32 = 21;
++    const STAGE_PROG_FD: i32 = 22;
++    const CHAIN_PROG_FD: i32 = 31;
++    const CHAIN_SCRATCH_FD: i32 = 32;
++    const DST_V4_FD: i32 = 11;
++    const DST_V6_FD: i32 = 12;
++    const SRC_V4_FD: i32 = 13;
++    const SRC_V6_FD: i32 = 14;
++    const MAC_FD: i32 = 15;
++    const DOMAIN_FD: i32 = 16;
++
++    const PKT_SIZE: usize = 576;
++    const INPUT_OFF: i16 = 96;
++    const OUTPUT_OFF: i16 = 224;
++    const STATUS_OFF: i16 = 568;
++    const CONT_OFF: i16 = 572;
++
++    let fds = RoutingMapFds {
++        destination_v4: DST_V4_FD,
++        destination_v6: DST_V6_FD,
++        source_v4: SRC_V4_FD,
++        source_v6: SRC_V6_FD,
++        mac: MAC_FD,
++        domain: DOMAIN_FD,
++    };
++    let tc = TailCallRoutingFds {
++        pkt_scratch_map: PKT_MAP_FD,
++        stage_prog_array: STAGE_PROG_FD,
++        input_offset: INPUT_OFF,
++        output_offset: OUTPUT_OFF,
++        status_offset: STATUS_OFF,
++        cont_offset: CONT_OFF,
++    };
++    let chain = TailCallChainFds {
++        chain_prog_array: CHAIN_PROG_FD,
++        chain_scratch_map: CHAIN_SCRATCH_FD,
++    };
++
++    // Build a multi-category policy with enough rules to span 4+ chunks under
++    // the emergency order-0 (960-insn) budget.
++    let mut rules = Vec::new();
++    for i in 0..8u8 {
++        rules.push(rule(
++            json!({"process_name": [format!("app{i}"), format!("svc{i}x"), "very.long.over.sixteen.name"]}),
++            "proxy",
++        ));
++    }
++    rules.push(rule(
++        json!({"domain_suffix": ["example.com"], "port": ["443"]}),
++        "proxy",
++    ));
++    for i in 1..=10u8 {
++        rules.push(rule(
++            json!({"ip": [format!("198.51.{i}.0/24")], "port": ["80", "443"]}),
++            if i % 2 == 0 { "direct" } else { "proxy" },
++        ));
++    }
++    rules.push(rule(
++        json!({"source_ip": ["10.99.0.0/16"], "process_name": ["dnsmasq"]}),
++        "direct",
++    ));
++    rules.push(rule(json!({"ip": ["203.0.113.0/24"]}), "proxy"));
++
++    let router = Router::new(&rules, "direct").unwrap();
++    let ids = HashMap::from([("direct".to_string(), 0u8), ("proxy".into(), 2)]);
++    let mut plan = RoutingPushPlan::compile(&router, &ids, DialMode::Domain).unwrap();
++    plan.enable_trace(true);
++
++    let single = emit_tailcall_routing_program(&plan, fds, tc).unwrap();
++    let chunk_plan = plan_tailcall_routing_chunks(&plan, COMPAT_FALLBACK_CHUNK_MAX_INSNS).unwrap();
++    assert!(
++        chunk_plan.chunk_count() >= 3,
++        "expected >= 3 chunks under 960-insn budget, got {}",
++        chunk_plan.chunk_count()
++    );
++    assert!(chunk_plan.chunk_count() <= COMPAT_MAX_ROUTING_CHUNKS);
++
++    let chunks =
++        emit_tailcall_routing_chunks(&plan, fds, tc, Some(chain), &chunk_plan).unwrap();
++    assert_eq!(chunks.len(), chunk_plan.chunk_count());
++
++    // Structural verifier invariants on every chunk.
++    for (idx, chunk) in chunks.iter().enumerate() {
++        assert!(
++            chunk.insns.len() <= COMPAT_FALLBACK_CHUNK_MAX_INSNS,
++            "chunk {idx} had {} insns > {}",
++            chunk.insns.len(),
++            COMPAT_FALLBACK_CHUNK_MAX_INSNS
++        );
++        let mut min_fp_off = 0i16;
++        for (pc, insn) in chunk.insns.iter().enumerate() {
++            if insn.code == (BPF_JMP | BPF_CALL) as u8 {
++                assert_ne!(insn.src_reg(), 1, "chunk {idx} must not emit BPF_PSEUDO_CALL");
++            }
++            let cls = insn.code as u32 & 0x07;
++            if matches!(cls, BPF_JMP | BPF_JMP32)
++                && !matches!(insn.code as u32 & 0xf0, BPF_CALL | BPF_EXIT)
++            {
++                let target = pc as isize + 1 + insn.off as isize;
++                assert!(
++                    target >= 0 && (target as usize) < chunk.insns.len(),
++                    "chunk {idx} pc {pc} jump target {target} out of bounds (len={})",
++                    chunk.insns.len()
++                );
++            }
++            if (insn.dst_reg() == R10 || insn.src_reg() == R10) && insn.off < min_fp_off {
++                min_fp_off = insn.off;
++            }
++        }
++        assert!(
++            -min_fp_off <= 512,
++            "chunk {idx} stack depth {} > 512",
++            -min_fp_off
++        );
++    }
++
++    // Minimal faithful eBPF VM for tail-call routing verification.
++    #[derive(Clone)]
++    enum Ptr {
++        Scalar(u64),
++        Ctx,
++        Stack(i32),
++        Pkt(i32),
++        Chain(i32),
++        MapFd(i32),
++        FactVal(Vec<u8>, i32),
++    }
++
++    struct VmMaps {
++        dst_v4: HashMap<[u8; 4], [u8; 32]>,
++        src_v4: HashMap<[u8; 4], [u8; 32]>,
++        domain: HashMap<[u8; 16], [u8; 32]>,
++        dst_v4_lookups: usize,
++        src_v4_lookups: usize,
++        domain_lookups: usize,
++    }
++
++    fn read_bytes<'a>(
++        ptr: &'a Ptr,
++        off: i16,
++        len: usize,
++        stack: &'a [u8; 512],
++        pkt: &'a [u8; PKT_SIZE],
++        chain: &'a [u8; COMPAT_CHAIN_SCRATCH_SIZE as usize],
++    ) -> &'a [u8] {
++        match ptr {
++            Ptr::Stack(base) => {
++                let pos = (512 + *base + i32::from(off)) as usize;
++                &stack[pos..pos + len]
++            }
++            Ptr::Pkt(base) => {
++                let pos = (*base + i32::from(off)) as usize;
++                &pkt[pos..pos + len]
++            }
++            Ptr::Chain(base) => {
++                let pos = (*base + i32::from(off)) as usize;
++                &chain[pos..pos + len]
++            }
++            Ptr::FactVal(buf, base) => {
++                let pos = (*base + i32::from(off)) as usize;
++                &buf[pos..pos + len]
++            }
++            _ => panic!("invalid memory read base"),
++        }
++    }
++
++    fn write_bytes(
++        ptr: &Ptr,
++        off: i16,
++        data: &[u8],
++        stack: &mut [u8; 512],
++        pkt: &mut [u8; PKT_SIZE],
++        chain: &mut [u8; COMPAT_CHAIN_SCRATCH_SIZE as usize],
++    ) {
++        match ptr {
++            Ptr::Stack(base) => {
++                let pos = (512 + *base + i32::from(off)) as usize;
++                stack[pos..pos + data.len()].copy_from_slice(data);
++            }
++            Ptr::Pkt(base) => {
++                let pos = (*base + i32::from(off)) as usize;
++                pkt[pos..pos + data.len()].copy_from_slice(data);
++            }
++            Ptr::Chain(base) => {
++                let pos = (*base + i32::from(off)) as usize;
++                chain[pos..pos + data.len()].copy_from_slice(data);
++            }
++            _ => panic!("invalid memory write base"),
++        }
++    }
++
++    fn run_chain(
++        progs: &[RoutingBytecode],
++        pkt_init: &[u8; PKT_SIZE],
++        maps: &mut VmMaps,
++    ) -> ([u8; PKT_SIZE], u32, usize) {
++        let mut pkt = *pkt_init;
++        let mut chain_buf = [0xAAu8; COMPAT_CHAIN_SCRATCH_SIZE as usize];
++        let mut prog_idx = 0usize;
++        let mut tail_hops = 0usize;
++
++        loop {
++            let insns = &progs[prog_idx].insns;
++            let mut stack = [0xCCu8; 512];
++            let mut regs = [
++                Ptr::Scalar(0),
++                Ptr::Ctx,
++                Ptr::Scalar(0),
++                Ptr::Scalar(0),
++                Ptr::Scalar(0),
++                Ptr::Scalar(0),
++                Ptr::Scalar(0),
++                Ptr::Scalar(0),
++                Ptr::Scalar(0),
++                Ptr::Scalar(0),
++                Ptr::Stack(0),
++            ];
++            let mut spilled: HashMap<i32, Ptr> = HashMap::new();
++            let mut pc = 0usize;
++
++            while pc < insns.len() {
++                let insn = &insns[pc];
++                let code = insn.code as u32;
++                let dst = insn.dst_reg() as usize;
++                let src = insn.src_reg() as usize;
++                let off = insn.off;
++                let imm = insn.imm;
++
++                match code {
++                    c if c == (BPF_LD | BPF_DW | BPF_IMM) => {
++                        assert_eq!(src as u8, PSEUDO_MAP_FD);
++                        regs[dst] = Ptr::MapFd(imm);
++                        pc += 2;
++                        continue;
++                    }
++                    c if c == (BPF_ALU64 | BPF_MOV | BPF_X) => {
++                        regs[dst] = regs[src].clone();
++                    }
++                    c if c == (BPF_ALU64 | BPF_MOV | BPF_K) => {
++                        regs[dst] = Ptr::Scalar(imm as i64 as u64);
++                    }
++                    c if c == (BPF_ALU64 | BPF_K) => {
++                        regs[dst] = match &regs[dst] {
++                            Ptr::Stack(b) => Ptr::Stack(b + imm),
++                            Ptr::Pkt(b) => Ptr::Pkt(b + imm),
++                            Ptr::Chain(b) => Ptr::Chain(b + imm),
++                            Ptr::Scalar(v) => Ptr::Scalar(v.wrapping_add(imm as i64 as u64)),
++                            _ => panic!("unsupported add_imm target"),
++                        };
++                    }
++                    c if c == (BPF_ALU64 | BPF_AND | BPF_K) => {
++                        let Ptr::Scalar(v) = regs[dst] else { panic!("and on non-scalar") };
++                        regs[dst] = Ptr::Scalar(v & (imm as i64 as u64));
++                    }
++                    c if c == (BPF_ALU64 | BPF_OR | BPF_K) => {
++                        let Ptr::Scalar(v) = regs[dst] else { panic!("or on non-scalar") };
++                        regs[dst] = Ptr::Scalar(v | (imm as i64 as u64));
++                    }
++                    c if c == (BPF_LDX | BPF_B | BPF_MEM) => {
++                        let b = read_bytes(&regs[src], off, 1, &stack, &pkt, &chain_buf);
++                        regs[dst] = Ptr::Scalar(b[0] as u64);
++                    }
++                    c if c == (BPF_LDX | BPF_H | BPF_MEM) => {
++                        let b = read_bytes(&regs[src], off, 2, &stack, &pkt, &chain_buf);
++                        regs[dst] = Ptr::Scalar(u16::from_ne_bytes(b.try_into().unwrap()) as u64);
++                    }
++                    c if c == (BPF_LDX | BPF_W | BPF_MEM) => {
++                        let b = read_bytes(&regs[src], off, 4, &stack, &pkt, &chain_buf);
++                        regs[dst] = Ptr::Scalar(u32::from_ne_bytes(b.try_into().unwrap()) as u64);
++                    }
++                    c if c == (BPF_LDX | BPF_DW | BPF_MEM) => {
++                        if let Ptr::Stack(base) = regs[src] {
++                            let slot = base + i32::from(off);
++                            if let Some(p) = spilled.get(&slot) {
++                                regs[dst] = p.clone();
++                                pc += 1;
++                                continue;
++                            }
++                        }
++                        let b = read_bytes(&regs[src], off, 8, &stack, &pkt, &chain_buf);
++                        regs[dst] = Ptr::Scalar(u64::from_ne_bytes(b.try_into().unwrap()));
++                    }
++                    c if c == (BPF_STX | BPF_W | BPF_MEM) => {
++                        let Ptr::Scalar(v) = regs[src] else { panic!("stx_w non-scalar") };
++                        write_bytes(
++                            &regs[dst],
++                            off,
++                            &(v as u32).to_ne_bytes(),
++                            &mut stack,
++                            &mut pkt,
++                            &mut chain_buf,
++                        );
++                    }
++                    c if c == (BPF_STX | BPF_DW | BPF_MEM) => {
++                        match (&regs[dst], &regs[src]) {
++                            (Ptr::Stack(base), Ptr::Scalar(v)) => {
++                                let slot = base + i32::from(off);
++                                spilled.remove(&slot);
++                                write_bytes(
++                                    &regs[dst],
++                                    off,
++                                    &v.to_ne_bytes(),
++                                    &mut stack,
++                                    &mut pkt,
++                                    &mut chain_buf,
++                                );
++                            }
++                            (Ptr::Stack(base), ptr) => {
++                                spilled.insert(base + i32::from(off), ptr.clone());
++                            }
++                            (_, Ptr::Scalar(v)) => {
++                                write_bytes(
++                                    &regs[dst],
++                                    off,
++                                    &v.to_ne_bytes(),
++                                    &mut stack,
++                                    &mut pkt,
++                                    &mut chain_buf,
++                                );
++                            }
++                            _ => panic!("stx_dw pointer to non-stack"),
++                        }
++                    }
++                    c if c == (BPF_ST | BPF_W | BPF_MEM) => {
++                        write_bytes(
++                            &regs[dst],
++                            off,
++                            &(imm as u32).to_ne_bytes(),
++                            &mut stack,
++                            &mut pkt,
++                            &mut chain_buf,
++                        );
++                    }
++                    c if c == (BPF_JMP | BPF_JA) => {
++                        pc = (pc as isize + 1 + off as isize) as usize;
++                        continue;
++                    }
++                    c if (c & 0x07) == BPF_JMP && (c & 0x08) == BPF_K && !matches!(c & 0xf0, BPF_CALL | BPF_EXIT) => {
++                        let val = match &regs[dst] {
++                            Ptr::Scalar(v) => *v,
++                            Ptr::Pkt(_) | Ptr::Chain(_) | Ptr::FactVal(_, _) => 1,
++                            _ => panic!("jmp on unexpected reg"),
++                        };
++                        let k = imm as i64 as u64;
++                        let taken = match c & 0xf0 {
++                            BPF_JEQ => val == k,
++                            BPF_JNE => val != k,
++                            BPF_JGT => val > k,
++                            BPF_JGE => val >= k,
++                            BPF_JLT => val < k,
++                            BPF_JSET => (val & k) != 0,
++                            op => panic!("unsupported jmp op {op:#x}"),
++                        };
++                        if taken {
++                            pc = (pc as isize + 1 + off as isize) as usize;
++                            continue;
++                        }
++                    }
++                    c if (c & 0x07) == BPF_JMP32 && (c & 0x08) == BPF_K => {
++                        let Ptr::Scalar(v) = regs[dst] else { panic!("jmp32 non-scalar") };
++                        let lhs = v as u32;
++                        let rhs = imm as u32;
++                        let taken = match c & 0xf0 {
++                            BPF_JNE => lhs != rhs,
++                            BPF_JEQ => lhs == rhs,
++                            op => panic!("unsupported jmp32 op {op:#x}"),
++                        };
++                        if taken {
++                            pc = (pc as isize + 1 + off as isize) as usize;
++                            continue;
++                        }
++                    }
++                    c if c == (BPF_JMP | BPF_CALL) => match imm {
++                        MAP_LOOKUP_ELEM => {
++                            let Ptr::MapFd(fd) = regs[1] else { panic!("map_lookup non-map") };
++                            regs[0] = match fd {
++                                PKT_MAP_FD => Ptr::Pkt(0),
++                                CHAIN_SCRATCH_FD => Ptr::Chain(0),
++                                DOMAIN_FD => {
++                                    maps.domain_lookups += 1;
++                                    let k: [u8; 16] = read_bytes(&regs[2], 0, 16, &stack, &pkt, &chain_buf)
++                                        .try_into()
++                                        .unwrap();
++                                    maps.domain
++                                        .get(&k)
++                                        .map_or(Ptr::Scalar(0), |v| Ptr::FactVal(v.to_vec(), 0))
++                                }
++                                DST_V4_FD => {
++                                    maps.dst_v4_lookups += 1;
++                                    let k: [u8; 4] = read_bytes(&regs[2], 4, 4, &stack, &pkt, &chain_buf)
++                                        .try_into()
++                                        .unwrap();
++                                    maps.dst_v4
++                                        .get(&k)
++                                        .map_or(Ptr::Scalar(0), |v| Ptr::FactVal(v.to_vec(), 0))
++                                }
++                                SRC_V4_FD => {
++                                    maps.src_v4_lookups += 1;
++                                    let k: [u8; 4] = read_bytes(&regs[2], 4, 4, &stack, &pkt, &chain_buf)
++                                        .try_into()
++                                        .unwrap();
++                                    maps.src_v4
++                                        .get(&k)
++                                        .map_or(Ptr::Scalar(0), |v| Ptr::FactVal(v.to_vec(), 0))
++                                }
++                                DST_V6_FD | SRC_V6_FD | MAC_FD => Ptr::Scalar(0),
++                                other => panic!("unexpected map fd {other}"),
++                            };
++                        }
++                        TAIL_CALL_HELPER => {
++                            let Ptr::Ctx = regs[1] else { panic!("tail_call R1 != ctx") };
++                            let Ptr::MapFd(fd) = regs[2] else { panic!("tail_call R2 != map") };
++                            let Ptr::Scalar(idx) = regs[3] else { panic!("tail_call R3 != scalar") };
++                            tail_hops += 1;
++                            if fd == CHAIN_PROG_FD {
++                                prog_idx = idx as usize;
++                                assert!(prog_idx < progs.len());
++                                break;
++                            }
++                            assert_eq!(fd, STAGE_PROG_FD);
++                            return (pkt, idx as u32, tail_hops);
++                        }
++                        other => panic!("unexpected helper {other}"),
++                    },
++                    c if c == (BPF_JMP | BPF_EXIT) => panic!("unexpected exit without tail_call"),
++                    other => panic!("unsupported opcode {other:#x} at pc {pc}"),
++                }
++                pc += 1;
++            }
++        }
++    }
++
++    // Build lookup bitmaps matching `plan.facts`.
++    let mut base_dst_v4 = HashMap::new();
++    for (key, bitmap) in &plan.facts.destination_v4 {
++        let ip = key.data[0].to_ne_bytes();
++        let mut bytes = [0u8; 32];
++        for (i, w) in bitmap.bitmap.iter().enumerate() {
++            bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_ne_bytes());
++        }
++        base_dst_v4.insert(ip, bytes);
++    }
++    let mut base_src_v4 = HashMap::new();
++    for (key, bitmap) in &plan.facts.source_v4 {
++        let ip = key.data[0].to_ne_bytes();
++        let mut bytes = [0u8; 32];
++        for (i, w) in bitmap.bitmap.iter().enumerate() {
++            bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_ne_bytes());
++        }
++        base_src_v4.insert(ip, bytes);
++    }
++    let mut base_domain = HashMap::new();
++    let mut example_ip = [0u8; 16];
++    example_ip[12..16].copy_from_slice(&[93, 184, 216, 34]);
++    let mut dom_bits = [0u8; 32];
++    dom_bits[0] = 1;
++    base_domain.insert(example_ip, dom_bits);
++
++    let make_pkt = |src_ip: [u8; 4], dst_ip: [u8; 4], dst_port: u32, pname: &[u8], trace: bool| {
++        let mut pkt = [0u8; PKT_SIZE];
++        let inp = INPUT_OFF as usize;
++        pkt[inp + INPUT_SRC_IP as usize + 12..inp + INPUT_SRC_IP as usize + 16]
++            .copy_from_slice(&src_ip);
++        pkt[inp + INPUT_DST_IP as usize + 12..inp + INPUT_DST_IP as usize + 16]
++            .copy_from_slice(&dst_ip);
++        pkt[inp + INPUT_PNAME as usize..inp + INPUT_PNAME as usize + pname.len()]
++            .copy_from_slice(pname);
++        pkt[inp + INPUT_PNAME_LEN as usize..inp + INPUT_PNAME_LEN as usize + 4]
++            .copy_from_slice(&(pname.len() as u32).to_ne_bytes());
++        pkt[inp + INPUT_DST_PORT as usize..inp + INPUT_DST_PORT as usize + 4]
++            .copy_from_slice(&dst_port.to_ne_bytes());
++        pkt[inp + INPUT_VERSION as usize..inp + INPUT_VERSION as usize + 4]
++            .copy_from_slice(&1u32.to_ne_bytes());
++        if trace {
++            let out = OUTPUT_OFF as usize;
++            pkt[out + TRACE_FLAGS as usize..out + TRACE_FLAGS as usize + 4]
++                .copy_from_slice(&ROUTE_TRACE_ENABLED.to_ne_bytes());
++        }
++        pkt[CONT_OFF as usize..CONT_OFF as usize + 4].copy_from_slice(&7u32.to_ne_bytes());
++        pkt
++    };
++
++    let cases: [(&str, [u8; 4], [u8; 4], u32, &[u8], bool); 6] = [
++        ("chunk0_pname", [10, 0, 0, 1], [1, 1, 1, 1], 443, b"app0", true),
++        ("mid_domain", [10, 0, 0, 1], [93, 184, 216, 34], 443, b"curl", true),
++        ("late_dst_ip", [10, 0, 0, 1], [198, 51, 8, 0], 80, b"other", true),
++        ("late_src_and_pname", [10, 99, 0, 0], [1, 1, 1, 1], 53, b"dnsmasq", true),
++        ("tail_dst_ip", [10, 0, 0, 1], [203, 0, 113, 0], 8080, b"other", false),
++        ("fallback_all_miss", [10, 0, 0, 1], [8, 8, 8, 8], 9999, b"unknown", true),
++    ];
++
++    for (name, src_ip, dst_ip, dst_port, pname, trace) in cases {
++        let pkt_init = make_pkt(src_ip, dst_ip, dst_port, pname, trace);
++        let mut single_maps = VmMaps {
++            dst_v4: base_dst_v4.clone(),
++            src_v4: base_src_v4.clone(),
++            domain: base_domain.clone(),
++            dst_v4_lookups: 0,
++            src_v4_lookups: 0,
++            domain_lookups: 0,
++        };
++        let mut chunk_maps = VmMaps {
++            dst_v4: base_dst_v4.clone(),
++            src_v4: base_src_v4.clone(),
++            domain: base_domain.clone(),
++            dst_v4_lookups: 0,
++            src_v4_lookups: 0,
++            domain_lookups: 0,
++        };
++
++        let (single_pkt, single_cont, _) =
++            run_chain(std::slice::from_ref(&single), &pkt_init, &mut single_maps);
++        let (chunk_pkt, chunk_cont, _) = run_chain(&chunks, &pkt_init, &mut chunk_maps);
++
++        assert_eq!(
++            chunk_cont, single_cont,
++            "case {name}: continuation stage mismatch"
++        );
++        assert_eq!(
++            chunk_pkt, single_pkt,
++            "case {name}: full ParsedPacket / KernelRouteOutput / trace must match bit-for-bit"
++        );
++        assert_eq!(
++            chunk_maps.domain_lookups, single_maps.domain_lookups,
++            "case {name}: domain lookup count mismatch across chunks"
++        );
++        assert_eq!(
++            chunk_maps.dst_v4_lookups, single_maps.dst_v4_lookups,
++            "case {name}: dst_v4 lazy cache must carry across chunks without redundant lookups"
++        );
++        assert_eq!(
++            chunk_maps.src_v4_lookups, single_maps.src_v4_lookups,
++            "case {name}: src_v4 lazy cache must carry across chunks without redundant lookups"
 +        );
 +    }
 +}
@@ -10263,10 +11524,26 @@ index f65bc57..066bb9f 100644
      }
  
 diff --git a/crates/honk-core/src/ebpf/real/routing.rs b/crates/honk-core/src/ebpf/real/routing.rs
-index 05e0fef..14fdcd6 100644
+index 05e0fef..968979f 100644
 --- a/crates/honk-core/src/ebpf/real/routing.rs
 +++ b/crates/honk-core/src/ebpf/real/routing.rs
-@@ -25,6 +25,16 @@ type RoutingLpm = AyaLpmTrie<AyaMapData, [u32; 4], DomainRouting>;
+@@ -10,7 +10,7 @@ use aya::programs::{ProgramFd, SchedClassifier};
+ use aya::programs::{TestRun, TestRunOptions};
+ use aya_obj::btf::{Btf, BtfKind};
+ use aya_obj::generated::{
+-    bpf_attr, bpf_btf_info, bpf_cmd, bpf_func_info, bpf_line_info, bpf_prog_type,
++    bpf_attr, bpf_btf_info, bpf_cmd, bpf_func_info, bpf_line_info, bpf_map_type, bpf_prog_type,
+ };
+ use std::io;
+ use std::mem::{offset_of, size_of};
+@@ -19,12 +19,23 @@ use std::os::fd::{FromRawFd, OwnedFd};
+ const FACT_MAP_CAPACITY: u32 = 2_048_000;
+ const BPF_F_NO_PREALLOC: u32 = 1;
+ const VERIFIER_LOG_SIZE: usize = 1 << 20;
++const LINUX_ENOTSUPP: i32 = 524;
+ pub(super) const ROUTING_GENERATION_SEQUENCE_MAP: &str = "ROUTING_GENERATION_SEQUENCE";
+ 
+ type RoutingLpm = AyaLpmTrie<AyaMapData, [u32; 4], DomainRouting>;
  type RoutingDomain = AyaHashMap<AyaMapData, [u32; 4], DomainRouting>;
  type RoutingDescriptor = AyaArray<AyaMapData, RoutingPolicyDescriptor>;
  
@@ -10283,16 +11560,20 @@ index 05e0fef..14fdcd6 100644
  pub(super) struct RoutingGeneration {
      pub(super) domain: RoutingDomain,
      _destination_v4: RoutingLpm,
-@@ -35,7 +45,7 @@ pub(super) struct RoutingGeneration {
+@@ -35,8 +46,10 @@ pub(super) struct RoutingGeneration {
      descriptor: RoutingDescriptor,
      pub(super) trace_policy: u32,
      pub(super) fingerprint: [u8; 32],
 -    _btf: OwnedFd,
+-    program: OwnedFd,
 +    _btf: Option<OwnedFd>,
-     program: OwnedFd,
++    programs: Vec<OwnedFd>,
++    _chain_prog_array: Option<OwnedFd>,
++    _chain_scratch_map: Option<OwnedFd>,
      links: Vec<OwnedFd>,
  }
-@@ -63,6 +73,14 @@ impl Target {
+ 
+@@ -63,6 +76,14 @@ impl Target {
              btf: self.btf.clone(),
          })
      }
@@ -10307,7 +11588,7 @@ index 05e0fef..14fdcd6 100644
  }
  
  pub(super) fn prepare_targets(program: &SchedClassifier) -> anyhow::Result<[Target; 2]> {
-@@ -75,16 +93,24 @@ pub(super) fn prepare_targets(program: &SchedClassifier) -> anyhow::Result<[Targ
+@@ -75,16 +96,24 @@ pub(super) fn prepare_targets(program: &SchedClassifier) -> anyhow::Result<[Targ
      let btf = Btf::parse(&bytes, Default::default())?;
      let target = |slot_name: &str| -> anyhow::Result<Target> {
          validate_routing_decision_abi(&bytes, slot_name)?;
@@ -10337,7 +11618,7 @@ index 05e0fef..14fdcd6 100644
  }
  
  #[cfg(test)]
-@@ -309,10 +335,15 @@ fn load_btf(bytes: &[u8]) -> anyhow::Result<OwnedFd> {
+@@ -309,10 +338,15 @@ fn load_btf(bytes: &[u8]) -> anyhow::Result<OwnedFd> {
      attr.__bindgen_anon_7.btf_log_size = log.len() as u32;
      attr.__bindgen_anon_7.btf_log_level = 1;
      bpf_fd(bpf_cmd::BPF_BTF_LOAD, &mut attr).map_err(|error| {
@@ -10357,10 +11638,34 @@ index 05e0fef..14fdcd6 100644
      })
  }
  
-@@ -351,6 +382,85 @@ fn line_info(
+@@ -351,6 +385,242 @@ fn line_info(
      Ok(records)
  }
  
++fn create_bpf_map(
++    map_type: bpf_map_type,
++    key_size: u32,
++    value_size: u32,
++    max_entries: u32,
++    name: &[u8; 16],
++) -> anyhow::Result<OwnedFd> {
++    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
++    attr.__bindgen_anon_1.map_type = map_type as u32;
++    attr.__bindgen_anon_1.key_size = key_size;
++    attr.__bindgen_anon_1.value_size = value_size;
++    attr.__bindgen_anon_1.max_entries = max_entries;
++    attr.__bindgen_anon_1.map_name = name.map(|byte| byte as libc::c_char);
++    bpf_fd(bpf_cmd::BPF_MAP_CREATE, &mut attr).map_err(|error| {
++        anyhow::anyhow!(
++            "BPF_MAP_CREATE(type={}, k={}, v={}, max={}): {error}",
++            map_type as u32,
++            key_size,
++            value_size,
++            max_entries
++        )
++    })
++}
++
 +pub(super) fn update_prog_array_slot(
 +    prog_array_fd: RawFd,
 +    slot: u32,
@@ -10381,43 +11686,74 @@ index 05e0fef..14fdcd6 100644
 +    Ok(())
 +}
 +
-+pub(super) fn load_tailcall_routing_program(
++struct TailCallLoadError {
++    raw_os_error: Option<i32>,
++    insns: usize,
++    error: anyhow::Error,
++}
++
++fn tailcall_prog_name(chunk_idx: Option<usize>) -> [libc::c_char; 16] {
++    let mut buf = [0u8; 16];
++    let text = match chunk_idx {
++        Some(idx) => format!("honk_rtc_{idx}"),
++        None => "honk_route_tc".to_string(),
++    };
++    let bytes = text.as_bytes();
++    let len = bytes.len().min(15);
++    buf[..len].copy_from_slice(&bytes[..len]);
++    buf.map(|byte| byte as libc::c_char)
++}
++
++fn load_tailcall_routing_program_inner(
 +    slot_name: &str,
++    chunk_idx: Option<usize>,
 +    bytecode: &crate::control::routing_matcher::codegen::RoutingBytecode,
-+) -> anyhow::Result<OwnedFd> {
++) -> Result<OwnedFd, TailCallLoadError> {
 +    let started = std::time::Instant::now();
-+    anyhow::ensure!(
-+        !bytecode.insns.is_empty(),
-+        "generated tail-call routing program is empty"
-+    );
++    if bytecode.insns.is_empty() {
++        return Err(TailCallLoadError {
++            raw_os_error: None,
++            insns: 0,
++            error: anyhow::anyhow!("generated tail-call routing program is empty"),
++        });
++    }
++    let insns = bytecode.insns.len();
 +    let license = b"GPL\0";
 +    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
 +    attr.__bindgen_anon_3.prog_type = bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS as u32;
-+    attr.__bindgen_anon_3.insn_cnt = bytecode.insns.len() as u32;
++    attr.__bindgen_anon_3.insn_cnt = insns as u32;
 +    attr.__bindgen_anon_3.insns = bytecode.insns.as_ptr() as u64;
 +    attr.__bindgen_anon_3.license = license.as_ptr() as u64;
-+    attr.__bindgen_anon_3.prog_name = b"honk_route_tc\0\0\0".map(|byte| byte as libc::c_char);
++    attr.__bindgen_anon_3.prog_name = tailcall_prog_name(chunk_idx);
 +    match bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
 +        Ok(program) => {
 +            tracing::info!(
 +                slot = slot_name,
-+                insns = bytecode.insns.len(),
++                chunk = ?chunk_idx,
++                insns,
 +                elapsed_ms = started.elapsed().as_millis() as u64,
 +                "[K5X-DIAG] BPF_PROG_LOAD(SCHED_CLS tail-call routing) succeeded"
 +            );
 +            Ok(program)
 +        }
 +        Err(first_error) => {
++            let first_errno = first_error.raw_os_error();
 +            let mut log = vec![0u8; VERIFIER_LOG_SIZE];
 +            attr.__bindgen_anon_3.log_level = 2;
 +            attr.__bindgen_anon_3.log_size = log.len() as u32;
 +            attr.__bindgen_anon_3.log_buf = log.as_mut_ptr() as u64;
 +            let retry = match bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
 +                Ok(program) => Ok(program),
-+                Err(retry_err) if verifier_text(&log).is_empty() => {
++                Err(retry_err)
++                    if retry_err.raw_os_error() == Some(libc::ENOSPC)
++                        || verifier_text(&log).is_empty() =>
++                {
++                    // `log_level=2` overflows 1 MiB on large programs and returns
++                    // `ENOSPC`, hiding the real verifier conclusion. Fall back to
++                    // `log_level=1` so the summary / rejection line is captured.
 +                    log.fill(0);
 +                    attr.__bindgen_anon_3.log_level = 1;
-+                    bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr).map_err(|_| retry_err)
++                    bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr)
 +                }
 +                Err(retry_err) => Err(retry_err),
 +            };
@@ -10425,25 +11761,127 @@ index 05e0fef..14fdcd6 100644
 +                let log_text = verifier_text(&log);
 +                tracing::error!(
 +                    slot = slot_name,
-+                    insns = bytecode.insns.len(),
++                    chunk = ?chunk_idx,
++                    insns,
 +                    first_error = %first_error,
 +                    retry_error = %error,
 +                    elapsed_ms = started.elapsed().as_millis() as u64,
 +                    "[K5X-DIAG] BPF_PROG_LOAD(SCHED_CLS tail-call routing) failed"
 +                );
 +                super::kernel_diag::log_verifier_chunks("ROUTING-TC", slot_name, &log_text);
-+                anyhow::anyhow!(
-+                    "BPF_PROG_LOAD SCHED_CLS routing for {slot_name}: {first_error}; retry: {error}\n{log_text}"
-+                )
++                TailCallLoadError {
++                    raw_os_error: first_errno,
++                    insns,
++                    error: anyhow::anyhow!(
++                        "BPF_PROG_LOAD SCHED_CLS routing for {slot_name}: {first_error}; retry: {error}\n{log_text}"
++                    ),
++                }
 +            })
 +        }
 +    }
 +}
 +
++pub(super) fn load_tailcall_routing_program(
++    slot_name: &str,
++    bytecode: &crate::control::routing_matcher::codegen::RoutingBytecode,
++) -> anyhow::Result<OwnedFd> {
++    load_tailcall_routing_program_inner(slot_name, None, bytecode).map_err(|err| err.error)
++}
++
++fn load_tailcall_routing_chunks_with_budget(
++    slot_name: &str,
++    plan: &crate::control::routing_matcher::RoutingPushPlan,
++    map_fds: crate::control::routing_matcher::codegen::RoutingMapFds,
++    tc_fds: crate::control::routing_matcher::codegen::TailCallRoutingFds,
++    max_chunk_insns: usize,
++) -> Result<(Vec<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>, Vec<usize>), TailCallLoadError> {
++    use crate::control::routing_matcher::codegen::{
++        COMPAT_CHAIN_SCRATCH_SIZE, TailCallChainFds, emit_tailcall_routing_chunks,
++        plan_tailcall_routing_chunks,
++    };
++
++    let chunk_plan =
++        plan_tailcall_routing_chunks(plan, max_chunk_insns).map_err(|error| TailCallLoadError {
++            raw_os_error: None,
++            insns: 0,
++            error,
++        })?;
++    let chunk_count = chunk_plan.chunk_count();
++    let (chain_prog_array, chain_scratch_map, chain_fds) = if chunk_count > 1 {
++        let prog_array = create_bpf_map(
++            bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY,
++            4,
++            4,
++            chunk_count as u32,
++            b"honk_rchain_prg\0",
++        )
++        .map_err(|error| TailCallLoadError {
++            raw_os_error: None,
++            insns: 0,
++            error,
++        })?;
++        let scratch_map = create_bpf_map(
++            bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY,
++            4,
++            COMPAT_CHAIN_SCRATCH_SIZE,
++            1,
++            b"honk_rchain_scr\0",
++        )
++        .map_err(|error| TailCallLoadError {
++            raw_os_error: None,
++            insns: 0,
++            error,
++        })?;
++        let fds = TailCallChainFds {
++            chain_prog_array: prog_array.as_raw_fd(),
++            chain_scratch_map: scratch_map.as_raw_fd(),
++        };
++        (Some(prog_array), Some(scratch_map), Some(fds))
++    } else {
++        (None, None, None)
++    };
++
++    let bytecodes =
++        emit_tailcall_routing_chunks(plan, map_fds, tc_fds, chain_fds, &chunk_plan).map_err(
++            |error| TailCallLoadError {
++                raw_os_error: None,
++                insns: 0,
++                error,
++            },
++        )?;
++    let insn_counts: Vec<usize> = bytecodes.iter().map(|b| b.insns.len()).collect();
++    let mut programs = Vec::with_capacity(bytecodes.len());
++    for (idx, bytecode) in bytecodes.iter().enumerate() {
++        let label = if bytecodes.len() == 1 {
++            slot_name.to_string()
++        } else {
++            format!("{slot_name}#chunk{idx}")
++        };
++        let chunk_tag = (bytecodes.len() > 1).then_some(idx);
++        programs.push(load_tailcall_routing_program_inner(
++            &label, chunk_tag, bytecode,
++        )?);
++    }
++
++    if let Some(prog_array) = chain_prog_array.as_ref() {
++        for (idx, prog) in programs.iter().enumerate().skip(1) {
++            update_prog_array_slot(prog_array.as_raw_fd(), idx as u32, prog.as_raw_fd()).map_err(
++                |error| TailCallLoadError {
++                    raw_os_error: None,
++                    insns: insn_counts[idx],
++                    error,
++                },
++            )?;
++        }
++    }
++
++    Ok((programs, chain_prog_array, chain_scratch_map, insn_counts))
++}
++
  fn load_routing_candidate(
      targets: &[Target],
      slot_name: &str,
-@@ -372,6 +482,7 @@ fn load_extension(
+@@ -372,6 +642,7 @@ fn load_extension(
      slot_name: &str,
      bytecode: &crate::control::routing_matcher::codegen::RoutingBytecode,
  ) -> anyhow::Result<(OwnedFd, OwnedFd)> {
@@ -10451,7 +11889,7 @@ index 05e0fef..14fdcd6 100644
      anyhow::ensure!(
          !bytecode.insns.is_empty(),
          "generated routing program is empty"
-@@ -379,7 +490,8 @@ fn load_extension(
+@@ -379,7 +650,8 @@ fn load_extension(
      let mut btf = target.btf.clone();
      let function_id = btf.id_by_type_name_kind(slot_name, BtfKind::Func)?;
      let lines = line_info(&mut btf, bytecode)?;
@@ -10461,7 +11899,7 @@ index 05e0fef..14fdcd6 100644
      let functions = [bpf_func_info {
          insn_off: 0,
          type_id: function_id,
-@@ -401,17 +513,50 @@ fn load_extension(
+@@ -401,17 +673,53 @@ fn load_extension(
      attr.__bindgen_anon_3.attach_btf_id = target.function_id;
      attr.__bindgen_anon_3.__bindgen_anon_1.attach_prog_fd = target.fd.as_fd().as_raw_fd() as u32;
      let program = match bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
@@ -10487,11 +11925,14 @@ index 05e0fef..14fdcd6 100644
 -            bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr).map_err(|error| {
 +            let retry = match bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
 +                Ok(program) => Ok(program),
-+                Err(retry_err) if verifier_text(&log).is_empty() => {
-+                    // Fallback to log_level=1 in case older 5.x kernels reject level=2
++                Err(retry_err)
++                    if retry_err.raw_os_error() == Some(libc::ENOSPC)
++                        || verifier_text(&log).is_empty() =>
++                {
++                    // Fallback to log_level=1 when level=2 overflows 1 MiB or is rejected.
 +                    log.fill(0);
 +                    attr.__bindgen_anon_3.log_level = 1;
-+                    bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr).map_err(|_| retry_err)
++                    bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr)
 +                }
 +                Err(retry_err) => Err(retry_err),
 +            };
@@ -10518,7 +11959,7 @@ index 05e0fef..14fdcd6 100644
                  )
              })?
          }
-@@ -425,12 +570,27 @@ fn attach_extension(program: &OwnedFd, target: &Target) -> anyhow::Result<OwnedF
+@@ -425,12 +733,27 @@ fn attach_extension(program: &OwnedFd, target: &Target) -> anyhow::Result<OwnedF
      attr.link_create.__bindgen_anon_2.target_fd = target.fd.as_fd().as_raw_fd() as u32;
      attr.link_create.__bindgen_anon_3.target_btf_id = target.function_id;
      attr.link_create.attach_type = 0;
@@ -10552,7 +11993,7 @@ index 05e0fef..14fdcd6 100644
  }
  
  fn create_lpm(entries: &[(LpmKey, DomainRouting)]) -> anyhow::Result<RoutingLpm> {
-@@ -480,6 +640,97 @@ fn lpm_fd(map: &RoutingLpm) -> RawFd {
+@@ -480,6 +803,97 @@ fn lpm_fd(map: &RoutingLpm) -> RawFd {
      map.map().fd().as_fd().as_raw_fd()
  }
  
@@ -10650,7 +12091,7 @@ index 05e0fef..14fdcd6 100644
  pub(super) fn open_routing_generation_sequence(
      pin: &Path,
  ) -> anyhow::Result<AyaArray<AyaMapData, u64>> {
-@@ -549,15 +800,72 @@ impl RealEbpfBackend {
+@@ -549,15 +963,72 @@ impl RealEbpfBackend {
          &mut self,
          value: RoutingPolicyDescriptor,
      ) -> anyhow::Result<RoutingDescriptor> {
@@ -10726,7 +12167,7 @@ index 05e0fef..14fdcd6 100644
      }
  
      pub(super) fn fence_routing_generation(&mut self) -> anyhow::Result<()> {
-@@ -588,6 +896,9 @@ impl RealEbpfBackend {
+@@ -588,6 +1059,9 @@ impl RealEbpfBackend {
          &mut self,
          prepared: &super::bindings::PreparedTcProgram,
      ) -> anyhow::Result<()> {
@@ -10736,7 +12177,20 @@ index 05e0fef..14fdcd6 100644
          let Some(targets) = prepared.routing.as_ref() else {
              return Ok(());
          };
-@@ -627,15 +938,57 @@ impl RealEbpfBackend {
+@@ -595,7 +1069,11 @@ impl RealEbpfBackend {
+             return Ok(());
+         };
+         let target = &targets[self.routing_slot as usize];
+-        let link = attach_extension(&generation.program, target)?;
++        let program = generation
++            .programs
++            .first()
++            .ok_or_else(|| anyhow::anyhow!("active routing generation has no program"))?;
++        let link = attach_extension(program, target)?;
+         generation.links.push(link);
+         Ok(())
+     }
+@@ -627,15 +1105,106 @@ impl RealEbpfBackend {
              active < ROUTING_SLOT_NAMES.len() as u32,
              "invalid active routing slot {active}"
          );
@@ -10750,58 +12204,118 @@ index 05e0fef..14fdcd6 100644
 -        for target in &targets {
 -            links.push(attach_extension(&program, target)?);
 -        }
-+        let (maps, btf, program, links) = if let Some(tc) = self.tail_call_routing.as_ref() {
-+            tracing::info!(
-+                generation,
-+                slot,
-+                slot_name,
-+                mode = "compat-5x-tailcall",
-+                rules = plan.rules.len(),
-+                learned_domains = learned_domains.len(),
-+                "[K5X-DIAG] publishing compiled routing generation (tail-call SCHED_CLS)"
-+            );
-+            let maps = create_maps(&plan.facts, learned_domains)?;
-+            let tc_fds = crate::control::routing_matcher::codegen::TailCallRoutingFds {
-+                pkt_scratch_map: tc.pkt_scratch_fd.as_raw_fd(),
-+                stage_prog_array: tc.stage_prog_array_fd.as_raw_fd(),
-+                input_offset: tc.input_offset,
-+                output_offset: tc.output_offset,
-+                status_offset: tc.status_offset,
-+                cont_offset: tc.cont_offset,
++        let (maps, btf, programs, chain_prog_array, chain_scratch_map, links) =
++            if let Some(tc) = self.tail_call_routing.as_ref() {
++                use crate::control::routing_matcher::codegen::{
++                    COMPAT_DEFAULT_CHUNK_MAX_INSNS, COMPAT_FALLBACK_CHUNK_MAX_INSNS,
++                };
++                tracing::info!(
++                    generation,
++                    slot,
++                    slot_name,
++                    mode = "compat-5x-tailcall",
++                    rules = plan.rules.len(),
++                    learned_domains = learned_domains.len(),
++                    "[K5X-DIAG] publishing compiled routing generation (tail-call SCHED_CLS)"
++                );
++                let maps = create_maps(&plan.facts, learned_domains)?;
++                let tc_fds = crate::control::routing_matcher::codegen::TailCallRoutingFds {
++                    pkt_scratch_map: tc.pkt_scratch_fd.as_raw_fd(),
++                    stage_prog_array: tc.stage_prog_array_fd.as_raw_fd(),
++                    input_offset: tc.input_offset,
++                    output_offset: tc.output_offset,
++                    status_offset: tc.status_offset,
++                    cont_offset: tc.cont_offset,
++                };
++                let (programs, chain_prog_array, chain_scratch_map, insn_counts) =
++                    match load_tailcall_routing_chunks_with_budget(
++                        slot_name,
++                        plan,
++                        maps.fds(),
++                        tc_fds,
++                        COMPAT_DEFAULT_CHUNK_MAX_INSNS,
++                    ) {
++                        Ok(loaded) => loaded,
++                        Err(err)
++                            if err.raw_os_error == Some(LINUX_ENOTSUPP)
++                                && err.insns > COMPAT_FALLBACK_CHUNK_MAX_INSNS =>
++                        {
++                            tracing::warn!(
++                                slot = slot_name,
++                                failed_chunk_insns = err.insns,
++                                fallback_budget = COMPAT_FALLBACK_CHUNK_MAX_INSNS,
++                                "BPF_PROG_LOAD returned ENOTSUPP (524) on Linux < 6.1 ARM64 (likely fragmented high-order kcalloc in bpf_int_jit_compile); retrying with single-page (order-0) tail-call chunks"
++                            );
++                            load_tailcall_routing_chunks_with_budget(
++                                slot_name,
++                                plan,
++                                maps.fds(),
++                                tc_fds,
++                                COMPAT_FALLBACK_CHUNK_MAX_INSNS,
++                            )
++                            .map_err(|retry_err| retry_err.error)?
++                        }
++                        Err(err) => return Err(err.error),
++                    };
++                let entry_fd = programs
++                    .first()
++                    .ok_or_else(|| anyhow::anyhow!("tail-call routing emitted zero chunks"))?
++                    .as_raw_fd();
++                update_prog_array_slot(tc.prog_array_fd.as_raw_fd(), slot, entry_fd)?;
++                let total_insns: usize = insn_counts.iter().sum();
++                let max_insns = insn_counts.iter().copied().max().unwrap_or(0);
++                tracing::info!(
++                    generation,
++                    slot,
++                    slot_name,
++                    chunks = programs.len(),
++                    total_insns,
++                    max_chunk_insns = max_insns,
++                    "[K5X-DIAG] installed compat-5x tail-call routing chain"
++                );
++                (
++                    maps,
++                    None,
++                    programs,
++                    chain_prog_array,
++                    chain_scratch_map,
++                    Vec::new(),
++                )
++            } else {
++                let targets = self.routing_targets(slot as usize)?;
++                tracing::info!(
++                    generation,
++                    slot,
++                    slot_name,
++                    mode = "modern-freplace",
++                    targets = targets.len(),
++                    rules = plan.rules.len(),
++                    learned_domains = learned_domains.len(),
++                    "[K5X-DIAG] publishing compiled routing generation"
++                );
++                let (maps, btf, program) =
++                    load_routing_candidate(&targets, slot_name, plan, learned_domains)?;
++                let mut links = Vec::with_capacity(targets.len());
++                for target in &targets {
++                    links.push(attach_extension(&program, target)?);
++                }
++                (maps, Some(btf), vec![program], None, None, links)
 +            };
-+            let bytecode =
-+                crate::control::routing_matcher::codegen::emit_tailcall_routing_program(
-+                    plan,
-+                    maps.fds(),
-+                    tc_fds,
-+                )?;
-+            let program = load_tailcall_routing_program(slot_name, &bytecode)?;
-+            update_prog_array_slot(tc.prog_array_fd.as_raw_fd(), slot, program.as_raw_fd())?;
-+            (maps, None, program, Vec::new())
-+        } else {
-+            let targets = self.routing_targets(slot as usize)?;
-+            tracing::info!(
-+                generation,
-+                slot,
-+                slot_name,
-+                mode = "modern-freplace",
-+                targets = targets.len(),
-+                rules = plan.rules.len(),
-+                learned_domains = learned_domains.len(),
-+                "[K5X-DIAG] publishing compiled routing generation"
-+            );
-+            let (maps, btf, program) =
-+                load_routing_candidate(&targets, slot_name, plan, learned_domains)?;
-+            let mut links = Vec::with_capacity(targets.len());
-+            for target in &targets {
-+                links.push(attach_extension(&program, target)?);
-+            }
-+            (maps, Some(btf), program, links)
-+        };
  
          let domain_map_id = maps.domain.map().info()?.id();
          let descriptor_value = RoutingPolicyDescriptor {
-@@ -666,6 +1019,13 @@ impl RealEbpfBackend {
+@@ -658,7 +1227,9 @@ impl RealEbpfBackend {
+             trace_policy,
+             fingerprint: plan.fingerprint,
+             _btf: btf,
+-            program,
++            programs,
++            _chain_prog_array: chain_prog_array,
++            _chain_scratch_map: chain_scratch_map,
+             links,
+         };
+         let previous = self.routing_generation.replace(candidate);
+@@ -666,6 +1237,13 @@ impl RealEbpfBackend {
          self.routing_generation_counter = generation;
          // Successful map-in-map replacement already waited out old non-sleepable TC readers.
          drop(previous);
@@ -10815,7 +12329,7 @@ index 05e0fef..14fdcd6 100644
          Ok(())
      }
  
-@@ -750,6 +1110,8 @@ impl RealEbpfBackend {
+@@ -750,6 +1328,8 @@ impl RealEbpfBackend {
              trace_dictionaries: Default::default(),
              udp_staging_quiesce_incomplete: false,
              aux_deletes: Default::default(),
@@ -10824,7 +12338,7 @@ index 05e0fef..14fdcd6 100644
          })
      }
  
-@@ -816,3 +1178,50 @@ impl RealEbpfBackend {
+@@ -816,3 +1396,50 @@ impl RealEbpfBackend {
  
  #[cfg(test)]
  mod tests;
