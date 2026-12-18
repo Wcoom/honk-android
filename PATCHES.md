@@ -97,3 +97,19 @@
   - `crates/honk-core/src/lib.rs`、`crates/honk-core/src/control/reload/transaction.rs`、`crates/honk-core/src/subscription.rs`：在订阅解析（`AdmissionOwner::emit`）与配置启动/文件热重载装配件前逐节点执行 `validate_connector_config`，仅丢弃存在非法 TLS 配置的单节点并输出含节点名与原因的告警（始终 fail-closed，绝不降级校验证书），保障同组/同订阅健康节点正常发布。
 - **改善 `#611`（代理 DoH 偶发 `SERVFAIL` 根因可见性与 H2 长连接保活）**：
   - `crates/honk-core/src/control/dns_control.rs` 将 `SERVFAIL` WARN 日志改为 `{error:#}` 完整打印底层原因链，并配合 `dns/transport/doh.rs` 的 25s/5s HTTP/2 PING 心跳保活主动淘汰陈旧代理 H2 会话。
+
+## 9. Android 切网会话失效修复、Linux 6.18 适配与待机功耗治理
+
+- **Wi-Fi ↔ 5G 切网全链路会话失效与 `UdpPool` `ECONNRESET(104)` 修复**：
+  - `build.sh` 启用 `socket-protect` 特性激活 `NetworkEpoch`；`control/runtime.rs` 在 `ControlCommand::NetworkChanged` 联动 `runtime_registry.invalidate_network_state()` 与 `connection_pool.clear()`，并由 `lib.rs` 将代理 DoH 建连超时下限提升至 `6s`（消除切网后 3s 死连超时、FD 滞留与节点误标 dead）。
+  - `dns/transport/udp_pool.rs` 将 Android `netd` `SOCK_DESTROY` 抛出的 `ECONNRESET`/`ENOTCONN`/`EPIPE`/`ECONNREFUSED`/`EPERM` 纳入套接字失效判定，为 `receive_loop` 连续未知错误添加退避上限防空转；`dns/upstream_pool.rs` 支持回收已停止的主分片 `shards[0]`。
+- **息屏待机 CPU（`-83.6%`）与无线电/闪存唤醒治理**：
+  - `native_api/telemetry.rs` & `native_api/server.rs`：缓存实时 cgroup 路径并每 30s 刷新一次 eBPF `memlock`（消除 1 Hz 全量扫 `/proc/self/fdinfo/*` 及读取 2×256 KB `/proc/self/mountinfo`），无客户端且无流量时自动降频至 5s。
+  - `control/runtime.rs`：`run_tcp_admission_scaler` 迁至 `spawn_blocking`，无活跃连接且处于基准预算时跳过 `/proc/self/fd` 扫描。
+  - `control/packet_sniffer.rs`、`subscription/supervisor.rs`、`clash_api.rs`：空闲/无订阅/无 UI 连接时完全挂起或退出（消除 4 Hz 与 1 Hz 空转定时器）。
+  - `native_api/settings.rs`：恢复 Android 默认 `RecorderMode::Auto`（仍保留 `HONK_RECORD_ALWAYS` 显式开关），避免 `DATAPATH_FLAG_TRACE_ENABLED` 24/7 常驻。
+  - `dns/transport/doh.rs`、`control/reload/warm.rs`、`honk-outbound/src/alive/runner.rs`、`control/cache.rs`、`control/janitor{,.rs,/tick.rs}`、`ebpf/real/iface_watch.rs`、`main.rs`：DoH H2 空闲 90s 自动关闭、Selector 预热 60s 无流量降频、alive 恢复检测 60s 下限、SQLite 延迟样本脏检查、BPF janitor 自适应退避 `2s..10s`、netlink 对账 300s、Android 默认 4 个 Tokio worker 线程（支持 `HONK_WORKER_THREADS` 覆盖）。
+- **Linux 6.18 / Android 细节收敛**：
+  - `daens.rs` & `ebpf/startup.rs`：仅在配置 `lan_interface` 时开启 `net.ipv6.conf.all.forwarding=1`，保护后台蜂窝 `rmnet_data*` 的 IPv6 SLAAC RA；
+  - `ebpf/real/attach.rs`：`upgrade_android_cgroup_legacy_hooks` 收窄至 `honk` 实际挂载的 6 类 hook；
+  - `ebpf/real/{mod,bindings}.rs`：`detach_hooks()` 增加幂等早退，消除退出阶段 3 次重复日志。

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased (2026-12-18)
+
+### Android 切网稳定性修复与待机功耗深度治理（待机 CPU -83.6%）
+- **修复 Wi-Fi ↔ 5G 切网后代理会话与 DoH 僵死**：
+  - `build.sh` 启用 `socket-protect` 特性以激活 `NetworkEpoch`；`ControlCommand::NetworkChanged` 联动 `invalidate_network_state()` 与 `connection_pool.clear()`，并将代理 DoH 建连超时下限提升至 `6s`，消除切回 Wi-Fi 时的 3s TLS 超时、节点误标 dead 与 FD 滞留。
+  - 修复 `UdpPool` 遗漏 `ECONNRESET(104)` 等 Android `netd` `SOCK_DESTROY` 错误码导致 `bootstrap_udp` 主分片长期卡死及 `receive_loop` 空转风险，并允许及时回收已停止的 `shards[0]`。
+- **大幅降低息屏待机 CPU 与内核 `stime` 唤醒开销**：
+  - 缓存 `native_api/telemetry.rs` cgroup 路径与 eBPF `memlock`（30s 刷新），消除 1 Hz 全量 `/proc/self/fdinfo/*` 与双次 256 KB `/proc/self/mountinfo` 扫描；无客户端且无流量时 `sample_traffic` 降频至 5s；
+  - `run_tcp_admission_scaler` 迁至 `spawn_blocking` 且空闲跳过 `/proc/self/fd` 枚举；`PacketSnifferPool`（原 4 Hz）、`SubscriptionSupervisor`（原 1 Hz）与 Clash API `/traffic`、`/memory` 采样器实现空闲挂起/无订阅退出；
+  - 恢复 Android 默认 `RecorderMode::Auto`（保留 `HONK_RECORD_ALWAYS` 显式开关）；DoH H2 空闲 90s 自动关闭、Selector 预热 60s 无流量降频、alive 恢复检测 60s 下限、SQLite 延迟写入脏检查、BPF janitor 自适应退避 `2s..10s`、netlink 兜底对账 300s、Android 默认 4 Tokio worker 线程。
+- **Linux 6.18 适配收敛**：仅 LAN 模式开启 `net.ipv6.conf.all.forwarding=1`、cgroup 升级收窄至实际挂载的 6 类 hook、`detach_hooks()` 幂等化。
+- **实机验证**（OnePlus 13 / `6.18.68-android17-6-4k` + `memcomp`）：`honk-core` 108/108 + `honk-outbound` 90/90 单测全过；两轮 Wi-Fi ↔ 5G 切换 16/16 请求全通；息屏待机 CPU 由 `881.0 ms/min`（1.468% 单核）降至 `144.1 ms/min`（0.240% 单核，**-83.6%**），小核 384 MHz 驻留由 `77.11%` 升至 `88.16%`；同步更新 [`patches/honk-android.patch`](./patches/honk-android.patch) 并通过 CI 反向校验。
+
 ## v1.0.15 (2026-12-17)
 
 ### 兼容官方 BoxProxy `startup-config.dae` 包装层，彻底恢复 Doona 全部 10 项管理功能
