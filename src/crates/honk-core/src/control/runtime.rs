@@ -128,19 +128,25 @@ pub(super) async fn run_tcp_admission_scaler(
     target_cell: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let mut target = target_cell.load(std::sync::atomic::Ordering::Acquire);
-    let active_threshold = (budget.active_tcp_flows / 4).max(16);
+    let active_threshold = (budget.active_tcp_flows / 4).max(1);
+    let mut initial = true;
     loop {
-        let active_permits = target.saturating_sub(semaphore.available_permits());
-        let delay = if active_permits >= active_threshold || target != budget.active_tcp_flows {
-            TCP_ADMISSION_SCALE_INTERVAL
+        if initial {
+            initial = false;
         } else {
-            TCP_ADMISSION_IDLE_INTERVAL
-        };
-        tokio::time::sleep(delay).await;
-        let active_permits = target.saturating_sub(semaphore.available_permits());
-        // When completely idle at baseline budget, skip scanning /proc/self/fd to save stime.
-        if active_permits == 0 && target == budget.active_tcp_flows {
-            continue;
+            let active_permits = target.saturating_sub(semaphore.available_permits());
+            let delay = if active_permits >= active_threshold || semaphore.available_permits() == 0
+            {
+                TCP_ADMISSION_SCALE_INTERVAL
+            } else {
+                TCP_ADMISSION_IDLE_INTERVAL
+            };
+            tokio::time::sleep(delay).await;
+            let active_permits = target.saturating_sub(semaphore.available_permits());
+            // When completely idle after initial calibration, skip scanning /proc/self/fd to save stime.
+            if active_permits == 0 {
+                continue;
+            }
         }
         if let Ok(Some(open_fds)) = tokio::task::spawn_blocking(open_fd_count).await {
             resize_tcp_admission(&semaphore, &mut target, budget, &stats, open_fds);

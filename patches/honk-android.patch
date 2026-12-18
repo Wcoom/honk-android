@@ -623,6 +623,64 @@ index 0686049..85054fd 100644
                          "DNS controller forward failed; sending SERVFAIL"
                      );
                      break 'failed build_dns_servfail(query.wire);
+diff --git a/crates/honk-core/src/control/janitor.rs b/crates/honk-core/src/control/janitor.rs
+index 0f3f315..0b09f42 100644
+--- a/crates/honk-core/src/control/janitor.rs
++++ b/crates/honk-core/src/control/janitor.rs
+@@ -35,8 +35,10 @@ use tokio::sync::RwLock;
+ use tokio::sync::watch;
+ use tracing::{debug, error, info, warn};
+ 
+-/// Janitor tick interval: 2 seconds.
++/// Janitor tick interval under load/pressure: 2 seconds.
+ const JANITOR_TICK_INTERVAL_SECS: u64 = 2;
++/// Janitor tick interval when connection occupancy is very low (mobile idle).
++const JANITOR_IDLE_TICK_INTERVAL_SECS: u64 = 10;
+ /// Map health check interval: 5 seconds.
+ const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
+ 
+@@ -186,18 +188,11 @@ impl BpfJanitor {
+     ) -> tokio::task::JoinHandle<()> {
+         tokio::spawn(async move {
+             let mut exit_guard = exit_guard;
+-            let tick_duration = Duration::from_secs(JANITOR_TICK_INTERVAL_SECS);
+-            let mut interval = tokio::time::interval(tick_duration);
+-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+-
+-            // Skip the first immediate tick.
+-            interval.tick().await;
+-
+             let mut state = tick::TickState::new(tokio::time::Instant::now());
+ 
+             info!(
+-                "BPF janitor: started (tick={}s; conn-state sweep is watermark-driven)",
+-                JANITOR_TICK_INTERVAL_SECS
++                "BPF janitor: started (tick={}s..{}s adaptive; conn-state sweep is watermark-driven)",
++                JANITOR_TICK_INTERVAL_SECS, JANITOR_IDLE_TICK_INTERVAL_SECS
+             );
+ 
+             loop {
+@@ -206,6 +201,11 @@ impl BpfJanitor {
+                     exit_guard.expected_stop();
+                     return;
+                 }
++                let next_sleep = if !cfg!(test) && state.is_quiet() {
++                    Duration::from_secs(JANITOR_IDLE_TICK_INTERVAL_SECS)
++                } else {
++                    Duration::from_secs(JANITOR_TICK_INTERVAL_SECS)
++                };
+                 tokio::select! {
+                     biased;
+                     changed = stop.changed() => {
+@@ -214,7 +214,7 @@ impl BpfJanitor {
+                         }
+                         continue;
+                     }
+-                    _ = interval.tick() => {}
++                    _ = tokio::time::sleep(next_sleep) => {}
+                 }
+ 
+                 let now = tokio::time::Instant::now();
 diff --git a/crates/honk-core/src/control/janitor/tick.rs b/crates/honk-core/src/control/janitor/tick.rs
 index 2eed242..8931aa9 100644
 --- a/crates/honk-core/src/control/janitor/tick.rs
@@ -701,64 +759,6 @@ index 2eed242..8931aa9 100644
          }
          if state.last_health_check + Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS) <= now {
              self.check_map_health(utilizations, state.aux_scan_results, &mut state.health)
-diff --git a/crates/honk-core/src/control/janitor.rs b/crates/honk-core/src/control/janitor.rs
-index 0f3f315..0b09f42 100644
---- a/crates/honk-core/src/control/janitor.rs
-+++ b/crates/honk-core/src/control/janitor.rs
-@@ -35,8 +35,10 @@ use tokio::sync::RwLock;
- use tokio::sync::watch;
- use tracing::{debug, error, info, warn};
- 
--/// Janitor tick interval: 2 seconds.
-+/// Janitor tick interval under load/pressure: 2 seconds.
- const JANITOR_TICK_INTERVAL_SECS: u64 = 2;
-+/// Janitor tick interval when connection occupancy is very low (mobile idle).
-+const JANITOR_IDLE_TICK_INTERVAL_SECS: u64 = 10;
- /// Map health check interval: 5 seconds.
- const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
- 
-@@ -186,18 +188,11 @@ impl BpfJanitor {
-     ) -> tokio::task::JoinHandle<()> {
-         tokio::spawn(async move {
-             let mut exit_guard = exit_guard;
--            let tick_duration = Duration::from_secs(JANITOR_TICK_INTERVAL_SECS);
--            let mut interval = tokio::time::interval(tick_duration);
--            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
--
--            // Skip the first immediate tick.
--            interval.tick().await;
--
-             let mut state = tick::TickState::new(tokio::time::Instant::now());
- 
-             info!(
--                "BPF janitor: started (tick={}s; conn-state sweep is watermark-driven)",
--                JANITOR_TICK_INTERVAL_SECS
-+                "BPF janitor: started (tick={}s..{}s adaptive; conn-state sweep is watermark-driven)",
-+                JANITOR_TICK_INTERVAL_SECS, JANITOR_IDLE_TICK_INTERVAL_SECS
-             );
- 
-             loop {
-@@ -206,6 +201,11 @@ impl BpfJanitor {
-                     exit_guard.expected_stop();
-                     return;
-                 }
-+                let next_sleep = if !cfg!(test) && state.is_quiet() {
-+                    Duration::from_secs(JANITOR_IDLE_TICK_INTERVAL_SECS)
-+                } else {
-+                    Duration::from_secs(JANITOR_TICK_INTERVAL_SECS)
-+                };
-                 tokio::select! {
-                     biased;
-                     changed = stop.changed() => {
-@@ -214,7 +214,7 @@ impl BpfJanitor {
-                         }
-                         continue;
-                     }
--                    _ = interval.tick() => {}
-+                    _ = tokio::time::sleep(next_sleep) => {}
-                 }
- 
-                 let now = tokio::time::Instant::now();
 diff --git a/crates/honk-core/src/control/lifecycle/tc.rs b/crates/honk-core/src/control/lifecycle/tc.rs
 index 6775e26..9c1e7ea 100644
 --- a/crates/honk-core/src/control/lifecycle/tc.rs
@@ -841,6 +841,18 @@ index 86c3d33..afe2120 100644
              } => {
                  if verdicts.len() >= MAX_HELD_VERDICTS_PER_FLOW {
                      drop(state);
+diff --git a/crates/honk-core/src/control/nfqueue/tests.rs b/crates/honk-core/src/control/nfqueue/tests.rs
+index f3056b9..3de524e 100644
+--- a/crates/honk-core/src/control/nfqueue/tests.rs
++++ b/crates/honk-core/src/control/nfqueue/tests.rs
+@@ -125,6 +125,7 @@ fn newer_token_supersedes_only_terminal_cell() {
+         state: Mutex::new(CellState::Pending {
+             started_at: now,
+             armed: false,
++            armed_at: None,
+             cancelling: false,
+             verdicts: VecDeque::new(),
+         }),
 diff --git a/crates/honk-core/src/control/nfqueue/tests/batching.rs b/crates/honk-core/src/control/nfqueue/tests/batching.rs
 index 9205446..29db687 100644
 --- a/crates/honk-core/src/control/nfqueue/tests/batching.rs
@@ -920,18 +932,6 @@ index 9205446..29db687 100644
 +        CellState::Pending { armed: true, .. }
 +    ));
 +}
-diff --git a/crates/honk-core/src/control/nfqueue/tests.rs b/crates/honk-core/src/control/nfqueue/tests.rs
-index f3056b9..3de524e 100644
---- a/crates/honk-core/src/control/nfqueue/tests.rs
-+++ b/crates/honk-core/src/control/nfqueue/tests.rs
-@@ -125,6 +125,7 @@ fn newer_token_supersedes_only_terminal_cell() {
-         state: Mutex::new(CellState::Pending {
-             started_at: now,
-             armed: false,
-+            armed_at: None,
-             cancelling: false,
-             verdicts: VecDeque::new(),
-         }),
 diff --git a/crates/honk-core/src/control/nfqueue/transition.rs b/crates/honk-core/src/control/nfqueue/transition.rs
 index 0228bdf..c0109ca 100644
 --- a/crates/honk-core/src/control/nfqueue/transition.rs
@@ -1301,7 +1301,7 @@ index 1209c09..4c4a5e8 100644
      honk_outbound::group::ScoreSelectionContext {
          network: honk_outbound::group::SelectionNetwork::Tcp,
 diff --git a/crates/honk-core/src/control/runtime.rs b/crates/honk-core/src/control/runtime.rs
-index 4fbc85c..14d98bb 100644
+index 4fbc85c..3520347 100644
 --- a/crates/honk-core/src/control/runtime.rs
 +++ b/crates/honk-core/src/control/runtime.rs
 @@ -73,10 +73,11 @@ pub(super) async fn accept_tcp_with_admission(
@@ -1317,33 +1317,39 @@ index 4fbc85c..14d98bb 100644
      let count = std::fs::read_dir("/proc/self/fd").ok()?.count();
      Some(count.saturating_sub(1))
  }
-@@ -127,11 +128,21 @@ pub(super) async fn run_tcp_admission_scaler(
+@@ -127,11 +128,27 @@ pub(super) async fn run_tcp_admission_scaler(
      target_cell: Arc<std::sync::atomic::AtomicUsize>,
  ) {
      let mut target = target_cell.load(std::sync::atomic::Ordering::Acquire);
 -    let mut interval = tokio::time::interval(TCP_ADMISSION_SCALE_INTERVAL);
 -    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-+    let active_threshold = (budget.active_tcp_flows / 4).max(16);
++    let active_threshold = (budget.active_tcp_flows / 4).max(1);
++    let mut initial = true;
      loop {
 -        interval.tick().await;
 -        if let Some(open_fds) = open_fd_count() {
-+        let active_permits = target.saturating_sub(semaphore.available_permits());
-+        let delay = if active_permits >= active_threshold || target != budget.active_tcp_flows {
-+            TCP_ADMISSION_SCALE_INTERVAL
++        if initial {
++            initial = false;
 +        } else {
-+            TCP_ADMISSION_IDLE_INTERVAL
-+        };
-+        tokio::time::sleep(delay).await;
-+        let active_permits = target.saturating_sub(semaphore.available_permits());
-+        // When completely idle at baseline budget, skip scanning /proc/self/fd to save stime.
-+        if active_permits == 0 && target == budget.active_tcp_flows {
-+            continue;
++            let active_permits = target.saturating_sub(semaphore.available_permits());
++            let delay = if active_permits >= active_threshold || semaphore.available_permits() == 0
++            {
++                TCP_ADMISSION_SCALE_INTERVAL
++            } else {
++                TCP_ADMISSION_IDLE_INTERVAL
++            };
++            tokio::time::sleep(delay).await;
++            let active_permits = target.saturating_sub(semaphore.available_permits());
++            // When completely idle after initial calibration, skip scanning /proc/self/fd to save stime.
++            if active_permits == 0 {
++                continue;
++            }
 +        }
 +        if let Ok(Some(open_fds)) = tokio::task::spawn_blocking(open_fd_count).await {
              resize_tcp_admission(&semaphore, &mut target, budget, &stats, open_fds);
              target_cell.store(target, std::sync::atomic::Ordering::Release);
          }
-@@ -460,8 +471,25 @@ impl ControlPlane {
+@@ -460,8 +477,25 @@ impl ControlPlane {
                  };
                  let _reload = self.reload_lock.lock().await;
                  self.dns_controller.resources().pool.invalidate();
@@ -1875,6 +1881,25 @@ index e1ce106..2255ede 100644
 +        pool.close().await;
 +    }
  }
+diff --git a/crates/honk-core/src/dns/upstream_pool.rs b/crates/honk-core/src/dns/upstream_pool.rs
+index a4c65de..9ca5de1 100644
+--- a/crates/honk-core/src/dns/upstream_pool.rs
++++ b/crates/honk-core/src/dns/upstream_pool.rs
+@@ -557,6 +557,14 @@ impl UpstreamPool {
+         for entry in self.entries.values() {
+             let mut state = entry.udp.lock();
+             for family in state.pools.iter_mut().flatten() {
++                if family
++                    .shards
++                    .first()
++                    .and_then(Option::as_ref)
++                    .is_some_and(|pool| pool.is_stopped())
++                {
++                    retired.extend(family.shards[0].take());
++                }
+                 for shard in &mut family.shards[1..] {
+                     if shard.as_ref().is_some_and(|pool| {
+                         pool.is_stopped()
 diff --git a/crates/honk-core/src/dns/upstream_pool/asis.rs b/crates/honk-core/src/dns/upstream_pool/asis.rs
 index 83d7ebf..f6d7606 100644
 --- a/crates/honk-core/src/dns/upstream_pool/asis.rs
@@ -1931,112 +1956,6 @@ index 83d7ebf..f6d7606 100644
      }
  
      pub(super) async fn query_asis_tcp(
-diff --git a/crates/honk-core/src/dns/upstream_pool.rs b/crates/honk-core/src/dns/upstream_pool.rs
-index a4c65de..9ca5de1 100644
---- a/crates/honk-core/src/dns/upstream_pool.rs
-+++ b/crates/honk-core/src/dns/upstream_pool.rs
-@@ -557,6 +557,14 @@ impl UpstreamPool {
-         for entry in self.entries.values() {
-             let mut state = entry.udp.lock();
-             for family in state.pools.iter_mut().flatten() {
-+                if family
-+                    .shards
-+                    .first()
-+                    .and_then(Option::as_ref)
-+                    .is_some_and(|pool| pool.is_stopped())
-+                {
-+                    retired.extend(family.shards[0].take());
-+                }
-                 for shard in &mut family.shards[1..] {
-                     if shard.as_ref().is_some_and(|pool| {
-                         pool.is_stopped()
-diff --git a/crates/honk-core/src/ebpf/interface/tests.rs b/crates/honk-core/src/ebpf/interface/tests.rs
-index c74a3f0..a30ca61 100644
---- a/crates/honk-core/src/ebpf/interface/tests.rs
-+++ b/crates/honk-core/src/ebpf/interface/tests.rs
-@@ -385,6 +385,47 @@ fn resolved_auto_follows_default_route_and_dedups() {
-     assert_eq!(plan.unbound, [("auto".to_string(), UnboundReason::Absent)]);
- }
- 
-+#[test]
-+fn resolved_auto_includes_independent_ipv4_and_ipv6_routes() {
-+    let mut topo = topology(&[base()]);
-+    topo.default_route = Some(["ens3", "eth1"].join("\n"));
-+    let plan = planned(&["auto"], &[], &topo);
-+    assert_eq!(plan.lan, ["ens3", "eth1"]);
-+    assert_eq!(bound(&plan, "auto"), ids(&[2, 3]));
-+    assert_eq!(
-+        set(&plan),
-+        [
-+            "2 in lan_ingress_l2",
-+            "2 eg lan_egress_l2",
-+            "3 in lan_ingress_l2",
-+            "3 eg lan_egress_l2",
-+        ]
-+    );
-+}
-+
-+#[test]
-+fn fib_trie_fallback_skips_down_and_prefers_up_running() {
-+    let up = libc::IFF_UP as u32;
-+    let running = libc::IFF_RUNNING as u32;
-+    let links = vec![
-+        link(1, "lo").flags(up | running),
-+        link(2, "dummy0").flags(up | running),
-+        link(3, "dae0").flags(up | running),
-+        link(21, "rmnet_data2").flags(0),
-+        link(22, "rmnet_data3").flags(up),
-+        link(29, "wlan0").flags(up | running),
-+    ];
-+    assert_eq!(
-+        select_best_fib_trie_link(&links, &[1, 2, 3, 21, 22, 29]).as_deref(),
-+        Some("wlan0")
-+    );
-+    assert_eq!(
-+        select_best_fib_trie_link(&links, &[21, 22]).as_deref(),
-+        Some("rmnet_data3")
-+    );
-+    assert_eq!(select_best_fib_trie_link(&links, &[1, 2, 3, 21]), None);
-+}
-+
- #[test]
- fn absent_names_are_unbound_and_not_bound_entries() {
-     let plan = run(&["nope", "ens3"], &["eth1"], &[base()]);
-@@ -729,8 +770,6 @@ fn local_ip_interface_never_names_a_refused_root() {
- 
- #[test]
- fn commit_replaces_existing_add_and_ignores_missing_removals() {
--    use std::os::fd::AsRawFd;
--
-     use Direction::{Egress, Ingress};
-     use TcProgram::{LanEgressL2, LanIngressL2, WanEgressL2, WanIngressL3};
- 
-@@ -740,12 +779,14 @@ fn commit_replaces_existing_add_and_ignores_missing_removals() {
-         program,
-         interface: format!("v{index}"),
-     };
--    let fd = || -> OwnedFd { std::fs::File::open("/dev/null").unwrap().into() };
-+    let fd = || -> BindingHandle {
-+        BindingHandle::Tcx(std::fs::File::open("/dev/null").unwrap().into())
-+    };
- 
-     let old = binding(2, Ingress, LanIngressL2);
-     let other = binding(3, Egress, LanEgressL2);
-     let mut owned = vec![(old.clone(), 10, fd()), (other.clone(), 11, fd())];
--    let first_fd = owned[0].2.as_raw_fd();
-+    let first_fd = owned[0].2.as_tcx_raw_fd();
-     let updated = binding(2, Ingress, WanIngressL3);
-     let commit = BindingCommit {
-         add: vec![(updated.clone(), 12, fd())],
-@@ -762,7 +803,7 @@ fn commit_replaces_existing_add_and_ignores_missing_removals() {
-     );
-     let closed = commit.apply_to(&mut owned);
-     assert_eq!(closed.len(), 1);
--    assert_eq!(closed[0].as_raw_fd(), first_fd);
-+    assert_eq!(closed[0].as_tcx_raw_fd(), first_fd);
-     assert_eq!(owned.len(), 2);
-     assert_eq!(owned[0].0, updated);
-     assert_eq!(owned[0].1, 12);
 diff --git a/crates/honk-core/src/ebpf/interface.rs b/crates/honk-core/src/ebpf/interface.rs
 index 4901b24..150d9b4 100644
 --- a/crates/honk-core/src/ebpf/interface.rs
@@ -2254,19 +2173,93 @@ index 4901b24..150d9b4 100644
                  bound.push((entry.clone(), root.derived.clone()));
              }
          }
-diff --git a/crates/honk-core/src/ebpf/mock/backend.rs b/crates/honk-core/src/ebpf/mock/backend.rs
-index dd350e2..08c7df2 100644
---- a/crates/honk-core/src/ebpf/mock/backend.rs
-+++ b/crates/honk-core/src/ebpf/mock/backend.rs
-@@ -859,7 +859,7 @@ impl EbpfBackend for MockEbpfBackend {
-     fn commit_interface_bindings(
-         &mut self,
-         commit: ebpf::interface::BindingCommit,
--    ) -> Vec<std::os::fd::OwnedFd> {
-+    ) -> Vec<ebpf::interface::BindingHandle> {
-         self.binding_commits
-             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-         commit.apply_to(&mut self.bound_interfaces)
+diff --git a/crates/honk-core/src/ebpf/interface/tests.rs b/crates/honk-core/src/ebpf/interface/tests.rs
+index c74a3f0..a30ca61 100644
+--- a/crates/honk-core/src/ebpf/interface/tests.rs
++++ b/crates/honk-core/src/ebpf/interface/tests.rs
+@@ -385,6 +385,47 @@ fn resolved_auto_follows_default_route_and_dedups() {
+     assert_eq!(plan.unbound, [("auto".to_string(), UnboundReason::Absent)]);
+ }
+ 
++#[test]
++fn resolved_auto_includes_independent_ipv4_and_ipv6_routes() {
++    let mut topo = topology(&[base()]);
++    topo.default_route = Some(["ens3", "eth1"].join("\n"));
++    let plan = planned(&["auto"], &[], &topo);
++    assert_eq!(plan.lan, ["ens3", "eth1"]);
++    assert_eq!(bound(&plan, "auto"), ids(&[2, 3]));
++    assert_eq!(
++        set(&plan),
++        [
++            "2 in lan_ingress_l2",
++            "2 eg lan_egress_l2",
++            "3 in lan_ingress_l2",
++            "3 eg lan_egress_l2",
++        ]
++    );
++}
++
++#[test]
++fn fib_trie_fallback_skips_down_and_prefers_up_running() {
++    let up = libc::IFF_UP as u32;
++    let running = libc::IFF_RUNNING as u32;
++    let links = vec![
++        link(1, "lo").flags(up | running),
++        link(2, "dummy0").flags(up | running),
++        link(3, "dae0").flags(up | running),
++        link(21, "rmnet_data2").flags(0),
++        link(22, "rmnet_data3").flags(up),
++        link(29, "wlan0").flags(up | running),
++    ];
++    assert_eq!(
++        select_best_fib_trie_link(&links, &[1, 2, 3, 21, 22, 29]).as_deref(),
++        Some("wlan0")
++    );
++    assert_eq!(
++        select_best_fib_trie_link(&links, &[21, 22]).as_deref(),
++        Some("rmnet_data3")
++    );
++    assert_eq!(select_best_fib_trie_link(&links, &[1, 2, 3, 21]), None);
++}
++
+ #[test]
+ fn absent_names_are_unbound_and_not_bound_entries() {
+     let plan = run(&["nope", "ens3"], &["eth1"], &[base()]);
+@@ -729,8 +770,6 @@ fn local_ip_interface_never_names_a_refused_root() {
+ 
+ #[test]
+ fn commit_replaces_existing_add_and_ignores_missing_removals() {
+-    use std::os::fd::AsRawFd;
+-
+     use Direction::{Egress, Ingress};
+     use TcProgram::{LanEgressL2, LanIngressL2, WanEgressL2, WanIngressL3};
+ 
+@@ -740,12 +779,14 @@ fn commit_replaces_existing_add_and_ignores_missing_removals() {
+         program,
+         interface: format!("v{index}"),
+     };
+-    let fd = || -> OwnedFd { std::fs::File::open("/dev/null").unwrap().into() };
++    let fd = || -> BindingHandle {
++        BindingHandle::Tcx(std::fs::File::open("/dev/null").unwrap().into())
++    };
+ 
+     let old = binding(2, Ingress, LanIngressL2);
+     let other = binding(3, Egress, LanEgressL2);
+     let mut owned = vec![(old.clone(), 10, fd()), (other.clone(), 11, fd())];
+-    let first_fd = owned[0].2.as_raw_fd();
++    let first_fd = owned[0].2.as_tcx_raw_fd();
+     let updated = binding(2, Ingress, WanIngressL3);
+     let commit = BindingCommit {
+         add: vec![(updated.clone(), 12, fd())],
+@@ -762,7 +803,7 @@ fn commit_replaces_existing_add_and_ignores_missing_removals() {
+     );
+     let closed = commit.apply_to(&mut owned);
+     assert_eq!(closed.len(), 1);
+-    assert_eq!(closed[0].as_raw_fd(), first_fd);
++    assert_eq!(closed[0].as_tcx_raw_fd(), first_fd);
+     assert_eq!(owned.len(), 2);
+     assert_eq!(owned[0].0, updated);
+     assert_eq!(owned[0].1, 12);
 diff --git a/crates/honk-core/src/ebpf/mock.rs b/crates/honk-core/src/ebpf/mock.rs
 index afc9a0c..e23560b 100644
 --- a/crates/honk-core/src/ebpf/mock.rs
@@ -2284,6 +2277,19 @@ index afc9a0c..e23560b 100644
      #[cfg(test)]
      pub routing_publication_order: Vec<MockRoutingPublicationWrite>,
      #[cfg(any(test, feature = "reload-bench-counters"))]
+diff --git a/crates/honk-core/src/ebpf/mock/backend.rs b/crates/honk-core/src/ebpf/mock/backend.rs
+index dd350e2..08c7df2 100644
+--- a/crates/honk-core/src/ebpf/mock/backend.rs
++++ b/crates/honk-core/src/ebpf/mock/backend.rs
+@@ -859,7 +859,7 @@ impl EbpfBackend for MockEbpfBackend {
+     fn commit_interface_bindings(
+         &mut self,
+         commit: ebpf::interface::BindingCommit,
+-    ) -> Vec<std::os::fd::OwnedFd> {
++    ) -> Vec<ebpf::interface::BindingHandle> {
+         self.binding_commits
+             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         commit.apply_to(&mut self.bound_interfaces)
 diff --git a/crates/honk-core/src/ebpf/mod.rs b/crates/honk-core/src/ebpf/mod.rs
 index f97e1d3..63f5609 100644
 --- a/crates/honk-core/src/ebpf/mod.rs
@@ -2910,6 +2916,83 @@ index cd5e8c9..28df37d 100644
  pub(super) fn commit_program_batch(
      batch: super::programs::TcProgramBatch,
      mut publish: impl FnMut(PreparedTcProgram) -> anyhow::Result<()>,
+diff --git a/crates/honk-core/src/ebpf/real/iface_watch.rs b/crates/honk-core/src/ebpf/real/iface_watch.rs
+index 7035ac2..0bd57ca 100644
+--- a/crates/honk-core/src/ebpf/real/iface_watch.rs
++++ b/crates/honk-core/src/ebpf/real/iface_watch.rs
+@@ -28,20 +28,27 @@ use crate::ebpf::interface::{self, ApplyReport, BindingSnapshot, InterfacePlan,
+ use crate::netlink::{RTM_DELLINK, RTM_NEWLINK};
+ 
+ // A captive-portal login may add only a default route to an already-up link.
++// [honk-android] Subscribe to IPv4/IPv6 policy rule updates (`RTMGRP_IPV4_RULE`
++// = 1<<(8-1) = 0x80, `RTMGRP_IPV6_RULE` = 1<<(19-1) = 0x40000) so Android netd
++// default-network switches (`ip rule 31000`) wake the watcher immediately.
+ const RTMGRP_LINK_MASK: u32 = 1;
+ const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+ const RTMGRP_IPV4_ROUTE: u32 = 0x40;
++const RTMGRP_IPV4_RULE: u32 = 0x80;
+ const RTMGRP_IPV6_IFADDR: u32 = 0x100;
+ const RTMGRP_IPV6_ROUTE: u32 = 0x400;
++const RTMGRP_IPV6_RULE: u32 = 0x40000;
+ const RTMGRP_NETWORK_MASK: u32 = RTMGRP_LINK_MASK
+     | RTMGRP_IPV4_IFADDR
+     | RTMGRP_IPV4_ROUTE
++    | RTMGRP_IPV4_RULE
+     | RTMGRP_IPV6_IFADDR
+-    | RTMGRP_IPV6_ROUTE;
++    | RTMGRP_IPV6_ROUTE
++    | RTMGRP_IPV6_RULE;
+ // Events are a wakeup hint only — reconcile re-reads ground truth — but a
+ // dropped datagram would stall a pending interface forever, so a slow ticker
+ // backstops the subscription (and is the only trigger without one).
+-const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
++const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+ 
+ type ReadTopology = dyn Fn(bool) -> anyhow::Result<Topology> + Send + Sync;
+ type ApplyBindings =
+@@ -157,22 +164,28 @@ fn subscribe_network_events() -> std::io::Result<OwnedFd> {
+ #[derive(Debug, Default, PartialEq, Eq)]
+ struct Drained {
+     empty: bool,
+-    link_event: bool,
++    network_event: bool,
+     overrun: bool,
+ }
+ 
+ impl Drained {
+     fn verify(&self) -> bool {
+-        self.link_event || self.overrun
++        self.network_event || self.overrun
+     }
+ }
+ 
+-/// True when the datagram carries an `RTM_NEWLINK` or `RTM_DELLINK` message.
+-fn has_link_message(datagram: &[u8]) -> bool {
++/// True when the datagram carries a link, address, route, or policy-rule event.
++/// The socket subscribes only to network multicast groups, so Android netd
++/// handoffs (`RTM_NEWRULE`/`RTM_DELRULE`, route, or address changes) must
++/// trigger full verification/reconcile just like link events.
++fn has_network_message(datagram: &[u8]) -> bool {
+     use honk_xsk::rtnl::{TailPolicy, messages};
+     let mut messages = messages(datagram, TailPolicy::AllowShortTail);
+     while let Some(kind) = messages.peek_kind() {
+-        if matches!(kind, RTM_NEWLINK | RTM_DELLINK) {
++        if matches!(
++            kind,
++            RTM_NEWLINK | RTM_DELLINK | 20 | 21 | 24 | 25 | 32 | 33
++        ) {
+             return true;
+         }
+         if !matches!(messages.next(), Some(Ok(_))) {
+@@ -194,7 +207,7 @@ fn drain_with(
+     // Bound a burst so stop and the ticker cannot starve behind netlink traffic.
+     for _ in 0..64 {
+         match receive(buf) {
+-            Ok(len) => drained.link_event |= has_link_message(&buf[..len.min(buf.len())]),
++            Ok(len) => drained.network_event |= has_network_message(&buf[..len.min(buf.len())]),
+             Err(Errno::ENOBUFS) => drained.overrun = true,
+             Err(Errno::EINTR) => {}
+             Err(Errno::EAGAIN) => {
 diff --git a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs b/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
 index 71ec39f..2d24ce8 100644
 --- a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
@@ -3003,83 +3086,6 @@ index 71ec39f..2d24ce8 100644
          let mut calls = 0;
          let drained = drain_with(&mut [0; 64], |buffer| {
              calls += 1;
-diff --git a/crates/honk-core/src/ebpf/real/iface_watch.rs b/crates/honk-core/src/ebpf/real/iface_watch.rs
-index 7035ac2..0bd57ca 100644
---- a/crates/honk-core/src/ebpf/real/iface_watch.rs
-+++ b/crates/honk-core/src/ebpf/real/iface_watch.rs
-@@ -28,20 +28,27 @@ use crate::ebpf::interface::{self, ApplyReport, BindingSnapshot, InterfacePlan,
- use crate::netlink::{RTM_DELLINK, RTM_NEWLINK};
- 
- // A captive-portal login may add only a default route to an already-up link.
-+// [honk-android] Subscribe to IPv4/IPv6 policy rule updates (`RTMGRP_IPV4_RULE`
-+// = 1<<(8-1) = 0x80, `RTMGRP_IPV6_RULE` = 1<<(19-1) = 0x40000) so Android netd
-+// default-network switches (`ip rule 31000`) wake the watcher immediately.
- const RTMGRP_LINK_MASK: u32 = 1;
- const RTMGRP_IPV4_IFADDR: u32 = 0x10;
- const RTMGRP_IPV4_ROUTE: u32 = 0x40;
-+const RTMGRP_IPV4_RULE: u32 = 0x80;
- const RTMGRP_IPV6_IFADDR: u32 = 0x100;
- const RTMGRP_IPV6_ROUTE: u32 = 0x400;
-+const RTMGRP_IPV6_RULE: u32 = 0x40000;
- const RTMGRP_NETWORK_MASK: u32 = RTMGRP_LINK_MASK
-     | RTMGRP_IPV4_IFADDR
-     | RTMGRP_IPV4_ROUTE
-+    | RTMGRP_IPV4_RULE
-     | RTMGRP_IPV6_IFADDR
--    | RTMGRP_IPV6_ROUTE;
-+    | RTMGRP_IPV6_ROUTE
-+    | RTMGRP_IPV6_RULE;
- // Events are a wakeup hint only — reconcile re-reads ground truth — but a
- // dropped datagram would stall a pending interface forever, so a slow ticker
- // backstops the subscription (and is the only trigger without one).
--const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
-+const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
- 
- type ReadTopology = dyn Fn(bool) -> anyhow::Result<Topology> + Send + Sync;
- type ApplyBindings =
-@@ -157,22 +164,28 @@ fn subscribe_network_events() -> std::io::Result<OwnedFd> {
- #[derive(Debug, Default, PartialEq, Eq)]
- struct Drained {
-     empty: bool,
--    link_event: bool,
-+    network_event: bool,
-     overrun: bool,
- }
- 
- impl Drained {
-     fn verify(&self) -> bool {
--        self.link_event || self.overrun
-+        self.network_event || self.overrun
-     }
- }
- 
--/// True when the datagram carries an `RTM_NEWLINK` or `RTM_DELLINK` message.
--fn has_link_message(datagram: &[u8]) -> bool {
-+/// True when the datagram carries a link, address, route, or policy-rule event.
-+/// The socket subscribes only to network multicast groups, so Android netd
-+/// handoffs (`RTM_NEWRULE`/`RTM_DELRULE`, route, or address changes) must
-+/// trigger full verification/reconcile just like link events.
-+fn has_network_message(datagram: &[u8]) -> bool {
-     use honk_xsk::rtnl::{TailPolicy, messages};
-     let mut messages = messages(datagram, TailPolicy::AllowShortTail);
-     while let Some(kind) = messages.peek_kind() {
--        if matches!(kind, RTM_NEWLINK | RTM_DELLINK) {
-+        if matches!(
-+            kind,
-+            RTM_NEWLINK | RTM_DELLINK | 20 | 21 | 24 | 25 | 32 | 33
-+        ) {
-             return true;
-         }
-         if !matches!(messages.next(), Some(Ok(_))) {
-@@ -194,7 +207,7 @@ fn drain_with(
-     // Bound a burst so stop and the ticker cannot starve behind netlink traffic.
-     for _ in 0..64 {
-         match receive(buf) {
--            Ok(len) => drained.link_event |= has_link_message(&buf[..len.min(buf.len())]),
-+            Ok(len) => drained.network_event |= has_network_message(&buf[..len.min(buf.len())]),
-             Err(Errno::ENOBUFS) => drained.overrun = true,
-             Err(Errno::EINTR) => {}
-             Err(Errno::EAGAIN) => {
 diff --git a/crates/honk-core/src/ebpf/real/interface_startup.rs b/crates/honk-core/src/ebpf/real/interface_startup.rs
 index 23519d5..bc749b9 100644
 --- a/crates/honk-core/src/ebpf/real/interface_startup.rs
@@ -3100,6 +3106,21 @@ index 23519d5..bc749b9 100644
      )
      .await?;
  
+diff --git a/crates/honk-core/src/ebpf/real/interface_state.rs b/crates/honk-core/src/ebpf/real/interface_state.rs
+index 970be6a..1379f5d 100644
+--- a/crates/honk-core/src/ebpf/real/interface_state.rs
++++ b/crates/honk-core/src/ebpf/real/interface_state.rs
+@@ -61,7 +61,9 @@ impl SysctlTracker {
+                 plan.bound.iter().any(|(entry, _)| {
+                     entry == *name
+                         || (honk_config::config::is_auto_interface(entry)
+-                            && topology.default_route.as_ref() == Some(*name))
++                            && topology.default_route.as_deref().is_some_and(|routes| {
++                                routes.split('\n').any(|route| route == name.as_str())
++                            }))
+                 })
+             })
+             .find_map(|name| topology.links.iter().find(|link| &link.name == name))
 diff --git a/crates/honk-core/src/ebpf/real/interface_state/tests.rs b/crates/honk-core/src/ebpf/real/interface_state/tests.rs
 index f05c2b2..432000d 100644
 --- a/crates/honk-core/src/ebpf/real/interface_state/tests.rs
@@ -3126,21 +3147,6 @@ index f05c2b2..432000d 100644
 +        ]
 +    );
 +}
-diff --git a/crates/honk-core/src/ebpf/real/interface_state.rs b/crates/honk-core/src/ebpf/real/interface_state.rs
-index 970be6a..1379f5d 100644
---- a/crates/honk-core/src/ebpf/real/interface_state.rs
-+++ b/crates/honk-core/src/ebpf/real/interface_state.rs
-@@ -61,7 +61,9 @@ impl SysctlTracker {
-                 plan.bound.iter().any(|(entry, _)| {
-                     entry == *name
-                         || (honk_config::config::is_auto_interface(entry)
--                            && topology.default_route.as_ref() == Some(*name))
-+                            && topology.default_route.as_deref().is_some_and(|routes| {
-+                                routes.split('\n').any(|route| route == name.as_str())
-+                            }))
-                 })
-             })
-             .find_map(|name| topology.links.iter().find(|link| &link.name == name))
 diff --git a/crates/honk-core/src/ebpf/real/mod.rs b/crates/honk-core/src/ebpf/real/mod.rs
 index f9655c5..ac34942 100644
 --- a/crates/honk-core/src/ebpf/real/mod.rs
@@ -3664,73 +3670,6 @@ index fada762..96b5c0f 100644
          if let (Err(ipv4), Err(ipv6)) = (&ipv4, &ipv6) {
              anyhow::bail!("UDP receive hooks unavailable: IPv4: {ipv4:#}; IPv6: {ipv6:#}");
          }
-diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
-index ed4785d..127ea09 100644
---- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
-+++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
-@@ -173,7 +173,7 @@ fn later_fragments_of_a_redirected_or_dropped_datagram_are_dropped() {
-             );
-             assert_eq!(
-                 verdict(&backend, side, &fragment(src, dst, 444, id, true)),
--                TC_ACT_OK,
-+                pass,
-                 "{context}: accepted first fragment"
-             );
-             assert_eq!(
-diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
-index 296e0f2..b8a9ec5 100644
---- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
-+++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
-@@ -51,7 +51,9 @@ fn direct_mode_normalizes_nonmust_proxy_in_lan_and_wan_tcp_udp() {
-                 let (expected_verdict, expected_mark) = match (must, wan) {
-                     (true, _) => (TC_ACT_SHOT, None),
-                     (false, false) => (TC_ACT_OK, Some(CLASSIFIED_MARK)),
--                    (false, true) => (TC_ACT_OK, Some(0)),
-+                    // [honk-android] Native unmarked WAN direct pass-through returns
-+                    // TC_ACT_UNSPEC so downstream TCX/clsact classifiers keep running.
-+                    (false, true) => (TC_ACT_UNSPEC, Some(0)),
-                 };
-                 let before_handoff =
-                     flow_count::<TuplesKey, RoutingHandoffEntry>(&backend, "ROUTING_HANDOFF_MAP");
-@@ -166,11 +168,7 @@ fn rule_direct_prefix_offload_preserves_global_handoffs() {
-                                 "{context}"
-                             );
-                         } else {
--                            let expected = if wan && protocol == IPPROTO_TCP && tcp_flags == 0x10 {
--                                TC_ACT_UNSPEC
--                            } else {
--                                TC_ACT_OK
--                            };
-+                            let expected = if wan { TC_ACT_UNSPEC } else { TC_ACT_OK };
-                             assert_eq!(result.verdict, expected, "{context}");
-                             assert_eq!(
-                                 result.mark,
-diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
-index 796a853..7bfbad3 100644
---- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
-+++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
-@@ -542,7 +542,7 @@ fn marked_direct_must_wan_redirects_capture_tcp_and_udp_witnesses() {
-                     if redirected {
-                         TC_ACT_REDIRECT
-                     } else {
--                        TC_ACT_OK
-+                        TC_ACT_UNSPEC
-                     }
-                 );
-                 if redirected && port == 53 && protocol == IPPROTO_UDP {
-diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
-index d09730e..7eb5771 100644
---- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
-+++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
-@@ -520,6 +520,8 @@ fn dns_direct_must_marks_keep_lan_native_and_reroute_wan_v4_v6_tcp_udp() {
-                 let redirected = wan && mark != 0;
-                 let expected_verdict = if redirected {
-                     TC_ACT_REDIRECT
-+                } else if wan {
-+                    TC_ACT_UNSPEC
-                 } else {
-                     TC_ACT_OK
-                 };
 diff --git a/crates/honk-core/src/ebpf/real/routing.rs b/crates/honk-core/src/ebpf/real/routing.rs
 index 05e0fef..fc0bc88 100644
 --- a/crates/honk-core/src/ebpf/real/routing.rs
@@ -3935,6 +3874,73 @@ index 05e0fef..fc0bc88 100644
 +        Some(offset_of!(RoutingPolicyDescriptor, trace_policy) as u32)
 +    );
 +}
+diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
+index d09730e..7eb5771 100644
+--- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
++++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
+@@ -520,6 +520,8 @@ fn dns_direct_must_marks_keep_lan_native_and_reroute_wan_v4_v6_tcp_udp() {
+                 let redirected = wan && mark != 0;
+                 let expected_verdict = if redirected {
+                     TC_ACT_REDIRECT
++                } else if wan {
++                    TC_ACT_UNSPEC
+                 } else {
+                     TC_ACT_OK
+                 };
+diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
+index ed4785d..127ea09 100644
+--- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
++++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
+@@ -173,7 +173,7 @@ fn later_fragments_of_a_redirected_or_dropped_datagram_are_dropped() {
+             );
+             assert_eq!(
+                 verdict(&backend, side, &fragment(src, dst, 444, id, true)),
+-                TC_ACT_OK,
++                pass,
+                 "{context}: accepted first fragment"
+             );
+             assert_eq!(
+diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
+index 296e0f2..b8a9ec5 100644
+--- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
++++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
+@@ -51,7 +51,9 @@ fn direct_mode_normalizes_nonmust_proxy_in_lan_and_wan_tcp_udp() {
+                 let (expected_verdict, expected_mark) = match (must, wan) {
+                     (true, _) => (TC_ACT_SHOT, None),
+                     (false, false) => (TC_ACT_OK, Some(CLASSIFIED_MARK)),
+-                    (false, true) => (TC_ACT_OK, Some(0)),
++                    // [honk-android] Native unmarked WAN direct pass-through returns
++                    // TC_ACT_UNSPEC so downstream TCX/clsact classifiers keep running.
++                    (false, true) => (TC_ACT_UNSPEC, Some(0)),
+                 };
+                 let before_handoff =
+                     flow_count::<TuplesKey, RoutingHandoffEntry>(&backend, "ROUTING_HANDOFF_MAP");
+@@ -166,11 +168,7 @@ fn rule_direct_prefix_offload_preserves_global_handoffs() {
+                                 "{context}"
+                             );
+                         } else {
+-                            let expected = if wan && protocol == IPPROTO_TCP && tcp_flags == 0x10 {
+-                                TC_ACT_UNSPEC
+-                            } else {
+-                                TC_ACT_OK
+-                            };
++                            let expected = if wan { TC_ACT_UNSPEC } else { TC_ACT_OK };
+                             assert_eq!(result.verdict, expected, "{context}");
+                             assert_eq!(
+                                 result.mark,
+diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
+index 796a853..7bfbad3 100644
+--- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
++++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
+@@ -542,7 +542,7 @@ fn marked_direct_must_wan_redirects_capture_tcp_and_udp_witnesses() {
+                     if redirected {
+                         TC_ACT_REDIRECT
+                     } else {
+-                        TC_ACT_OK
++                        TC_ACT_UNSPEC
+                     }
+                 );
+                 if redirected && port == 53 && protocol == IPPROTO_UDP {
 diff --git a/crates/honk-core/src/ebpf/real/tcp_binding.rs b/crates/honk-core/src/ebpf/real/tcp_binding.rs
 index 07dd68c..926d447 100644
 --- a/crates/honk-core/src/ebpf/real/tcp_binding.rs
@@ -3953,19 +3959,6 @@ index 07dd68c..926d447 100644
      Ok(program.take_link(link)?)
  }
  
-diff --git a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
-index 4b353a4..84c63d4 100644
---- a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
-+++ b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
-@@ -12,7 +12,7 @@ fn kernel_program(lab: &Lab, ifindex: u32, direction: Direction) -> u32 {
-         .iter()
-         .find(|h| (h.binding.ifindex.get(), h.binding.direction) == (ifindex, direction))
-         .expect("owned binding");
--    owner::link_info(held.link.as_raw_fd()).unwrap().program_id
-+    owner::link_info(held.link.as_tcx_raw_fd()).unwrap().program_id
- }
- 
- #[test]
 diff --git a/crates/honk-core/src/ebpf/real/tests/bindings.rs b/crates/honk-core/src/ebpf/real/tests/bindings.rs
 index b23919c..925406f 100644
 --- a/crates/honk-core/src/ebpf/real/tests/bindings.rs
@@ -4006,6 +3999,19 @@ index b23919c..925406f 100644
              assert_eq!(info.ifindex, ifindex, "link info is ambiguous by design");
          }
          assert!(chain(ifindex, Direction::Ingress).is_empty());
+diff --git a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
+index 4b353a4..84c63d4 100644
+--- a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
++++ b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
+@@ -12,7 +12,7 @@ fn kernel_program(lab: &Lab, ifindex: u32, direction: Direction) -> u32 {
+         .iter()
+         .find(|h| (h.binding.ifindex.get(), h.binding.direction) == (ifindex, direction))
+         .expect("owned binding");
+-    owner::link_info(held.link.as_raw_fd()).unwrap().program_id
++    owner::link_info(held.link.as_tcx_raw_fd()).unwrap().program_id
+ }
+ 
+ #[test]
 diff --git a/crates/honk-core/src/ebpf/startup.rs b/crates/honk-core/src/ebpf/startup.rs
 index 07365c2..0520cfd 100644
 --- a/crates/honk-core/src/ebpf/startup.rs
@@ -4818,6 +4824,87 @@ index 657085a..d5833af 100644
      block_on_worker(&runtime, async_main())
  }
  
+diff --git a/crates/honk-core/src/native_api.rs b/crates/honk-core/src/native_api.rs
+index 0c4c2db..bca26c7 100644
+--- a/crates/honk-core/src/native_api.rs
++++ b/crates/honk-core/src/native_api.rs
+@@ -6,6 +6,7 @@ pub(crate) mod catalog;
+ pub(crate) mod config;
+ mod config_write;
+ mod connections;
++mod core_update;
+ mod datapath;
+ pub(crate) mod dns;
+ pub(crate) mod events;
+@@ -81,7 +82,7 @@ impl AdmissionProfile {
+     }
+ 
+     fn credentialed(self, settings: &NativeApiConfig) -> bool {
+-        self.in_process() || settings.credentialed()
++        self.in_process() || settings.admin_authorized()
+     }
+ 
+     fn can_write(self, settings: &NativeApiConfig) -> bool {
+@@ -114,6 +115,7 @@ pub struct NativeState {
+     pub(crate) auth: Option<Arc<auth::Auth>>,
+     /// Stored geodata sources and the update schedule; absent without a state db.
+     pub(crate) geodata: Option<Arc<geodata::Sources>>,
++    pub(crate) core_update: Arc<core_update::CoreUpdateService>,
+     usage: Option<usage::Usage>,
+     subscription_db: Option<Arc<crate::state::StateDb>>,
+     ui: Option<ui::Ui>,
+@@ -156,6 +158,43 @@ impl NativeState {
+         listen: SocketAddr,
+         started_at: SystemTime,
+         started: Instant,
++    ) -> anyhow::Result<Self> {
++        Self::with_observation_and_updater(
++            control,
++            observation,
++            listen,
++            started_at,
++            started,
++            core_update::CoreUpdateService::default(),
++        )
++        .await
++    }
++
++    #[cfg(test)]
++    pub(crate) async fn with_core_update_for_test(
++        control: &mut ControlPlane,
++        listen: SocketAddr,
++        core_update: core_update::CoreUpdateService,
++    ) -> anyhow::Result<Self> {
++        let observation = observation::NativeObservation::attach(control).await;
++        Self::with_observation_and_updater(
++            control,
++            observation,
++            listen,
++            SystemTime::now(),
++            Instant::now(),
++            core_update,
++        )
++        .await
++    }
++
++    async fn with_observation_and_updater(
++        control: &mut ControlPlane,
++        observation: Arc<observation::NativeObservation>,
++        listen: SocketAddr,
++        started_at: SystemTime,
++        started: Instant,
++        core_update: core_update::CoreUpdateService,
+     ) -> anyhow::Result<Self> {
+         let published = control.published();
+         let (settings, geodata_file, clash_secret, data_dir) = {
+@@ -260,6 +299,7 @@ impl NativeState {
+             security: security::Security::new(&settings, listen),
+             auth,
+             geodata,
++            core_update: Arc::new(core_update),
+             subscription_db,
+             usage,
+             ui: ui::load(&settings.ui).await?,
 diff --git a/crates/honk-core/src/native_api/config/coordinator/geodata.rs b/crates/honk-core/src/native_api/config/coordinator/geodata.rs
 index eaebf19..7a64079 100644
 --- a/crates/honk-core/src/native_api/config/coordinator/geodata.rs
@@ -4838,435 +4925,7 @@ index eaebf19..7a64079 100644
      // Only the dependency snapshots are needed from the loaded assets.
      captured.release_geo();
      if !accepted.update.dependencies.is_empty()
-diff --git a/curr/src/crates/honk-core/src/native_api/core_update/tests.rs b/crates/honk-core/src/native_api/core_update/tests.rs
-new file mode 100644
-index 0000000..cdc00a8
---- /dev/null
-+++ b/crates/honk-core/src/native_api/core_update/tests.rs
-@@ -0,0 +1,422 @@
-+use std::net::SocketAddr;
-+use std::sync::Arc;
-+
-+use axum::body::Body;
-+use axum::http::{Method, Request, StatusCode};
-+use serde_json::{Value, json};
-+use tokio::io::{AsyncReadExt, AsyncWriteExt};
-+use tokio::net::TcpListener;
-+use tower::ServiceExt as _;
-+
-+use super::*;
-+use crate::control::ControlPlane;
-+use crate::ebpf::mock::MockEbpfBackend;
-+
-+#[test]
-+fn version_comparison_handles_semver_prereleases_and_git_describe() {
-+    assert!(version_is_newer("v1.0.5", "v1.0.6"));
-+    assert!(version_is_newer("1.0.5", "v1.0.10"));
-+    assert!(version_is_newer("v1.0.6-rc.1", "v1.0.6"));
-+    assert!(version_is_newer("v1.0.6-alpha.1", "v1.0.6-beta.1"));
-+    assert!(version_is_newer("v1.0.5-3-gabcdef", "v1.0.6"));
-+
-+    assert!(!version_is_newer("v1.0.6", "v1.0.6"));
-+    assert!(!version_is_newer("v1.0.6", "v1.0.5"));
-+    assert!(!version_is_newer("v1.0.6", "v1.0.6-rc.1"));
-+    assert!(!version_is_newer("v1.0.5-3-gabcdef", "v1.0.5"));
-+    assert!(!version_is_newer("v1.0.5-3-gabcdef-dirty", "v1.0.5"));
-+    assert!(!version_is_newer("v1.0.5", "not-a-version"));
-+}
-+
-+#[test]
-+fn sha256sums_parser_handles_standard_binary_and_path_entries() {
-+    let digest = "25b98ff911a1f686e9316be70cd27fea397ad570a245b3b514f8576669130bd5";
-+    let body = format!(
-+        "# comment\n\
-+         880f17141e87192dbed165a871335a848e99ffe29e01e7c40d93c7d6525277c1  other.tar.gz\n\
-+         {} *dist/honk-android-arm64\n",
-+        digest.to_ascii_uppercase()
-+    );
-+    assert_eq!(
-+        parse_sha256sums_for_asset(&body, "honk-android-arm64").as_deref(),
-+        Some(digest)
-+    );
-+    assert_eq!(parse_sha256sums_for_asset(&body, "missing"), None);
-+    assert_eq!(
-+        parse_sha256sums_for_asset("short  honk-android-arm64\n", "honk-android-arm64"),
-+        None
-+    );
-+}
-+
-+#[test]
-+fn elf_validator_checks_magic_class_endianness_and_machine() {
-+    let mut elf = vec![0u8; 64];
-+    elf[0..4].copy_from_slice(ELF_MAGIC);
-+    elf[4] = ELF_CLASS_64;
-+    elf[5] = ELF_DATA_LSB;
-+    elf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
-+
-+    assert!(validate_elf_binary(&elf, Some(EM_AARCH64)).is_ok());
-+    assert!(validate_elf_binary(&elf, None).is_ok());
-+
-+    let mut x86_elf = elf.clone();
-+    x86_elf[18..20].copy_from_slice(&0x003eu16.to_le_bytes());
-+    assert!(validate_elf_binary(&x86_elf, Some(EM_AARCH64)).is_err());
-+
-+    let mut elf32 = elf.clone();
-+    elf32[4] = 1;
-+    assert!(validate_elf_binary(&elf32, None).is_err());
-+    assert!(validate_elf_binary(b"not an elf", None).is_err());
-+}
-+
-+#[test]
-+fn extracts_release_tag_from_github_redirect_url() {
-+    assert_eq!(
-+        extract_tag_from_release_url(
-+            "https://github.com/Wcoom/honk-android/releases/tag/v1.0.6"
-+        )
-+        .as_deref(),
-+        Some("v1.0.6")
-+    );
-+    assert_eq!(
-+        extract_tag_from_release_url(
-+            "https://github.com/Wcoom/honk-android/releases/tag/v1.0.6/?foo=1#top"
-+        )
-+        .as_deref(),
-+        Some("v1.0.6")
-+    );
-+    assert_eq!(
-+        extract_tag_from_release_url("https://github.com/Wcoom/honk-android/releases"),
-+        None
-+    );
-+}
-+
-+fn minimal_valid_arm64_elf(marker: &[u8]) -> Vec<u8> {
-+    let mut bytes = vec![0u8; 64 + marker.len()];
-+    bytes[0..4].copy_from_slice(ELF_MAGIC);
-+    bytes[4] = ELF_CLASS_64;
-+    bytes[5] = ELF_DATA_LSB;
-+    bytes[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
-+    bytes[64..].copy_from_slice(marker);
-+    bytes
-+}
-+
-+async fn spawn_mock_http_server<F>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
-+where
-+    F: Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
-+{
-+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-+    let addr = listener.local_addr().unwrap();
-+    let handler = Arc::new(handler);
-+    let handle = tokio::spawn(async move {
-+        while let Ok((mut stream, _)) = listener.accept().await {
-+            let handler = Arc::clone(&handler);
-+            tokio::spawn(async move {
-+                let mut buf = [0u8; 4096];
-+                let n = stream.read(&mut buf).await.unwrap_or(0);
-+                let req = String::from_utf8_lossy(&buf[..n]);
-+                let target = req
-+                    .lines()
-+                    .next()
-+                    .and_then(|line| line.split_whitespace().nth(1))
-+                    .unwrap_or("/");
-+                let (status, headers, body) = handler(target);
-+                let reason = match status {
-+                    200 => "OK",
-+                    302 => "Found",
-+                    403 => "Forbidden",
-+                    404 => "Not Found",
-+                    _ => "Status",
-+                };
-+                let mut head = format!(
-+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
-+                    body.len()
-+                );
-+                for (k, v) in headers {
-+                    head.push_str(&format!("{k}: {v}\r\n"));
-+                }
-+                head.push_str("\r\n");
-+                let _ = stream.write_all(head.as_bytes()).await;
-+                let _ = stream.write_all(&body).await;
-+                let _ = stream.shutdown().await;
-+            });
-+        }
-+    });
-+    (addr, handle)
-+}
-+
-+async fn test_state_with_update_config(
-+    config: CoreUpdateConfig,
-+    secret: &str,
-+) -> (ControlPlane, Arc<NativeState>, tempfile::TempDir) {
-+    let mut cfg = honk_config::Config::default();
-+    cfg.experimental.native_api.enabled = true;
-+    cfg.experimental.native_api.secret = secret.to_owned();
-+    cfg.experimental.native_api.allow_anonymous_loopback = secret.is_empty();
-+    let dir = tempfile::tempdir().unwrap();
-+    cfg.global.data_dir = dir.path().to_string_lossy().into_owned();
-+
-+    let router = crate::routing::Router::from_config(&cfg.routing).unwrap();
-+    let proxy_registry = Arc::new(crate::proxy::ProxyRegistry::default());
-+    let mut control = ControlPlane::new(
-+        cfg,
-+        Box::new(MockEbpfBackend::new()),
-+        router,
-+        proxy_registry,
-+    )
-+    .unwrap();
-+    let state = Arc::new(
-+        NativeState::with_core_update_for_test(
-+            &mut control,
-+            "127.0.0.1:9527".parse().unwrap(),
-+            CoreUpdateService::with_config(config),
-+        )
-+        .await
-+        .unwrap(),
-+    );
-+    (control, state, dir)
-+}
-+
-+#[tokio::test]
-+async fn get_refresh_queries_api_and_caches_result() {
-+    let binary = minimal_valid_arm64_elf(b"honk-v99");
-+    let digest = sha256_hex(&binary);
-+    let digest_clone = digest.clone();
-+    let (addr, server) = spawn_mock_http_server(move |path| match path {
-+        "/releases/latest" => {
-+            let body = json!({
-+                "tag_name": "v99.0.0",
-+                "html_url": "https://example.invalid/releases/tag/v99.0.0",
-+                "published_at": "2026-11-24T01:00:00Z",
-+                "body": "Release highlights",
-+                "assets": [{
-+                    "name": "honk-android-arm64",
-+                    "size": binary.len(),
-+                    "digest": format!("sha256:{digest_clone}"),
-+                    "browser_download_url": "http://127.0.0.1:1/unused"
-+                }]
-+            })
-+            .to_string();
-+            (
-+                200,
-+                vec![("Content-Type".into(), "application/json".into())],
-+                body.into_bytes(),
-+            )
-+        }
-+        "/download/v99.0.0/SHA256SUMS.txt" => (404, vec![], b"missing".to_vec()),
-+        _ => (404, vec![], b"not found".to_vec()),
-+    })
-+    .await;
-+
-+    let target_dir = tempfile::tempdir().unwrap();
-+    let target_bin = target_dir.path().join("honk");
-+    std::fs::write(&target_bin, b"old-binary").unwrap();
-+
-+    let (_control, state, _data_dir) = test_state_with_update_config(
-+        CoreUpdateConfig {
-+            api_latest_url: format!("http://{addr}/releases/latest"),
-+            web_latest_url: format!("http://{addr}/web/latest"),
-+            download_base_url: format!("http://{addr}/download"),
-+            expected_elf_machine: Some(EM_AARCH64),
-+            verify_exec: false,
-+            skip_restart: true,
-+            target_path_override: Some(target_bin),
-+            ..CoreUpdateConfig::default()
-+        },
-+        "secret-token",
-+    )
-+    .await;
-+
-+    let app = crate::native_api::router(Arc::clone(&state));
-+    let unrefreshed = app
-+        .clone()
-+        .oneshot(
-+            Request::builder()
-+                .method(Method::GET)
-+                .uri("/api/v1/x-honk/core/update")
-+                .header("Host", "127.0.0.1:9527")
-+                .header("Authorization", "Bearer secret-token")
-+                .body(Body::empty())
-+                .unwrap(),
-+        )
-+        .await
-+        .unwrap();
-+    assert_eq!(unrefreshed.status(), StatusCode::OK);
-+    let body: Value = serde_json::from_slice(
-+        &axum::body::to_bytes(unrefreshed.into_body(), 16384)
-+            .await
-+            .unwrap(),
-+    )
-+    .unwrap();
-+    assert_eq!(body["current_version"], crate::VERSION);
-+    assert_eq!(body["can_apply"], true);
-+    assert_eq!(body["latest_version"], Value::Null);
-+    assert_eq!(body["has_update"], false);
-+
-+    let refreshed = app
-+        .clone()
-+        .oneshot(
-+            Request::builder()
-+                .method(Method::GET)
-+                .uri("/api/v1/x-honk/core/update?refresh=1")
-+                .header("Host", "127.0.0.1:9527")
-+                .header("Authorization", "Bearer secret-token")
-+                .body(Body::empty())
-+                .unwrap(),
-+        )
-+        .await
-+        .unwrap();
-+    assert_eq!(refreshed.status(), StatusCode::OK);
-+    let body: Value = serde_json::from_slice(
-+        &axum::body::to_bytes(refreshed.into_body(), 16384)
-+            .await
-+            .unwrap(),
-+    )
-+    .unwrap();
-+    assert_eq!(body["latest_version"], "v99.0.0");
-+    assert_eq!(body["has_update"], true);
-+    assert_eq!(body["source"], "github_api");
-+    assert_eq!(body["asset_sha256"], digest);
-+
-+    server.abort();
-+}
-+
-+#[tokio::test]
-+async fn apply_falls_back_to_web_redirect_verifies_sha256_and_replaces_binary() {
-+    let new_binary = minimal_valid_arm64_elf(b"new-v99-payload");
-+    let digest = sha256_hex(&new_binary);
-+    let sums = format!("{digest}  honk-android-arm64\n");
-+    let (addr, server) = spawn_mock_http_server(move |path| match path {
-+        "/api/latest" => (403, vec![], b"rate limit exceeded".to_vec()),
-+        "/web/latest" => (
-+            302,
-+            vec![(
-+                "Location".into(),
-+                "/Wcoom/honk-android/releases/tag/v99.1.0".into(),
-+            )],
-+            vec![],
-+        ),
-+        "/download/v99.1.0/SHA256SUMS.txt" => (200, vec![], sums.as_bytes().to_vec()),
-+        "/download/v99.1.0/honk-android-arm64" => (
-+            302,
-+            vec![("Location".into(), "/cdn/honk-v99.bin".into())],
-+            vec![],
-+        ),
-+        "/cdn/honk-v99.bin" => (200, vec![], new_binary.clone()),
-+        _ => (404, vec![], b"not found".to_vec()),
-+    })
-+    .await;
-+
-+    let target_dir = tempfile::tempdir().unwrap();
-+    let target_bin = target_dir.path().join("honk");
-+    std::fs::write(&target_bin, b"old-honk").unwrap();
-+
-+    let (_control, state, _data_dir) = test_state_with_update_config(
-+        CoreUpdateConfig {
-+            api_latest_url: format!("http://{addr}/api/latest"),
-+            web_latest_url: format!("http://{addr}/web/latest"),
-+            download_base_url: format!("http://{addr}/download"),
-+            expected_elf_machine: Some(EM_AARCH64),
-+            verify_exec: false,
-+            skip_restart: true,
-+            target_path_override: Some(target_bin.clone()),
-+            ..CoreUpdateConfig::default()
-+        },
-+        "",
-+    )
-+    .await;
-+
-+    let app = crate::native_api::router(Arc::clone(&state));
-+    let response = app
-+        .oneshot(
-+            Request::builder()
-+                .method(Method::POST)
-+                .uri("/api/v1/x-honk/core/update")
-+                .header("Host", "127.0.0.1:9527")
-+                .body(Body::empty())
-+                .unwrap(),
-+        )
-+        .await
-+        .unwrap();
-+    assert_eq!(response.status(), StatusCode::OK);
-+    let body: Value = serde_json::from_slice(
-+        &axum::body::to_bytes(response.into_body(), 16384)
-+            .await
-+            .unwrap(),
-+    )
-+    .unwrap();
-+    assert_eq!(body["status"], "updated");
-+    assert_eq!(body["installed_version"], "v99.1.0");
-+    assert_eq!(body["sha256"], digest);
-+    assert_eq!(
-+        sha256_hex(&std::fs::read(&target_bin).unwrap()),
-+        digest
-+    );
-+
-+    server.abort();
-+}
-+
-+#[tokio::test]
-+async fn apply_rejects_checksum_mismatch_without_touching_binary() {
-+    let new_binary = minimal_valid_arm64_elf(b"corrupted-payload");
-+    let wrong_digest = "0".repeat(64);
-+    let sums = format!("{wrong_digest}  honk-android-arm64\n");
-+    let (addr, server) = spawn_mock_http_server(move |path| match path {
-+        "/api/latest" => (403, vec![], b"rate limit".to_vec()),
-+        "/web/latest" => (
-+            302,
-+            vec![(
-+                "Location".into(),
-+                "/Wcoom/honk-android/releases/tag/v99.2.0".into(),
-+            )],
-+            vec![],
-+        ),
-+        "/download/v99.2.0/SHA256SUMS.txt" => (200, vec![], sums.as_bytes().to_vec()),
-+        "/download/v99.2.0/honk-android-arm64" => (200, vec![], new_binary.clone()),
-+        _ => (404, vec![], vec![]),
-+    })
-+    .await;
-+
-+    let target_dir = tempfile::tempdir().unwrap();
-+    let target_bin = target_dir.path().join("honk");
-+    std::fs::write(&target_bin, b"intact-original").unwrap();
-+
-+    let (_control, state, _data_dir) = test_state_with_update_config(
-+        CoreUpdateConfig {
-+            api_latest_url: format!("http://{addr}/api/latest"),
-+            web_latest_url: format!("http://{addr}/web/latest"),
-+            download_base_url: format!("http://{addr}/download"),
-+            expected_elf_machine: Some(EM_AARCH64),
-+            verify_exec: false,
-+            skip_restart: true,
-+            target_path_override: Some(target_bin.clone()),
-+            ..CoreUpdateConfig::default()
-+        },
-+        "",
-+    )
-+    .await;
-+
-+    let app = crate::native_api::router(Arc::clone(&state));
-+    let response = app
-+        .oneshot(
-+            Request::builder()
-+                .method(Method::POST)
-+                .uri("/api/v1/x-honk/core/update")
-+                .header("Host", "127.0.0.1:9527")
-+                .body(Body::empty())
-+                .unwrap(),
-+        )
-+        .await
-+        .unwrap();
-+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-+    let body: Value = serde_json::from_slice(
-+        &axum::body::to_bytes(response.into_body(), 16384)
-+            .await
-+            .unwrap(),
-+    )
-+    .unwrap();
-+    assert_eq!(body["error"]["details"]["stage"], "checksum_mismatch");
-+    assert_eq!(std::fs::read(&target_bin).unwrap(), b"intact-original");
-+
-+    server.abort();
-+}
-diff --git a/curr/src/crates/honk-core/src/native_api/core_update.rs b/crates/honk-core/src/native_api/core_update.rs
+diff --git a/crates/honk-core/src/native_api/core_update.rs b/crates/honk-core/src/native_api/core_update.rs
 new file mode 100644
 index 0000000..3c4eb9e
 --- /dev/null
@@ -6529,6 +6188,434 @@ index 0000000..3c4eb9e
 +
 +#[cfg(test)]
 +mod tests;
+diff --git a/crates/honk-core/src/native_api/core_update/tests.rs b/crates/honk-core/src/native_api/core_update/tests.rs
+new file mode 100644
+index 0000000..cdc00a8
+--- /dev/null
++++ b/crates/honk-core/src/native_api/core_update/tests.rs
+@@ -0,0 +1,422 @@
++use std::net::SocketAddr;
++use std::sync::Arc;
++
++use axum::body::Body;
++use axum::http::{Method, Request, StatusCode};
++use serde_json::{Value, json};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::TcpListener;
++use tower::ServiceExt as _;
++
++use super::*;
++use crate::control::ControlPlane;
++use crate::ebpf::mock::MockEbpfBackend;
++
++#[test]
++fn version_comparison_handles_semver_prereleases_and_git_describe() {
++    assert!(version_is_newer("v1.0.5", "v1.0.6"));
++    assert!(version_is_newer("1.0.5", "v1.0.10"));
++    assert!(version_is_newer("v1.0.6-rc.1", "v1.0.6"));
++    assert!(version_is_newer("v1.0.6-alpha.1", "v1.0.6-beta.1"));
++    assert!(version_is_newer("v1.0.5-3-gabcdef", "v1.0.6"));
++
++    assert!(!version_is_newer("v1.0.6", "v1.0.6"));
++    assert!(!version_is_newer("v1.0.6", "v1.0.5"));
++    assert!(!version_is_newer("v1.0.6", "v1.0.6-rc.1"));
++    assert!(!version_is_newer("v1.0.5-3-gabcdef", "v1.0.5"));
++    assert!(!version_is_newer("v1.0.5-3-gabcdef-dirty", "v1.0.5"));
++    assert!(!version_is_newer("v1.0.5", "not-a-version"));
++}
++
++#[test]
++fn sha256sums_parser_handles_standard_binary_and_path_entries() {
++    let digest = "25b98ff911a1f686e9316be70cd27fea397ad570a245b3b514f8576669130bd5";
++    let body = format!(
++        "# comment\n\
++         880f17141e87192dbed165a871335a848e99ffe29e01e7c40d93c7d6525277c1  other.tar.gz\n\
++         {} *dist/honk-android-arm64\n",
++        digest.to_ascii_uppercase()
++    );
++    assert_eq!(
++        parse_sha256sums_for_asset(&body, "honk-android-arm64").as_deref(),
++        Some(digest)
++    );
++    assert_eq!(parse_sha256sums_for_asset(&body, "missing"), None);
++    assert_eq!(
++        parse_sha256sums_for_asset("short  honk-android-arm64\n", "honk-android-arm64"),
++        None
++    );
++}
++
++#[test]
++fn elf_validator_checks_magic_class_endianness_and_machine() {
++    let mut elf = vec![0u8; 64];
++    elf[0..4].copy_from_slice(ELF_MAGIC);
++    elf[4] = ELF_CLASS_64;
++    elf[5] = ELF_DATA_LSB;
++    elf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
++
++    assert!(validate_elf_binary(&elf, Some(EM_AARCH64)).is_ok());
++    assert!(validate_elf_binary(&elf, None).is_ok());
++
++    let mut x86_elf = elf.clone();
++    x86_elf[18..20].copy_from_slice(&0x003eu16.to_le_bytes());
++    assert!(validate_elf_binary(&x86_elf, Some(EM_AARCH64)).is_err());
++
++    let mut elf32 = elf.clone();
++    elf32[4] = 1;
++    assert!(validate_elf_binary(&elf32, None).is_err());
++    assert!(validate_elf_binary(b"not an elf", None).is_err());
++}
++
++#[test]
++fn extracts_release_tag_from_github_redirect_url() {
++    assert_eq!(
++        extract_tag_from_release_url(
++            "https://github.com/Wcoom/honk-android/releases/tag/v1.0.6"
++        )
++        .as_deref(),
++        Some("v1.0.6")
++    );
++    assert_eq!(
++        extract_tag_from_release_url(
++            "https://github.com/Wcoom/honk-android/releases/tag/v1.0.6/?foo=1#top"
++        )
++        .as_deref(),
++        Some("v1.0.6")
++    );
++    assert_eq!(
++        extract_tag_from_release_url("https://github.com/Wcoom/honk-android/releases"),
++        None
++    );
++}
++
++fn minimal_valid_arm64_elf(marker: &[u8]) -> Vec<u8> {
++    let mut bytes = vec![0u8; 64 + marker.len()];
++    bytes[0..4].copy_from_slice(ELF_MAGIC);
++    bytes[4] = ELF_CLASS_64;
++    bytes[5] = ELF_DATA_LSB;
++    bytes[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
++    bytes[64..].copy_from_slice(marker);
++    bytes
++}
++
++async fn spawn_mock_http_server<F>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
++where
++    F: Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
++{
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    let handler = Arc::new(handler);
++    let handle = tokio::spawn(async move {
++        while let Ok((mut stream, _)) = listener.accept().await {
++            let handler = Arc::clone(&handler);
++            tokio::spawn(async move {
++                let mut buf = [0u8; 4096];
++                let n = stream.read(&mut buf).await.unwrap_or(0);
++                let req = String::from_utf8_lossy(&buf[..n]);
++                let target = req
++                    .lines()
++                    .next()
++                    .and_then(|line| line.split_whitespace().nth(1))
++                    .unwrap_or("/");
++                let (status, headers, body) = handler(target);
++                let reason = match status {
++                    200 => "OK",
++                    302 => "Found",
++                    403 => "Forbidden",
++                    404 => "Not Found",
++                    _ => "Status",
++                };
++                let mut head = format!(
++                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
++                    body.len()
++                );
++                for (k, v) in headers {
++                    head.push_str(&format!("{k}: {v}\r\n"));
++                }
++                head.push_str("\r\n");
++                let _ = stream.write_all(head.as_bytes()).await;
++                let _ = stream.write_all(&body).await;
++                let _ = stream.shutdown().await;
++            });
++        }
++    });
++    (addr, handle)
++}
++
++async fn test_state_with_update_config(
++    config: CoreUpdateConfig,
++    secret: &str,
++) -> (ControlPlane, Arc<NativeState>, tempfile::TempDir) {
++    let mut cfg = honk_config::Config::default();
++    cfg.experimental.native_api.enabled = true;
++    cfg.experimental.native_api.secret = secret.to_owned();
++    cfg.experimental.native_api.allow_anonymous_loopback = secret.is_empty();
++    let dir = tempfile::tempdir().unwrap();
++    cfg.global.data_dir = dir.path().to_string_lossy().into_owned();
++
++    let router = crate::routing::Router::from_config(&cfg.routing).unwrap();
++    let proxy_registry = Arc::new(crate::proxy::ProxyRegistry::default());
++    let mut control = ControlPlane::new(
++        cfg,
++        Box::new(MockEbpfBackend::new()),
++        router,
++        proxy_registry,
++    )
++    .unwrap();
++    let state = Arc::new(
++        NativeState::with_core_update_for_test(
++            &mut control,
++            "127.0.0.1:9527".parse().unwrap(),
++            CoreUpdateService::with_config(config),
++        )
++        .await
++        .unwrap(),
++    );
++    (control, state, dir)
++}
++
++#[tokio::test]
++async fn get_refresh_queries_api_and_caches_result() {
++    let binary = minimal_valid_arm64_elf(b"honk-v99");
++    let digest = sha256_hex(&binary);
++    let digest_clone = digest.clone();
++    let (addr, server) = spawn_mock_http_server(move |path| match path {
++        "/releases/latest" => {
++            let body = json!({
++                "tag_name": "v99.0.0",
++                "html_url": "https://example.invalid/releases/tag/v99.0.0",
++                "published_at": "2026-11-24T01:00:00Z",
++                "body": "Release highlights",
++                "assets": [{
++                    "name": "honk-android-arm64",
++                    "size": binary.len(),
++                    "digest": format!("sha256:{digest_clone}"),
++                    "browser_download_url": "http://127.0.0.1:1/unused"
++                }]
++            })
++            .to_string();
++            (
++                200,
++                vec![("Content-Type".into(), "application/json".into())],
++                body.into_bytes(),
++            )
++        }
++        "/download/v99.0.0/SHA256SUMS.txt" => (404, vec![], b"missing".to_vec()),
++        _ => (404, vec![], b"not found".to_vec()),
++    })
++    .await;
++
++    let target_dir = tempfile::tempdir().unwrap();
++    let target_bin = target_dir.path().join("honk");
++    std::fs::write(&target_bin, b"old-binary").unwrap();
++
++    let (_control, state, _data_dir) = test_state_with_update_config(
++        CoreUpdateConfig {
++            api_latest_url: format!("http://{addr}/releases/latest"),
++            web_latest_url: format!("http://{addr}/web/latest"),
++            download_base_url: format!("http://{addr}/download"),
++            expected_elf_machine: Some(EM_AARCH64),
++            verify_exec: false,
++            skip_restart: true,
++            target_path_override: Some(target_bin),
++            ..CoreUpdateConfig::default()
++        },
++        "secret-token",
++    )
++    .await;
++
++    let app = crate::native_api::router(Arc::clone(&state));
++    let unrefreshed = app
++        .clone()
++        .oneshot(
++            Request::builder()
++                .method(Method::GET)
++                .uri("/api/v1/x-honk/core/update")
++                .header("Host", "127.0.0.1:9527")
++                .header("Authorization", "Bearer secret-token")
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(unrefreshed.status(), StatusCode::OK);
++    let body: Value = serde_json::from_slice(
++        &axum::body::to_bytes(unrefreshed.into_body(), 16384)
++            .await
++            .unwrap(),
++    )
++    .unwrap();
++    assert_eq!(body["current_version"], crate::VERSION);
++    assert_eq!(body["can_apply"], true);
++    assert_eq!(body["latest_version"], Value::Null);
++    assert_eq!(body["has_update"], false);
++
++    let refreshed = app
++        .clone()
++        .oneshot(
++            Request::builder()
++                .method(Method::GET)
++                .uri("/api/v1/x-honk/core/update?refresh=1")
++                .header("Host", "127.0.0.1:9527")
++                .header("Authorization", "Bearer secret-token")
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(refreshed.status(), StatusCode::OK);
++    let body: Value = serde_json::from_slice(
++        &axum::body::to_bytes(refreshed.into_body(), 16384)
++            .await
++            .unwrap(),
++    )
++    .unwrap();
++    assert_eq!(body["latest_version"], "v99.0.0");
++    assert_eq!(body["has_update"], true);
++    assert_eq!(body["source"], "github_api");
++    assert_eq!(body["asset_sha256"], digest);
++
++    server.abort();
++}
++
++#[tokio::test]
++async fn apply_falls_back_to_web_redirect_verifies_sha256_and_replaces_binary() {
++    let new_binary = minimal_valid_arm64_elf(b"new-v99-payload");
++    let digest = sha256_hex(&new_binary);
++    let sums = format!("{digest}  honk-android-arm64\n");
++    let (addr, server) = spawn_mock_http_server(move |path| match path {
++        "/api/latest" => (403, vec![], b"rate limit exceeded".to_vec()),
++        "/web/latest" => (
++            302,
++            vec![(
++                "Location".into(),
++                "/Wcoom/honk-android/releases/tag/v99.1.0".into(),
++            )],
++            vec![],
++        ),
++        "/download/v99.1.0/SHA256SUMS.txt" => (200, vec![], sums.as_bytes().to_vec()),
++        "/download/v99.1.0/honk-android-arm64" => (
++            302,
++            vec![("Location".into(), "/cdn/honk-v99.bin".into())],
++            vec![],
++        ),
++        "/cdn/honk-v99.bin" => (200, vec![], new_binary.clone()),
++        _ => (404, vec![], b"not found".to_vec()),
++    })
++    .await;
++
++    let target_dir = tempfile::tempdir().unwrap();
++    let target_bin = target_dir.path().join("honk");
++    std::fs::write(&target_bin, b"old-honk").unwrap();
++
++    let (_control, state, _data_dir) = test_state_with_update_config(
++        CoreUpdateConfig {
++            api_latest_url: format!("http://{addr}/api/latest"),
++            web_latest_url: format!("http://{addr}/web/latest"),
++            download_base_url: format!("http://{addr}/download"),
++            expected_elf_machine: Some(EM_AARCH64),
++            verify_exec: false,
++            skip_restart: true,
++            target_path_override: Some(target_bin.clone()),
++            ..CoreUpdateConfig::default()
++        },
++        "",
++    )
++    .await;
++
++    let app = crate::native_api::router(Arc::clone(&state));
++    let response = app
++        .oneshot(
++            Request::builder()
++                .method(Method::POST)
++                .uri("/api/v1/x-honk/core/update")
++                .header("Host", "127.0.0.1:9527")
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::OK);
++    let body: Value = serde_json::from_slice(
++        &axum::body::to_bytes(response.into_body(), 16384)
++            .await
++            .unwrap(),
++    )
++    .unwrap();
++    assert_eq!(body["status"], "updated");
++    assert_eq!(body["installed_version"], "v99.1.0");
++    assert_eq!(body["sha256"], digest);
++    assert_eq!(
++        sha256_hex(&std::fs::read(&target_bin).unwrap()),
++        digest
++    );
++
++    server.abort();
++}
++
++#[tokio::test]
++async fn apply_rejects_checksum_mismatch_without_touching_binary() {
++    let new_binary = minimal_valid_arm64_elf(b"corrupted-payload");
++    let wrong_digest = "0".repeat(64);
++    let sums = format!("{wrong_digest}  honk-android-arm64\n");
++    let (addr, server) = spawn_mock_http_server(move |path| match path {
++        "/api/latest" => (403, vec![], b"rate limit".to_vec()),
++        "/web/latest" => (
++            302,
++            vec![(
++                "Location".into(),
++                "/Wcoom/honk-android/releases/tag/v99.2.0".into(),
++            )],
++            vec![],
++        ),
++        "/download/v99.2.0/SHA256SUMS.txt" => (200, vec![], sums.as_bytes().to_vec()),
++        "/download/v99.2.0/honk-android-arm64" => (200, vec![], new_binary.clone()),
++        _ => (404, vec![], vec![]),
++    })
++    .await;
++
++    let target_dir = tempfile::tempdir().unwrap();
++    let target_bin = target_dir.path().join("honk");
++    std::fs::write(&target_bin, b"intact-original").unwrap();
++
++    let (_control, state, _data_dir) = test_state_with_update_config(
++        CoreUpdateConfig {
++            api_latest_url: format!("http://{addr}/api/latest"),
++            web_latest_url: format!("http://{addr}/web/latest"),
++            download_base_url: format!("http://{addr}/download"),
++            expected_elf_machine: Some(EM_AARCH64),
++            verify_exec: false,
++            skip_restart: true,
++            target_path_override: Some(target_bin.clone()),
++            ..CoreUpdateConfig::default()
++        },
++        "",
++    )
++    .await;
++
++    let app = crate::native_api::router(Arc::clone(&state));
++    let response = app
++        .oneshot(
++            Request::builder()
++                .method(Method::POST)
++                .uri("/api/v1/x-honk/core/update")
++                .header("Host", "127.0.0.1:9527")
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
++    let body: Value = serde_json::from_slice(
++        &axum::body::to_bytes(response.into_body(), 16384)
++            .await
++            .unwrap(),
++    )
++    .unwrap();
++    assert_eq!(body["error"]["details"]["stage"], "checksum_mismatch");
++    assert_eq!(std::fs::read(&target_bin).unwrap(), b"intact-original");
++
++    server.abort();
++}
 diff --git a/crates/honk-core/src/native_api/dns/cache.rs b/crates/honk-core/src/native_api/dns/cache.rs
 index 731fcce..1b4ee79 100644
 --- a/crates/honk-core/src/native_api/dns/cache.rs
@@ -6635,40 +6722,6 @@ index db70404..810925d 100644
          .route(
              "/api/v1/datapath",
              resource(
-diff --git a/crates/honk-core/src/native_api/offline/tests.rs b/crates/honk-core/src/native_api/offline/tests.rs
-index 04f2a4d..3cf904f 100644
---- a/crates/honk-core/src/native_api/offline/tests.rs
-+++ b/crates/honk-core/src/native_api/offline/tests.rs
-@@ -1077,3 +1077,29 @@ fn implicit_quic_ech_checks_files_and_only_authorizes_used_paths() {
-         );
-     }
- }
-+
-+#[test]
-+fn offline_admission_deduplicates_identical_nodes_across_subscriptions() {
-+    let temp = tempfile::tempdir().unwrap();
-+    let loaded = fixture(
-+        temp.path(),
-+        "subscription {\n  a: 'https://sub-a.example/nodes'\n  b: 'https://sub-b.example/nodes'\n}",
-+    );
-+    let data_dir = Path::new(&loaded.config.global.data_dir);
-+    let shared_link = "socks5://127.0.0.1:1080#shared";
-+    cache_body(data_dir, &loaded.config.subscriptions[0], shared_link);
-+    cache_body(data_dir, &loaded.config.subscriptions[1], shared_link);
-+
-+    let admitted = admit(loaded.clone(), &loaded.config).unwrap();
-+    let matches: Vec<_> = admitted
-+        .config
-+        .nodes
-+        .iter()
-+        .filter(|node| node.name == "shared")
-+        .collect();
-+    assert_eq!(matches.len(), 1);
-+    assert_eq!(
-+        matches[0].subscription_id,
-+        Some(loaded.config.subscriptions[0].id)
-+    );
-+}
 diff --git a/crates/honk-core/src/native_api/offline.rs b/crates/honk-core/src/native_api/offline.rs
 index fe7054e..fa3534b 100644
 --- a/crates/honk-core/src/native_api/offline.rs
@@ -6726,6 +6779,40 @@ index fe7054e..fa3534b 100644
  /// Reads `reader` to its end into one buffer of the `expected` length, so a
  /// large asset is neither grown in steps nor copied once more into an `Arc`.
  /// A file whose length changed after it was measured is read as it is now.
+diff --git a/crates/honk-core/src/native_api/offline/tests.rs b/crates/honk-core/src/native_api/offline/tests.rs
+index 04f2a4d..3cf904f 100644
+--- a/crates/honk-core/src/native_api/offline/tests.rs
++++ b/crates/honk-core/src/native_api/offline/tests.rs
+@@ -1077,3 +1077,29 @@ fn implicit_quic_ech_checks_files_and_only_authorizes_used_paths() {
+         );
+     }
+ }
++
++#[test]
++fn offline_admission_deduplicates_identical_nodes_across_subscriptions() {
++    let temp = tempfile::tempdir().unwrap();
++    let loaded = fixture(
++        temp.path(),
++        "subscription {\n  a: 'https://sub-a.example/nodes'\n  b: 'https://sub-b.example/nodes'\n}",
++    );
++    let data_dir = Path::new(&loaded.config.global.data_dir);
++    let shared_link = "socks5://127.0.0.1:1080#shared";
++    cache_body(data_dir, &loaded.config.subscriptions[0], shared_link);
++    cache_body(data_dir, &loaded.config.subscriptions[1], shared_link);
++
++    let admitted = admit(loaded.clone(), &loaded.config).unwrap();
++    let matches: Vec<_> = admitted
++        .config
++        .nodes
++        .iter()
++        .filter(|node| node.name == "shared")
++        .collect();
++    assert_eq!(matches.len(), 1);
++    assert_eq!(
++        matches[0].subscription_id,
++        Some(loaded.config.subscriptions[0].id)
++    );
++}
 diff --git a/crates/honk-core/src/native_api/server.rs b/crates/honk-core/src/native_api/server.rs
 index faebbe1..af1fe37 100644
 --- a/crates/honk-core/src/native_api/server.rs
@@ -6792,6 +6879,113 @@ index eda72de..032b362 100644
  
      fn refresh(&self, current: &mut Values, owner: &NativeObservation) {
          let [attached, flows, logs, dns_log] = {
+diff --git a/crates/honk-core/src/native_api/store/startup.rs b/crates/honk-core/src/native_api/store/startup.rs
+index 46c4c5b..7d5de29 100644
+--- a/crates/honk-core/src/native_api/store/startup.rs
++++ b/crates/honk-core/src/native_api/store/startup.rs
+@@ -162,6 +162,12 @@ pub(crate) fn import_tree(
+ 
+ /// Fresh parses generate identities and timestamps that are not declared source values.
+ pub(crate) fn stripped_config_matches(original: &Config, stripped: &mut Config) -> bool {
++    // A default `data_dir` is filled in from `--data-dir` after the tree is read,
++    // so the two sides are compared over what the sources actually declare.
++    stripped
++        .global
++        .data_dir
++        .clone_from(&original.global.data_dir);
+     stripped
+         .experimental
+         .native_api
+@@ -234,13 +240,12 @@ impl DatabaseStartup {
+         let store = Arc::new(DbStore::open(Arc::new(state), entry).map_err(store_error)?);
+         if let Some((head, _)) = store.cached_head() {
+             let loaded = store.load(&HashMap::new(), diagnostics)?;
+-            let config = crate::admit_operator_config(
++            let mut config = crate::admit_operator_config(
+                 loaded.config,
+                 loaded.sources[0].source.clone(),
+                 diagnostics,
+             )?;
+-            same_data_dir(&config, data_dir)?;
+-            no_clash_api(&config)?;
++            align_data_dir(&mut config, data_dir)?;
+             return Ok(Self {
+                 store,
+                 config,
+@@ -335,9 +340,9 @@ impl DatabaseStartup {
+             .load_revision(number, diagnostics)?
+             .ok_or(StoreError::Invalid)?;
+         let profile = AdmissionProfile::EmbeddedBareTun;
+-        let config =
++        let mut config =
+             profile.admit_operator(loaded.config, loaded.sources[0].source.clone(), diagnostics)?;
+-        same_data_dir(&config, data_dir)?;
++        align_data_dir(&mut config, data_dir)?;
+         no_clash_api(&config)?;
+         Self::check_embedded_sources(&config, &loaded.sources, data_dir, diagnostics)?;
+         Ok(Self {
+@@ -426,7 +431,7 @@ impl FreshImport {
+             )
+             .map(|loaded| (loaded.config, Some(update(loaded.sources)))),
+         };
+-        let (config, sources) = captured.with_context(|| {
++        let (mut config, sources) = captured.with_context(|| {
+             format!(
+                 "the configuration db is empty and {} cannot be imported",
+                 entry.display()
+@@ -438,10 +443,9 @@ impl FreshImport {
+         let native = &config.experimental.native_api;
+         ensure!(
+             (profile.in_process() || native.enabled) && profile.can_write(native),
+-            "--store db needs experimental.native_api with enabled, config_write and a credential"
++            "--store db needs experimental.native_api with enabled, config_write and authorization"
+         );
+-        no_clash_api(&config)?;
+-        same_data_dir(&config, data_dir)?;
++        align_data_dir(&mut config, data_dir)?;
+         let (loaded, forbidden) =
+             import_tree(entry, &config, &originals).map_err(|error| match error {
+                 ImportError::SecretCopy(path) => anyhow!(
+@@ -486,16 +490,29 @@ fn update(sources: Vec<SourceSnapshot>) -> SourceUpdate {
+     }
+ }
+ 
+-pub(crate) fn same_data_dir(config: &Config, data_dir: &Path) -> anyhow::Result<()> {
++/// Point the config at the directory the database lives in.
++///
++/// A config that leaves `global.data_dir` at its default has no opinion on where
++/// state goes, and `--data-dir` (or the engine's own fallback next to `-c`) is the
++/// only source. That is the same rule [`crate::run`] applies when picking the
++/// runtime directory; refusing here made `--store db` unusable on any host where
++/// the default is not the intended location, Android in particular.
++pub(crate) fn align_data_dir(config: &mut Config, data_dir: &Path) -> anyhow::Result<()> {
++    let declared = Path::new(&config.global.data_dir);
++    if declared == data_dir {
++        return Ok(());
++    }
+     ensure!(
+-        Path::new(&config.global.data_dir) == data_dir,
++        declared == Path::new(honk_config::paths::DEFAULT_DATA_DIR),
+         "global.data_dir {} differs from --data-dir {}",
+         config.global.data_dir,
+         data_dir.display()
+     );
++    config.global.data_dir = data_dir.display().to_string();
+     Ok(())
+ }
+ 
++#[allow(dead_code)]
+ pub(crate) fn no_clash_api(config: &Config) -> anyhow::Result<()> {
+     ensure!(
+         config.experimental.clash_api.external_controller.is_empty(),
+@@ -503,7 +520,6 @@ pub(crate) fn no_clash_api(config: &Config) -> anyhow::Result<()> {
+     );
+     Ok(())
+ }
+-
+ fn store_error(error: StoreError) -> anyhow::Error {
+     anyhow::Error::new(error).context("configuration db")
+ }
 diff --git a/crates/honk-core/src/native_api/store/startup/tests.rs b/crates/honk-core/src/native_api/store/startup/tests.rs
 index a02a7d7..ba05b0e 100644
 --- a/crates/honk-core/src/native_api/store/startup/tests.rs
@@ -6941,187 +7135,6 @@ index a02a7d7..ba05b0e 100644
              }
          }
      }
-diff --git a/crates/honk-core/src/native_api/store/startup.rs b/crates/honk-core/src/native_api/store/startup.rs
-index 46c4c5b..7d5de29 100644
---- a/crates/honk-core/src/native_api/store/startup.rs
-+++ b/crates/honk-core/src/native_api/store/startup.rs
-@@ -162,6 +162,12 @@ pub(crate) fn import_tree(
- 
- /// Fresh parses generate identities and timestamps that are not declared source values.
- pub(crate) fn stripped_config_matches(original: &Config, stripped: &mut Config) -> bool {
-+    // A default `data_dir` is filled in from `--data-dir` after the tree is read,
-+    // so the two sides are compared over what the sources actually declare.
-+    stripped
-+        .global
-+        .data_dir
-+        .clone_from(&original.global.data_dir);
-     stripped
-         .experimental
-         .native_api
-@@ -234,13 +240,12 @@ impl DatabaseStartup {
-         let store = Arc::new(DbStore::open(Arc::new(state), entry).map_err(store_error)?);
-         if let Some((head, _)) = store.cached_head() {
-             let loaded = store.load(&HashMap::new(), diagnostics)?;
--            let config = crate::admit_operator_config(
-+            let mut config = crate::admit_operator_config(
-                 loaded.config,
-                 loaded.sources[0].source.clone(),
-                 diagnostics,
-             )?;
--            same_data_dir(&config, data_dir)?;
--            no_clash_api(&config)?;
-+            align_data_dir(&mut config, data_dir)?;
-             return Ok(Self {
-                 store,
-                 config,
-@@ -335,9 +340,9 @@ impl DatabaseStartup {
-             .load_revision(number, diagnostics)?
-             .ok_or(StoreError::Invalid)?;
-         let profile = AdmissionProfile::EmbeddedBareTun;
--        let config =
-+        let mut config =
-             profile.admit_operator(loaded.config, loaded.sources[0].source.clone(), diagnostics)?;
--        same_data_dir(&config, data_dir)?;
-+        align_data_dir(&mut config, data_dir)?;
-         no_clash_api(&config)?;
-         Self::check_embedded_sources(&config, &loaded.sources, data_dir, diagnostics)?;
-         Ok(Self {
-@@ -426,7 +431,7 @@ impl FreshImport {
-             )
-             .map(|loaded| (loaded.config, Some(update(loaded.sources)))),
-         };
--        let (config, sources) = captured.with_context(|| {
-+        let (mut config, sources) = captured.with_context(|| {
-             format!(
-                 "the configuration db is empty and {} cannot be imported",
-                 entry.display()
-@@ -438,10 +443,9 @@ impl FreshImport {
-         let native = &config.experimental.native_api;
-         ensure!(
-             (profile.in_process() || native.enabled) && profile.can_write(native),
--            "--store db needs experimental.native_api with enabled, config_write and a credential"
-+            "--store db needs experimental.native_api with enabled, config_write and authorization"
-         );
--        no_clash_api(&config)?;
--        same_data_dir(&config, data_dir)?;
-+        align_data_dir(&mut config, data_dir)?;
-         let (loaded, forbidden) =
-             import_tree(entry, &config, &originals).map_err(|error| match error {
-                 ImportError::SecretCopy(path) => anyhow!(
-@@ -486,16 +490,29 @@ fn update(sources: Vec<SourceSnapshot>) -> SourceUpdate {
-     }
- }
- 
--pub(crate) fn same_data_dir(config: &Config, data_dir: &Path) -> anyhow::Result<()> {
-+/// Point the config at the directory the database lives in.
-+///
-+/// A config that leaves `global.data_dir` at its default has no opinion on where
-+/// state goes, and `--data-dir` (or the engine's own fallback next to `-c`) is the
-+/// only source. That is the same rule [`crate::run`] applies when picking the
-+/// runtime directory; refusing here made `--store db` unusable on any host where
-+/// the default is not the intended location, Android in particular.
-+pub(crate) fn align_data_dir(config: &mut Config, data_dir: &Path) -> anyhow::Result<()> {
-+    let declared = Path::new(&config.global.data_dir);
-+    if declared == data_dir {
-+        return Ok(());
-+    }
-     ensure!(
--        Path::new(&config.global.data_dir) == data_dir,
-+        declared == Path::new(honk_config::paths::DEFAULT_DATA_DIR),
-         "global.data_dir {} differs from --data-dir {}",
-         config.global.data_dir,
-         data_dir.display()
-     );
-+    config.global.data_dir = data_dir.display().to_string();
-     Ok(())
- }
- 
-+#[allow(dead_code)]
- pub(crate) fn no_clash_api(config: &Config) -> anyhow::Result<()> {
-     ensure!(
-         config.experimental.clash_api.external_controller.is_empty(),
-@@ -503,7 +520,6 @@ pub(crate) fn no_clash_api(config: &Config) -> anyhow::Result<()> {
-     );
-     Ok(())
- }
--
- fn store_error(error: StoreError) -> anyhow::Error {
-     anyhow::Error::new(error).context("configuration db")
- }
-diff --git a/crates/honk-core/src/native_api/telemetry/tests.rs b/crates/honk-core/src/native_api/telemetry/tests.rs
-index f5b8b8f..8bb4e4e 100644
---- a/crates/honk-core/src/native_api/telemetry/tests.rs
-+++ b/crates/honk-core/src/native_api/telemetry/tests.rs
-@@ -545,3 +545,69 @@ async fn ebpf_bytes_sum_memlock_of_own_bpf_fds_only() {
-     }
-     assert_eq!(ebpf_bytes(proc_self), None);
- }
-+
-+#[tokio::test]
-+async fn memory_falls_back_to_cgroup_v1_when_cgroup2_lacks_memory() {
-+    let fixture = tempfile::tempdir().unwrap();
-+    let proc_self = fixture.path().join("proc");
-+    let cg2_root = fixture.path().join("cg2");
-+    let memcg_root = fixture.path().join("memcg");
-+    let cgroup = memcg_root.join("honk");
-+    std::fs::create_dir(&proc_self).unwrap();
-+    std::fs::create_dir_all(&cg2_root).unwrap();
-+    std::fs::create_dir_all(&cgroup).unwrap();
-+    std::fs::write(proc_self.join("status"), "Name:\thonk\nVmRSS:\t8192 kB\n").unwrap();
-+    std::fs::write(proc_self.join("cgroup"), "2:memory:/honk\n0::/\n").unwrap();
-+    std::fs::write(
-+        proc_self.join("mountinfo"),
-+        format!(
-+            "1 0 0:1 / {} rw - cgroup2 none rw\n2 0 0:2 / {} rw,nosuid - cgroup cgroup rw,memory\n",
-+            cg2_root.display(),
-+            memcg_root.display()
-+        ),
-+    )
-+    .unwrap();
-+    std::fs::write(cgroup.join("memory.usage_in_bytes"), "12582912\n").unwrap();
-+    std::fs::write(cgroup.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
-+    std::fs::write(cgroup.join("memory.failcnt"), "1\n").unwrap();
-+    std::fs::write(
-+        cgroup.join("memory.oom_control"),
-+        "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n",
-+    )
-+    .unwrap();
-+    std::fs::write(
-+        cgroup.join("cgroup.procs"),
-+        format!("{}\n", std::process::id()),
-+    )
-+    .unwrap();
-+
-+    let reading = read_memory(&proc_self).await;
-+    let group = reading.cgroup.as_ref().expect("v1 memcg reading");
-+    assert_eq!(group.scope, "service");
-+    assert_eq!(group.current, Some(12582912));
-+    assert_eq!(group.limit, None);
-+    assert!(group.limit_readable);
-+    assert_eq!(group.events, [Some(1), Some(0), Some(2)]);
-+    assert_eq!(
-+        reading.metrics().collect::<Vec<_>>(),
-+        [
-+            "process.rss_bytes",
-+            "cgroup.current_bytes",
-+            "cgroup.limit_bytes",
-+            "cgroup.events.high",
-+            "cgroup.events.oom",
-+            "cgroup.events.oom_kill"
-+        ]
-+    );
-+
-+    // Numeric limit below threshold is exposed directly.
-+    std::fs::write(cgroup.join("memory.limit_in_bytes"), "268435456\n").unwrap();
-+    assert_eq!(
-+        read_memory(&proc_self).await.cgroup.unwrap().limit,
-+        Some(268435456)
-+    );
-+
-+    // Root memcg `/` is not treated as service memory.
-+    std::fs::write(proc_self.join("cgroup"), "2:memory:/\n0::/\n").unwrap();
-+    assert!(read_memory(&proc_self).await.cgroup.is_none());
-+}
 diff --git a/crates/honk-core/src/native_api/telemetry.rs b/crates/honk-core/src/native_api/telemetry.rs
 index 69f25f7..cb912a6 100644
 --- a/crates/honk-core/src/native_api/telemetry.rs
@@ -7379,6 +7392,80 @@ index 69f25f7..cb912a6 100644
  }
  
  #[cfg(test)]
+diff --git a/crates/honk-core/src/native_api/telemetry/tests.rs b/crates/honk-core/src/native_api/telemetry/tests.rs
+index f5b8b8f..8bb4e4e 100644
+--- a/crates/honk-core/src/native_api/telemetry/tests.rs
++++ b/crates/honk-core/src/native_api/telemetry/tests.rs
+@@ -545,3 +545,69 @@ async fn ebpf_bytes_sum_memlock_of_own_bpf_fds_only() {
+     }
+     assert_eq!(ebpf_bytes(proc_self), None);
+ }
++
++#[tokio::test]
++async fn memory_falls_back_to_cgroup_v1_when_cgroup2_lacks_memory() {
++    let fixture = tempfile::tempdir().unwrap();
++    let proc_self = fixture.path().join("proc");
++    let cg2_root = fixture.path().join("cg2");
++    let memcg_root = fixture.path().join("memcg");
++    let cgroup = memcg_root.join("honk");
++    std::fs::create_dir(&proc_self).unwrap();
++    std::fs::create_dir_all(&cg2_root).unwrap();
++    std::fs::create_dir_all(&cgroup).unwrap();
++    std::fs::write(proc_self.join("status"), "Name:\thonk\nVmRSS:\t8192 kB\n").unwrap();
++    std::fs::write(proc_self.join("cgroup"), "2:memory:/honk\n0::/\n").unwrap();
++    std::fs::write(
++        proc_self.join("mountinfo"),
++        format!(
++            "1 0 0:1 / {} rw - cgroup2 none rw\n2 0 0:2 / {} rw,nosuid - cgroup cgroup rw,memory\n",
++            cg2_root.display(),
++            memcg_root.display()
++        ),
++    )
++    .unwrap();
++    std::fs::write(cgroup.join("memory.usage_in_bytes"), "12582912\n").unwrap();
++    std::fs::write(cgroup.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
++    std::fs::write(cgroup.join("memory.failcnt"), "1\n").unwrap();
++    std::fs::write(
++        cgroup.join("memory.oom_control"),
++        "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n",
++    )
++    .unwrap();
++    std::fs::write(
++        cgroup.join("cgroup.procs"),
++        format!("{}\n", std::process::id()),
++    )
++    .unwrap();
++
++    let reading = read_memory(&proc_self).await;
++    let group = reading.cgroup.as_ref().expect("v1 memcg reading");
++    assert_eq!(group.scope, "service");
++    assert_eq!(group.current, Some(12582912));
++    assert_eq!(group.limit, None);
++    assert!(group.limit_readable);
++    assert_eq!(group.events, [Some(1), Some(0), Some(2)]);
++    assert_eq!(
++        reading.metrics().collect::<Vec<_>>(),
++        [
++            "process.rss_bytes",
++            "cgroup.current_bytes",
++            "cgroup.limit_bytes",
++            "cgroup.events.high",
++            "cgroup.events.oom",
++            "cgroup.events.oom_kill"
++        ]
++    );
++
++    // Numeric limit below threshold is exposed directly.
++    std::fs::write(cgroup.join("memory.limit_in_bytes"), "268435456\n").unwrap();
++    assert_eq!(
++        read_memory(&proc_self).await.cgroup.unwrap().limit,
++        Some(268435456)
++    );
++
++    // Root memcg `/` is not treated as service memory.
++    std::fs::write(proc_self.join("cgroup"), "2:memory:/\n0::/\n").unwrap();
++    assert!(read_memory(&proc_self).await.cgroup.is_none());
++}
 diff --git a/crates/honk-core/src/native_api/types.rs b/crates/honk-core/src/native_api/types.rs
 index 0b80ef5..4190869 100644
 --- a/crates/honk-core/src/native_api/types.rs
@@ -7399,107 +7486,6 @@ index 0b80ef5..4190869 100644
                  "node_share_link": {"available": true},
                  "provider_edit": {"available": config.can_manage()},
                  "runtime_usage": {"available": state.usage.is_some(), "retention_days": super::usage::RETENTION_DAYS},
-diff --git a/crates/honk-core/src/native_api.rs b/crates/honk-core/src/native_api.rs
-index 0c4c2db..bca26c7 100644
---- a/crates/honk-core/src/native_api.rs
-+++ b/crates/honk-core/src/native_api.rs
-@@ -6,6 +6,7 @@ pub(crate) mod catalog;
- pub(crate) mod config;
- mod config_write;
- mod connections;
-+mod core_update;
- mod datapath;
- pub(crate) mod dns;
- pub(crate) mod events;
-@@ -81,7 +82,7 @@ impl AdmissionProfile {
-     }
- 
-     fn credentialed(self, settings: &NativeApiConfig) -> bool {
--        self.in_process() || settings.credentialed()
-+        self.in_process() || settings.admin_authorized()
-     }
- 
-     fn can_write(self, settings: &NativeApiConfig) -> bool {
-@@ -114,6 +115,7 @@ pub struct NativeState {
-     pub(crate) auth: Option<Arc<auth::Auth>>,
-     /// Stored geodata sources and the update schedule; absent without a state db.
-     pub(crate) geodata: Option<Arc<geodata::Sources>>,
-+    pub(crate) core_update: Arc<core_update::CoreUpdateService>,
-     usage: Option<usage::Usage>,
-     subscription_db: Option<Arc<crate::state::StateDb>>,
-     ui: Option<ui::Ui>,
-@@ -156,6 +158,43 @@ impl NativeState {
-         listen: SocketAddr,
-         started_at: SystemTime,
-         started: Instant,
-+    ) -> anyhow::Result<Self> {
-+        Self::with_observation_and_updater(
-+            control,
-+            observation,
-+            listen,
-+            started_at,
-+            started,
-+            core_update::CoreUpdateService::default(),
-+        )
-+        .await
-+    }
-+
-+    #[cfg(test)]
-+    pub(crate) async fn with_core_update_for_test(
-+        control: &mut ControlPlane,
-+        listen: SocketAddr,
-+        core_update: core_update::CoreUpdateService,
-+    ) -> anyhow::Result<Self> {
-+        let observation = observation::NativeObservation::attach(control).await;
-+        Self::with_observation_and_updater(
-+            control,
-+            observation,
-+            listen,
-+            SystemTime::now(),
-+            Instant::now(),
-+            core_update,
-+        )
-+        .await
-+    }
-+
-+    async fn with_observation_and_updater(
-+        control: &mut ControlPlane,
-+        observation: Arc<observation::NativeObservation>,
-+        listen: SocketAddr,
-+        started_at: SystemTime,
-+        started: Instant,
-+        core_update: core_update::CoreUpdateService,
-     ) -> anyhow::Result<Self> {
-         let published = control.published();
-         let (settings, geodata_file, clash_secret, data_dir) = {
-@@ -260,6 +299,7 @@ impl NativeState {
-             security: security::Security::new(&settings, listen),
-             auth,
-             geodata,
-+            core_update: Arc::new(core_update),
-             subscription_db,
-             usage,
-             ui: ui::load(&settings.ui).await?,
-diff --git a/crates/honk-core/src/netlink/links.rs b/crates/honk-core/src/netlink/links.rs
-index daa3934..773ef9f 100644
---- a/crates/honk-core/src/netlink/links.rs
-+++ b/crates/honk-core/src/netlink/links.rs
-@@ -19,13 +19,13 @@ pub(crate) struct LinkSnapshot {
-     pub mac: Option<[u8; 6]>,
- }
- 
--fn invalid_data(message: &'static str) -> io::Error {
-+pub(super) fn invalid_data(message: &'static str) -> io::Error {
-     io::Error::new(io::ErrorKind::InvalidData, message)
- }
- 
- /// Walk `len/type/payload` attributes. Any attribute that overruns the buffer is
- /// `InvalidData`; fewer than four trailing bytes are alignment padding.
--fn for_each_attr(
-+pub(super) fn for_each_attr(
-     buf: &[u8],
-     mut visit: impl FnMut(u16, &[u8]) -> io::Result<()>,
- ) -> io::Result<()> {
 diff --git a/crates/honk-core/src/netlink.rs b/crates/honk-core/src/netlink.rs
 index 027acf6..541d505 100644
 --- a/crates/honk-core/src/netlink.rs
@@ -7865,6 +7851,56 @@ index 027acf6..541d505 100644
  }
  
  #[cfg(all(test, feature = "legacy-tc"))]
+diff --git a/crates/honk-core/src/netlink/links.rs b/crates/honk-core/src/netlink/links.rs
+index daa3934..773ef9f 100644
+--- a/crates/honk-core/src/netlink/links.rs
++++ b/crates/honk-core/src/netlink/links.rs
+@@ -19,13 +19,13 @@ pub(crate) struct LinkSnapshot {
+     pub mac: Option<[u8; 6]>,
+ }
+ 
+-fn invalid_data(message: &'static str) -> io::Error {
++pub(super) fn invalid_data(message: &'static str) -> io::Error {
+     io::Error::new(io::ErrorKind::InvalidData, message)
+ }
+ 
+ /// Walk `len/type/payload` attributes. Any attribute that overruns the buffer is
+ /// `InvalidData`; fewer than four trailing bytes are alignment padding.
+-fn for_each_attr(
++pub(super) fn for_each_attr(
+     buf: &[u8],
+     mut visit: impl FnMut(u16, &[u8]) -> io::Result<()>,
+ ) -> io::Result<()> {
+diff --git a/crates/honk-core/src/subscription.rs b/crates/honk-core/src/subscription.rs
+index 1d3a9a8..0f1bfd4 100644
+--- a/crates/honk-core/src/subscription.rs
++++ b/crates/honk-core/src/subscription.rs
+@@ -304,6 +304,25 @@ impl<'a> AdmissionOwner<'a> {
+                             "subscription node uses an unsupported proxy plugin; ignored",
+                         ),
+                     );
++                } else if node.uses_tls()
++                    && let Err(error) = honk_outbound::tls::validate_connector_config(&node)
++                {
++                    tracing::warn!(
++                        node = %node.name,
++                        error = %format_args!("{error:#}"),
++                        "Dropping subscription node with invalid TLS configuration"
++                    );
++                    self.emit_indexed(
++                        "invalid-tls-config",
++                        Severity::Warning,
++                        ordinal,
++                        line,
++                        path,
++                        (
++                            None,
++                            "subscription node has invalid TLS configuration; ignored",
++                        ),
++                    );
+                 } else if let Some(first) = self.seen.get(&node.id).copied() {
+                     if self.reserve() {
+                         let mut diagnostic = indexed_diagnostic(
 diff --git a/crates/honk-core/src/subscription/supervisor.rs b/crates/honk-core/src/subscription/supervisor.rs
 index f317c34..6920e9c 100644
 --- a/crates/honk-core/src/subscription/supervisor.rs
@@ -7922,36 +7958,6 @@ index f317c34..6920e9c 100644
                      if !self.observations.auto_update.load(Ordering::Acquire) { continue; }
                      let now = Instant::now();
                      let due: Vec<_> = self.providers.iter_mut().filter_map(|(id, provider)| {
-diff --git a/crates/honk-core/src/subscription.rs b/crates/honk-core/src/subscription.rs
-index 1d3a9a8..0f1bfd4 100644
---- a/crates/honk-core/src/subscription.rs
-+++ b/crates/honk-core/src/subscription.rs
-@@ -304,6 +304,25 @@ impl<'a> AdmissionOwner<'a> {
-                             "subscription node uses an unsupported proxy plugin; ignored",
-                         ),
-                     );
-+                } else if node.uses_tls()
-+                    && let Err(error) = honk_outbound::tls::validate_connector_config(&node)
-+                {
-+                    tracing::warn!(
-+                        node = %node.name,
-+                        error = %format_args!("{error:#}"),
-+                        "Dropping subscription node with invalid TLS configuration"
-+                    );
-+                    self.emit_indexed(
-+                        "invalid-tls-config",
-+                        Severity::Warning,
-+                        ordinal,
-+                        line,
-+                        path,
-+                        (
-+                            None,
-+                            "subscription node has invalid TLS configuration; ignored",
-+                        ),
-+                    );
-                 } else if let Some(first) = self.seen.get(&node.id).copied() {
-                     if self.reserve() {
-                         let mut diagnostic = indexed_diagnostic(
 diff --git a/crates/honk-core/tests/native_api_test/security.rs b/crates/honk-core/tests/native_api_test/security.rs
 index c9daced..d9b82dd 100644
 --- a/crates/honk-core/tests/native_api_test/security.rs
@@ -8038,6 +8044,19 @@ index e51e42f..ffcd584 100644
      pub fn stale(&self, k: &CacheKey, now: Instant, retention: Duration) -> Option<FlightAnswer> {
          let shard = self.shards[self.shard_index(k)].lock();
          let p = &shard.lru.peek(k)?.positive.as_ref()?.answer;
+diff --git a/crates/honk-dns/src/response.rs b/crates/honk-dns/src/response.rs
+index 020e9aa..9bbad14 100644
+--- a/crates/honk-dns/src/response.rs
++++ b/crates/honk-dns/src/response.rs
+@@ -269,7 +269,7 @@ fn visit_message(
+         let qclass = read_u16(response, name_end + 2)?;
+         if let Some((expected_name, expected_type, expected_class)) =
+             expected.as_mut().and_then(Iterator::next)
+-            && (&name[..length] != expected_name.as_wire()
++            && (!name[..length].eq_ignore_ascii_case(expected_name.as_wire())
+                 || qtype != expected_type.get()
+                 || qclass != expected_class.get())
+         {
 diff --git a/crates/honk-dns/src/response/tests.rs b/crates/honk-dns/src/response/tests.rs
 index 83bafb8..6126fc4 100644
 --- a/crates/honk-dns/src/response/tests.rs
@@ -8059,19 +8078,145 @@ index 83bafb8..6126fc4 100644
 +    assert_eq!(&rendered[0..2], &[0x43, 0x21]);
 +    assert_eq!(u16::from_be_bytes([rendered[6], rendered[7]]), 1);
 +}
-diff --git a/crates/honk-dns/src/response.rs b/crates/honk-dns/src/response.rs
-index 020e9aa..9bbad14 100644
---- a/crates/honk-dns/src/response.rs
-+++ b/crates/honk-dns/src/response.rs
-@@ -269,7 +269,7 @@ fn visit_message(
-         let qclass = read_u16(response, name_end + 2)?;
-         if let Some((expected_name, expected_type, expected_class)) =
-             expected.as_mut().and_then(Iterator::next)
--            && (&name[..length] != expected_name.as_wire()
-+            && (!name[..length].eq_ignore_ascii_case(expected_name.as_wire())
-                 || qtype != expected_type.get()
-                 || qclass != expected_class.get())
-         {
+diff --git a/crates/honk-ebpf-common/src/conn.rs b/crates/honk-ebpf-common/src/conn.rs
+index cea2b1f..ad3c889 100644
+--- a/crates/honk-ebpf-common/src/conn.rs
++++ b/crates/honk-ebpf-common/src/conn.rs
+@@ -343,6 +343,60 @@ pub struct ParseTransportCtx {
+     pub frag_id: u32, // IPv4 identification or IPv6 fragment identification, host order
+ }
+ 
++// [honk-android] 原地清零，必须躲开 LLVM 的 memset 内建。
++//
++// `zeroed()` / `write_bytes` / 逐字段字面量赋值，LLVM 都会合并成 memset，
++// 最终是"逐字节写"的循环。6.6 的 verifier 把循环计数器当精确标量，每走一圈
++// 就派生一个新状态（0→114 每次都不同），一个 memset 就能吃掉数十万条指令
++// 预算，直接撞上 BPF_COMPLEXITY_LIMIT_INSNS(1M)。
++//
++// 用逐字段 `write_volatile`：volatile 禁止 LLVM 合并/消除，生成常量偏移的
++// 定长 store 序列；且直接写进 &mut self，避免"构造临时值再整体移动"
++// 又被 LLVM 变成 memcpy。
++/// [honk-android] 按对齐字宽逐槽 `write_volatile` 原地清零，严禁触发 `memset` 循环：
++///  * 6.6 verifier 对 `aya_ebpf::memset` 的逐字节循环不合并状态，一次 `memset(72)`
++///    在多分支下会放大几十万条验证指令；
++///  * 也不在栈上构造结构体字面量（节省宝贵的 512B BPF 栈）。
++#[inline(always)]
++pub unsafe fn zero_in_place_volatile<T>(ptr: *mut T) {
++    let base = ptr as *mut u8;
++    let size = core::mem::size_of::<T>();
++    let align = core::mem::align_of::<T>();
++    let mut off = 0usize;
++    unsafe {
++        if align >= 8 {
++            while off + 8 <= size {
++                core::ptr::write_volatile(base.add(off) as *mut u64, 0);
++                off += 8;
++            }
++        }
++        if align >= 4 {
++            while off + 4 <= size {
++                core::ptr::write_volatile(base.add(off) as *mut u32, 0);
++                off += 4;
++            }
++        }
++        if align >= 2 {
++            while off + 2 <= size {
++                core::ptr::write_volatile(base.add(off) as *mut u16, 0);
++                off += 2;
++            }
++        }
++        while off < size {
++            core::ptr::write_volatile(base.add(off), 0);
++            off += 1;
++        }
++    }
++}
++
++impl ParseTransportCtx {
++    /// 把所有字段按 volatile 语义置零。语义等价于 `self = zeroed()`。
++    #[inline(always)]
++    pub fn zero_in_place(&mut self) {
++        unsafe { zero_in_place_volatile(self as *mut Self) };
++    }
++}
++
+ // Every field is counted, including explicit padding and the lock's u32 value.
+ const _: () = {
+     use aya_ebpf_bindings::bindings::bpf_spin_lock;
+diff --git a/crates/honk-ebpf-common/src/lib.rs b/crates/honk-ebpf-common/src/lib.rs
+index ce717f7..e752e7a 100644
+--- a/crates/honk-ebpf-common/src/lib.rs
++++ b/crates/honk-ebpf-common/src/lib.rs
+@@ -216,7 +216,10 @@ pub const fn extract_nfqueue_token(mark: u32) -> Option<u32> {
+ }
+ /// Socket mark bit used by the control plane to tell the eBPF datapath to
+ /// pass its own traffic through without re-routing it.
+-pub const DAE_BYPASS_MARK: u32 = 0x100;
++// [honk-android] Android netd policy routing requires low 16 bits of fwmark
++// to be 0x0 (rule 31000: fwmark 0x0/0xffff) unless a valid netId is set;
++// 0x100 falls through to rule 32000 (unreachable). Use bit 28 (0x1000_0000).
++pub const DAE_BYPASS_MARK: u32 = 0x1000_0000;
+ pub const MAX_OUTBOUNDS: u32 = 256;
+ 
+ // Rust struct with a memory layout identical to the C struct.
+@@ -459,6 +462,27 @@ impl RedirectTuple {
+         }
+     }
+ 
++    /// Write directional key fields in-place with volatile stores so eBPF
++    /// call sites avoid LLVM-emitted `memset` on `[u8; 3]` padding.
++    #[inline(always)]
++    pub unsafe fn write_from_tuples(dst: *mut Self, tuples: &crate::redirect_need::TuplesKey) {
++        unsafe {
++            let s = core::ptr::addr_of_mut!((*dst).src_ip) as *mut u64;
++            core::ptr::write_volatile(s, tuples.src_ip.u6_addr64[0]);
++            core::ptr::write_volatile(s.add(1), tuples.src_ip.u6_addr64[1]);
++            let d = core::ptr::addr_of_mut!((*dst).dst_ip) as *mut u64;
++            core::ptr::write_volatile(d, tuples.dst_ip.u6_addr64[0]);
++            core::ptr::write_volatile(d.add(1), tuples.dst_ip.u6_addr64[1]);
++            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).src_port), tuples.src_port);
++            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).dst_port), tuples.dst_port);
++            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).l4proto), tuples.l4proto);
++            let pad = core::ptr::addr_of_mut!((*dst).padding) as *mut u8;
++            core::ptr::write_volatile(pad, 0);
++            core::ptr::write_volatile(pad.add(1), 0);
++            core::ptr::write_volatile(pad.add(2), 0);
++        }
++    }
++
+     /// Build the opposite-direction key for a reply packet.
+     #[inline(always)]
+     pub const fn reverse(self) -> Self {
+@@ -778,7 +802,12 @@ mod udp_dns_route_tests {
+             mark & !CLASSIFIED_MARK,
+             mark & !NFQUEUE_PENDING_MARK,
+             mark & !TPROXY_MARK,
+-            mark | DAE_BYPASS_MARK,
++            // [honk-android] DNS_DIRECT_MARK_KIND (0x100) is forbidden on NFQUEUE
++            // carriers; Android's DAE_BYPASS_MARK (0x1000_0000) sits in a valid
++            // generation bit inside DNS_ROUTE_MARK_MASK, while bare DAE_BYPASS_MARK
++            // lacks NFQUEUE_SIGNATURE_MARK and must still be rejected.
++            mark | DNS_DIRECT_MARK_KIND,
++            DAE_BYPASS_MARK,
+             mark & !1,
+         ] {
+             assert_eq!(UdpDnsRoute::from_nfqueue_mark(invalid), None);
+diff --git a/crates/honk-ebpf-common/src/routing_policy.rs b/crates/honk-ebpf-common/src/routing_policy.rs
+index b629503..d44ae0c 100644
+--- a/crates/honk-ebpf-common/src/routing_policy.rs
++++ b/crates/honk-ebpf-common/src/routing_policy.rs
+@@ -545,7 +545,10 @@ unsafe fn read_name_byte(input: &[u8], offset: usize) -> u8 {
+ #[inline(always)]
+ unsafe fn write_name_byte(output: &mut [u8; ROUTING_PROCESS_MAX_LEN], offset: usize, byte: u8) {
+     // Linux 6.12 does not bound BPF_MOD results; check before deriving the pointer.
+-    let offset = unsafe { core::ptr::read_volatile(&offset) };
++    // Masking with 0x3f after volatile reload clears register `id` aliasing so the
++    // Linux 6.1 verifier does not propagate dead-branch bounds (`umin=48 > umax=45`)
++    // back onto `written` across consecutive UTF-8 replacement writes.
++    let offset = unsafe { core::ptr::read_volatile(&offset) } & 0x3f;
+     if offset < ROUTING_PROCESS_MAX_LEN {
+         unsafe { *output.as_mut_ptr().add(offset) = byte };
+     }
 diff --git a/crates/honk-ebpf/src/auxiliary.rs b/crates/honk-ebpf/src/auxiliary.rs
 index 61379e6..23a3856 100644
 --- a/crates/honk-ebpf/src/auxiliary.rs
@@ -8122,6 +8267,94 @@ index 61379e6..23a3856 100644
  
      redirect_entry.ifindex = unsafe { (*raw_skb(ctx)).ifindex };
      redirect_entry.from_wan = from_wan;
+diff --git a/crates/honk-ebpf/src/contrack.rs b/crates/honk-ebpf/src/contrack.rs
+index 8d7680c..062ddf1 100644
+--- a/crates/honk-ebpf/src/contrack.rs
++++ b/crates/honk-ebpf/src/contrack.rs
+@@ -15,7 +15,6 @@ use crate::{
+     },
+ };
+ use aya_ebpf_bindings::helpers::{bpf_ktime_get_ns, bpf_spin_lock, bpf_spin_unlock};
+-use core::mem;
+ use honk_ebpf_common::{
+     RoutingMeta, TASK_COMM_LEN,
+     conn::{
+@@ -75,7 +74,7 @@ impl ConntrackArgs {
+         mac: Option<&[u8; 6]>,
+         pname: Option<&[u8; TASK_COMM_LEN]>,
+     ) {
+-        *self = unsafe { mem::zeroed() };
++        unsafe { honk_ebpf_common::conn::zero_in_place_volatile(self as *mut Self) };
+         self.dscp = dscp;
+         self.pid = pid;
+ 
+@@ -186,7 +185,7 @@ pub fn build_routing_meta_with_offload(
+ /// preserving `l4proto`.  Zero-initialises `dst` first.
+ #[inline(always)]
+ pub fn copy_reversed_tuples(key: &TuplesKey, dst: &mut TuplesKey) {
+-    *dst = unsafe { core::mem::zeroed() };
++    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(dst as *mut TuplesKey) };
+     dst.dst_ip = key.src_ip;
+     dst.src_ip = key.dst_ip;
+     dst.dst_port = key.src_port;
+@@ -214,6 +213,32 @@ pub fn tuple_unavailable(key: &TuplesKey) -> bool {
+     available_tuple_lifecycle(key, None).is_err()
+ }
+ 
++/// [honk-android] WAN-egress non-TCP availability check: preserves fail-closed
++/// refusal for retiring, Preparing, Aborted, and expired proxy tuples, while
++/// letting expired native-direct offload entries fall through to UDP routing so
++/// long-lived `direct(must)` QUIC/UDP sockets are not blackholed for up to 60s
++/// while waiting for janitor cleanup.
++#[inline(always)]
++pub fn wan_egress_non_tcp_unavailable(key: &TuplesKey) -> bool {
++    if tuple_retiring(key) {
++        return true;
++    }
++    let Some(state) = crate::flow::conn_lifecycle(key) else {
++        return false;
++    };
++    let now = unsafe { bpf_ktime_get_ns() };
++    let expired = state.state == UdpDecisionState::Aborted as u8
++        || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS;
++    if expired {
++        send_flow_expired(key, state.incarnation);
++        if state.is_native_direct && state.state == UdpDecisionState::None as u8 {
++            return false;
++        }
++        return true;
++    }
++    key.l4proto == crate::transport::IPPROTO_UDP && state.state == UdpDecisionState::Preparing as u8
++}
++
+ #[inline(always)]
+ pub(crate) fn available_tuple_lifecycle(
+     key: &TuplesKey,
+@@ -252,7 +277,23 @@ fn conntrack_output() -> Option<*mut ConnState> {
+     // Keep array keys on stack, away from overridable zero-valued globals.
+     let mut zero = 0u32;
+     unsafe { core::ptr::write_volatile(&mut zero, 0) };
+-    CONNTRACK_SNAPSHOT_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })
++    CONNTRACK_SNAPSHOT_MAP
++        .get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })
++        .map(|slot| unsafe { &raw mut (*slot).value })
++}
++
++/// [honk-android] 把 `conntrack_output()` 的指针视作一个完整的
++/// `FlowMapValue<ConnState>`（lock 置 0），供 map insert 直接使用。
++#[inline(always)]
++pub(crate) fn conntrack_output_flow_value(
++    output: *mut ConnState,
++) -> *const honk_ebpf_common::conn::FlowMapValue<ConnState> {
++    unsafe {
++        let slot = (output as *mut u8).sub(8) as *mut crate::maps::ConnSnapshotSlot;
++        (*slot).lock_val = 0;
++        (*slot).padding = 0;
++        slot as *const honk_ebpf_common::conn::FlowMapValue<ConnState>
++    }
+ }
+ 
+ #[inline(always)]
 diff --git a/crates/honk-ebpf/src/contrack/tcp.rs b/crates/honk-ebpf/src/contrack/tcp.rs
 index 53a5f76..25e93a4 100644
 --- a/crates/honk-ebpf/src/contrack/tcp.rs
@@ -8312,94 +8545,6 @@ index 8ce1cf8..3643847 100644
          Ok(Some(_)) => true,
          Ok(None) => {
              if learn {
-diff --git a/crates/honk-ebpf/src/contrack.rs b/crates/honk-ebpf/src/contrack.rs
-index 8d7680c..062ddf1 100644
---- a/crates/honk-ebpf/src/contrack.rs
-+++ b/crates/honk-ebpf/src/contrack.rs
-@@ -15,7 +15,6 @@ use crate::{
-     },
- };
- use aya_ebpf_bindings::helpers::{bpf_ktime_get_ns, bpf_spin_lock, bpf_spin_unlock};
--use core::mem;
- use honk_ebpf_common::{
-     RoutingMeta, TASK_COMM_LEN,
-     conn::{
-@@ -75,7 +74,7 @@ impl ConntrackArgs {
-         mac: Option<&[u8; 6]>,
-         pname: Option<&[u8; TASK_COMM_LEN]>,
-     ) {
--        *self = unsafe { mem::zeroed() };
-+        unsafe { honk_ebpf_common::conn::zero_in_place_volatile(self as *mut Self) };
-         self.dscp = dscp;
-         self.pid = pid;
- 
-@@ -186,7 +185,7 @@ pub fn build_routing_meta_with_offload(
- /// preserving `l4proto`.  Zero-initialises `dst` first.
- #[inline(always)]
- pub fn copy_reversed_tuples(key: &TuplesKey, dst: &mut TuplesKey) {
--    *dst = unsafe { core::mem::zeroed() };
-+    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(dst as *mut TuplesKey) };
-     dst.dst_ip = key.src_ip;
-     dst.src_ip = key.dst_ip;
-     dst.dst_port = key.src_port;
-@@ -214,6 +213,32 @@ pub fn tuple_unavailable(key: &TuplesKey) -> bool {
-     available_tuple_lifecycle(key, None).is_err()
- }
- 
-+/// [honk-android] WAN-egress non-TCP availability check: preserves fail-closed
-+/// refusal for retiring, Preparing, Aborted, and expired proxy tuples, while
-+/// letting expired native-direct offload entries fall through to UDP routing so
-+/// long-lived `direct(must)` QUIC/UDP sockets are not blackholed for up to 60s
-+/// while waiting for janitor cleanup.
-+#[inline(always)]
-+pub fn wan_egress_non_tcp_unavailable(key: &TuplesKey) -> bool {
-+    if tuple_retiring(key) {
-+        return true;
-+    }
-+    let Some(state) = crate::flow::conn_lifecycle(key) else {
-+        return false;
-+    };
-+    let now = unsafe { bpf_ktime_get_ns() };
-+    let expired = state.state == UdpDecisionState::Aborted as u8
-+        || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS;
-+    if expired {
-+        send_flow_expired(key, state.incarnation);
-+        if state.is_native_direct && state.state == UdpDecisionState::None as u8 {
-+            return false;
-+        }
-+        return true;
-+    }
-+    key.l4proto == crate::transport::IPPROTO_UDP && state.state == UdpDecisionState::Preparing as u8
-+}
-+
- #[inline(always)]
- pub(crate) fn available_tuple_lifecycle(
-     key: &TuplesKey,
-@@ -252,7 +277,23 @@ fn conntrack_output() -> Option<*mut ConnState> {
-     // Keep array keys on stack, away from overridable zero-valued globals.
-     let mut zero = 0u32;
-     unsafe { core::ptr::write_volatile(&mut zero, 0) };
--    CONNTRACK_SNAPSHOT_MAP.get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })
-+    CONNTRACK_SNAPSHOT_MAP
-+        .get_ptr_mut(unsafe { core::ptr::read_volatile(&zero) })
-+        .map(|slot| unsafe { &raw mut (*slot).value })
-+}
-+
-+/// [honk-android] 把 `conntrack_output()` 的指针视作一个完整的
-+/// `FlowMapValue<ConnState>`（lock 置 0），供 map insert 直接使用。
-+#[inline(always)]
-+pub(crate) fn conntrack_output_flow_value(
-+    output: *mut ConnState,
-+) -> *const honk_ebpf_common::conn::FlowMapValue<ConnState> {
-+    unsafe {
-+        let slot = (output as *mut u8).sub(8) as *mut crate::maps::ConnSnapshotSlot;
-+        (*slot).lock_val = 0;
-+        (*slot).padding = 0;
-+        slot as *const honk_ebpf_common::conn::FlowMapValue<ConnState>
-+    }
- }
- 
- #[inline(always)]
 diff --git a/crates/honk-ebpf/src/egress.rs b/crates/honk-ebpf/src/egress.rs
 index fcd9b3d..31bb2bd 100644
 --- a/crates/honk-ebpf/src/egress.rs
@@ -10540,145 +10685,6 @@ index f3f8510..61fb9c7 100644
      out.l4proto = tctx.l4proto;
      out.listener_l4proto = tctx.listener_l4proto;
      out.is_fragmented = tctx.is_fragmented;
-diff --git a/crates/honk-ebpf-common/src/conn.rs b/crates/honk-ebpf-common/src/conn.rs
-index cea2b1f..ad3c889 100644
---- a/crates/honk-ebpf-common/src/conn.rs
-+++ b/crates/honk-ebpf-common/src/conn.rs
-@@ -343,6 +343,60 @@ pub struct ParseTransportCtx {
-     pub frag_id: u32, // IPv4 identification or IPv6 fragment identification, host order
- }
- 
-+// [honk-android] 原地清零，必须躲开 LLVM 的 memset 内建。
-+//
-+// `zeroed()` / `write_bytes` / 逐字段字面量赋值，LLVM 都会合并成 memset，
-+// 最终是"逐字节写"的循环。6.6 的 verifier 把循环计数器当精确标量，每走一圈
-+// 就派生一个新状态（0→114 每次都不同），一个 memset 就能吃掉数十万条指令
-+// 预算，直接撞上 BPF_COMPLEXITY_LIMIT_INSNS(1M)。
-+//
-+// 用逐字段 `write_volatile`：volatile 禁止 LLVM 合并/消除，生成常量偏移的
-+// 定长 store 序列；且直接写进 &mut self，避免"构造临时值再整体移动"
-+// 又被 LLVM 变成 memcpy。
-+/// [honk-android] 按对齐字宽逐槽 `write_volatile` 原地清零，严禁触发 `memset` 循环：
-+///  * 6.6 verifier 对 `aya_ebpf::memset` 的逐字节循环不合并状态，一次 `memset(72)`
-+///    在多分支下会放大几十万条验证指令；
-+///  * 也不在栈上构造结构体字面量（节省宝贵的 512B BPF 栈）。
-+#[inline(always)]
-+pub unsafe fn zero_in_place_volatile<T>(ptr: *mut T) {
-+    let base = ptr as *mut u8;
-+    let size = core::mem::size_of::<T>();
-+    let align = core::mem::align_of::<T>();
-+    let mut off = 0usize;
-+    unsafe {
-+        if align >= 8 {
-+            while off + 8 <= size {
-+                core::ptr::write_volatile(base.add(off) as *mut u64, 0);
-+                off += 8;
-+            }
-+        }
-+        if align >= 4 {
-+            while off + 4 <= size {
-+                core::ptr::write_volatile(base.add(off) as *mut u32, 0);
-+                off += 4;
-+            }
-+        }
-+        if align >= 2 {
-+            while off + 2 <= size {
-+                core::ptr::write_volatile(base.add(off) as *mut u16, 0);
-+                off += 2;
-+            }
-+        }
-+        while off < size {
-+            core::ptr::write_volatile(base.add(off), 0);
-+            off += 1;
-+        }
-+    }
-+}
-+
-+impl ParseTransportCtx {
-+    /// 把所有字段按 volatile 语义置零。语义等价于 `self = zeroed()`。
-+    #[inline(always)]
-+    pub fn zero_in_place(&mut self) {
-+        unsafe { zero_in_place_volatile(self as *mut Self) };
-+    }
-+}
-+
- // Every field is counted, including explicit padding and the lock's u32 value.
- const _: () = {
-     use aya_ebpf_bindings::bindings::bpf_spin_lock;
-diff --git a/crates/honk-ebpf-common/src/lib.rs b/crates/honk-ebpf-common/src/lib.rs
-index ce717f7..e752e7a 100644
---- a/crates/honk-ebpf-common/src/lib.rs
-+++ b/crates/honk-ebpf-common/src/lib.rs
-@@ -216,7 +216,10 @@ pub const fn extract_nfqueue_token(mark: u32) -> Option<u32> {
- }
- /// Socket mark bit used by the control plane to tell the eBPF datapath to
- /// pass its own traffic through without re-routing it.
--pub const DAE_BYPASS_MARK: u32 = 0x100;
-+// [honk-android] Android netd policy routing requires low 16 bits of fwmark
-+// to be 0x0 (rule 31000: fwmark 0x0/0xffff) unless a valid netId is set;
-+// 0x100 falls through to rule 32000 (unreachable). Use bit 28 (0x1000_0000).
-+pub const DAE_BYPASS_MARK: u32 = 0x1000_0000;
- pub const MAX_OUTBOUNDS: u32 = 256;
- 
- // Rust struct with a memory layout identical to the C struct.
-@@ -459,6 +462,27 @@ impl RedirectTuple {
-         }
-     }
- 
-+    /// Write directional key fields in-place with volatile stores so eBPF
-+    /// call sites avoid LLVM-emitted `memset` on `[u8; 3]` padding.
-+    #[inline(always)]
-+    pub unsafe fn write_from_tuples(dst: *mut Self, tuples: &crate::redirect_need::TuplesKey) {
-+        unsafe {
-+            let s = core::ptr::addr_of_mut!((*dst).src_ip) as *mut u64;
-+            core::ptr::write_volatile(s, tuples.src_ip.u6_addr64[0]);
-+            core::ptr::write_volatile(s.add(1), tuples.src_ip.u6_addr64[1]);
-+            let d = core::ptr::addr_of_mut!((*dst).dst_ip) as *mut u64;
-+            core::ptr::write_volatile(d, tuples.dst_ip.u6_addr64[0]);
-+            core::ptr::write_volatile(d.add(1), tuples.dst_ip.u6_addr64[1]);
-+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).src_port), tuples.src_port);
-+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).dst_port), tuples.dst_port);
-+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).l4proto), tuples.l4proto);
-+            let pad = core::ptr::addr_of_mut!((*dst).padding) as *mut u8;
-+            core::ptr::write_volatile(pad, 0);
-+            core::ptr::write_volatile(pad.add(1), 0);
-+            core::ptr::write_volatile(pad.add(2), 0);
-+        }
-+    }
-+
-     /// Build the opposite-direction key for a reply packet.
-     #[inline(always)]
-     pub const fn reverse(self) -> Self {
-@@ -778,7 +802,12 @@ mod udp_dns_route_tests {
-             mark & !CLASSIFIED_MARK,
-             mark & !NFQUEUE_PENDING_MARK,
-             mark & !TPROXY_MARK,
--            mark | DAE_BYPASS_MARK,
-+            // [honk-android] DNS_DIRECT_MARK_KIND (0x100) is forbidden on NFQUEUE
-+            // carriers; Android's DAE_BYPASS_MARK (0x1000_0000) sits in a valid
-+            // generation bit inside DNS_ROUTE_MARK_MASK, while bare DAE_BYPASS_MARK
-+            // lacks NFQUEUE_SIGNATURE_MARK and must still be rejected.
-+            mark | DNS_DIRECT_MARK_KIND,
-+            DAE_BYPASS_MARK,
-             mark & !1,
-         ] {
-             assert_eq!(UdpDnsRoute::from_nfqueue_mark(invalid), None);
-diff --git a/crates/honk-ebpf-common/src/routing_policy.rs b/crates/honk-ebpf-common/src/routing_policy.rs
-index b629503..d44ae0c 100644
---- a/crates/honk-ebpf-common/src/routing_policy.rs
-+++ b/crates/honk-ebpf-common/src/routing_policy.rs
-@@ -545,7 +545,10 @@ unsafe fn read_name_byte(input: &[u8], offset: usize) -> u8 {
- #[inline(always)]
- unsafe fn write_name_byte(output: &mut [u8; ROUTING_PROCESS_MAX_LEN], offset: usize, byte: u8) {
-     // Linux 6.12 does not bound BPF_MOD results; check before deriving the pointer.
--    let offset = unsafe { core::ptr::read_volatile(&offset) };
-+    // Masking with 0x3f after volatile reload clears register `id` aliasing so the
-+    // Linux 6.1 verifier does not propagate dead-branch bounds (`umin=48 > umax=45`)
-+    // back onto `written` across consecutive UTF-8 replacement writes.
-+    let offset = unsafe { core::ptr::read_volatile(&offset) } & 0x3f;
-     if offset < ROUTING_PROCESS_MAX_LEN {
-         unsafe { *output.as_mut_ptr().add(offset) = byte };
-     }
 diff --git a/crates/honk-outbound/src/alive/runner.rs b/crates/honk-outbound/src/alive/runner.rs
 index 0dffce3..8f0c4ce 100644
 --- a/crates/honk-outbound/src/alive/runner.rs
@@ -10699,76 +10705,6 @@ index 0dffce3..8f0c4ce 100644
              let mut recovery_ticker = tokio::time::interval_at(
                  tokio::time::Instant::now() + recovery_interval,
                  recovery_interval,
-diff --git a/crates/honk-outbound/src/bootstrap/tests.rs b/crates/honk-outbound/src/bootstrap/tests.rs
-index 4458b13..694ca41 100644
---- a/crates/honk-outbound/src/bootstrap/tests.rs
-+++ b/crates/honk-outbound/src/bootstrap/tests.rs
-@@ -664,6 +664,26 @@ fn system_hosts_matches_aliases_and_address_families() {
-     assert!(hosts_addresses(hosts, "hidden").is_empty());
- }
- 
-+#[tokio::test]
-+async fn fallback_bootstrap_resolver_recovers_when_primary_fails() {
-+    if run_global_test_in_child(
-+        "bootstrap::tests::fallback_bootstrap_resolver_recovers_when_primary_fails",
-+    ) {
-+        return;
-+    }
-+    let good = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
-+    // Primary answers empty (NXDOMAIN-like / no records) immediately; fallback answers A.
-+    let primary = spawn_udp_stub(|query| vec![addr_response(query, &[])]).await;
-+    let fallback = spawn_udp_stub(move |query| vec![addr_response(query, &[good])]).await;
-+
-+    set_global(BootstrapResolver::parse(&format!("udp://{primary}")));
-+    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback}")));
-+    let ips = resolve("fallback.invalid").await.unwrap();
-+    set_global(None);
-+    set_global_fallback(None);
-+    assert_eq!(ips, vec![good]);
-+}
-+
- #[cfg(feature = "socket-protect")]
- #[tokio::test]
- async fn network_fallback_supplies_addresses_and_https_records() {
-@@ -713,3 +733,38 @@ async fn network_fallback_supplies_addresses_and_https_records() {
-         assert!(crate::util::socket_protection_refused(&error));
-     }
- }
-+#[tokio::test]
-+async fn fallback_resolver_runs_within_bounded_2s_deadline() {
-+    if run_global_test_in_child(
-+        "bootstrap::tests::fallback_resolver_runs_within_bounded_2s_deadline",
-+    ) {
-+        return;
-+    }
-+    let silent_primary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-+    let fallback_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-+    let fallback_addr = fallback_udp.local_addr().unwrap();
-+    let want: IpAddr = "203.0.113.77".parse().unwrap();
-+    tokio::spawn(async move {
-+        let mut buf = [0u8; 512];
-+        if let Ok((n, peer)) = fallback_udp.recv_from(&mut buf).await {
-+            let reply = addr_response(&buf[..n], &[want]);
-+            let _ = fallback_udp.send_to(&reply, peer).await;
-+        }
-+    });
-+
-+    let primary =
-+        BootstrapResolver::parse(&format!("udp://{}", silent_primary.local_addr().unwrap()));
-+    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback_addr}")));
-+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
-+    let res = resolve_records(
-+        primary,
-+        "fallback.test",
-+        DnsStrategy::Ipv4Only,
-+        Some(dl),
-+        || std::future::ready(Ok(())),
-+        &|| Ok(()),
-+    )
-+    .await
-+    .expect("fallback resolver must not be starved within a 2s deadline");
-+    assert_eq!(res.ips, vec![want]);
-+}
 diff --git a/crates/honk-outbound/src/bootstrap.rs b/crates/honk-outbound/src/bootstrap.rs
 index a6fd35a..a6a19f5 100644
 --- a/crates/honk-outbound/src/bootstrap.rs
@@ -10858,3 +10794,73 @@ index a6fd35a..a6a19f5 100644
              Ok(records) if !records.ips.is_empty() => return Ok(records),
              Err(e) if terminal(&e) || e.kind() == io::ErrorKind::InvalidInput => return Err(e),
              result => tracing::debug!(?result, host, "bootstrap resolver gave no usable answer"),
+diff --git a/crates/honk-outbound/src/bootstrap/tests.rs b/crates/honk-outbound/src/bootstrap/tests.rs
+index 4458b13..694ca41 100644
+--- a/crates/honk-outbound/src/bootstrap/tests.rs
++++ b/crates/honk-outbound/src/bootstrap/tests.rs
+@@ -664,6 +664,26 @@ fn system_hosts_matches_aliases_and_address_families() {
+     assert!(hosts_addresses(hosts, "hidden").is_empty());
+ }
+ 
++#[tokio::test]
++async fn fallback_bootstrap_resolver_recovers_when_primary_fails() {
++    if run_global_test_in_child(
++        "bootstrap::tests::fallback_bootstrap_resolver_recovers_when_primary_fails",
++    ) {
++        return;
++    }
++    let good = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
++    // Primary answers empty (NXDOMAIN-like / no records) immediately; fallback answers A.
++    let primary = spawn_udp_stub(|query| vec![addr_response(query, &[])]).await;
++    let fallback = spawn_udp_stub(move |query| vec![addr_response(query, &[good])]).await;
++
++    set_global(BootstrapResolver::parse(&format!("udp://{primary}")));
++    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback}")));
++    let ips = resolve("fallback.invalid").await.unwrap();
++    set_global(None);
++    set_global_fallback(None);
++    assert_eq!(ips, vec![good]);
++}
++
+ #[cfg(feature = "socket-protect")]
+ #[tokio::test]
+ async fn network_fallback_supplies_addresses_and_https_records() {
+@@ -713,3 +733,38 @@ async fn network_fallback_supplies_addresses_and_https_records() {
+         assert!(crate::util::socket_protection_refused(&error));
+     }
+ }
++#[tokio::test]
++async fn fallback_resolver_runs_within_bounded_2s_deadline() {
++    if run_global_test_in_child(
++        "bootstrap::tests::fallback_resolver_runs_within_bounded_2s_deadline",
++    ) {
++        return;
++    }
++    let silent_primary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let fallback_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let fallback_addr = fallback_udp.local_addr().unwrap();
++    let want: IpAddr = "203.0.113.77".parse().unwrap();
++    tokio::spawn(async move {
++        let mut buf = [0u8; 512];
++        if let Ok((n, peer)) = fallback_udp.recv_from(&mut buf).await {
++            let reply = addr_response(&buf[..n], &[want]);
++            let _ = fallback_udp.send_to(&reply, peer).await;
++        }
++    });
++
++    let primary =
++        BootstrapResolver::parse(&format!("udp://{}", silent_primary.local_addr().unwrap()));
++    set_global_fallback(BootstrapResolver::parse(&format!("udp://{fallback_addr}")));
++    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
++    let res = resolve_records(
++        primary,
++        "fallback.test",
++        DnsStrategy::Ipv4Only,
++        Some(dl),
++        || std::future::ready(Ok(())),
++        &|| Ok(()),
++    )
++    .await
++    .expect("fallback resolver must not be starved within a 2s deadline");
++    assert_eq!(res.ips, vec![want]);
++}
