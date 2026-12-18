@@ -681,6 +681,16 @@ fn bounded_display(value: &str, redacted: &mut bool, overflow: &mut bool) -> Opt
     Some(value[..end].to_owned())
 }
 
+pub(crate) fn sanitize_display(value: &str) -> Option<String> {
+    let mut redacted = false;
+    let mut overflow = false;
+    bounded_display(value, &mut redacted, &mut overflow)
+}
+
+pub(crate) fn sanitize_rule_id(value: &str) -> Option<String> {
+    safe_text(value).then(|| value.to_owned())
+}
+
 fn safe_text(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_TEXT

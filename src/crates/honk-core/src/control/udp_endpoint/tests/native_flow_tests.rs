@@ -1081,3 +1081,136 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
         server.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn native_udp_connections_keep_chain_and_rule_without_flow_recording() {
+    use crate::native_api::{NativeServer, NativeState};
+    use tokio::net::TcpListener;
+
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = upstream.local_addr().unwrap();
+    let client_addr = make_addr("127.0.0.1", 41234);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+
+    let mut config = honk_config::parser::parse_dae_config(
+        "routing { domain(suffix: dns.google) -> Google\n fallback: block }",
+    )
+    .unwrap();
+    config.global.dial_mode = "domain++".into();
+    config.global.nfqueue_enable = false;
+    config.global.connect_timeout_ms = 5_000;
+    config.experimental.native_api.enabled = true;
+    config.experimental.native_api.secret = "udp-auto-mode-test".into();
+    // Default RecorderMode::Auto with no /api/v1/flows demand -> flows.recording() == false.
+    config.experimental.native_api.record_flows = true;
+    config.ensure_builtin_nodes();
+    let direct = config
+        .nodes
+        .iter()
+        .find(|node| node.name == "direct")
+        .unwrap()
+        .id;
+    config.groups.push(honk_config::group::Group {
+        name: "Google".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![direct],
+        default: Some("direct".into()),
+        ..Default::default()
+    });
+    let router =
+        crate::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
+            .unwrap();
+    let mut control = crate::control::ControlPlane::new_with_dns(
+        config,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        router,
+        Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
+        crate::control::tests::support::test_dns_forwarder(),
+    )
+    .unwrap();
+    control.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
+        2,
+        Arc::new(crate::control::tests::support::UdpTestReplySocketFactory),
+    ));
+    let state = Arc::new(
+        NativeState::new(
+            &mut control,
+            api_addr,
+            std::time::SystemTime::now(),
+            Instant::now(),
+        )
+        .await
+        .unwrap(),
+    );
+    let handle = control.spawn_handle();
+    let native = handle.native.as_ref().unwrap();
+    assert!(
+        !native.flows.recording(),
+        "Auto mode must start idle without /api/v1/flows demand"
+    );
+    let instance_id = native.instance_id().to_owned();
+    let server = NativeServer::start(listener, state);
+    let hello = crate::control::quic::test_utils::build_client_hello(Some("dns.google"));
+    let packet = crate::control::quic::test_utils::protect_initial_packet(
+        b"dcid5678",
+        b"",
+        1,
+        0,
+        1,
+        &crate::control::quic::test_utils::wrap_crypto_frame(0, &hello),
+    );
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let lease = match handle.udp_pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
+        client_addr,
+        destination,
+        &packet,
+        permit,
+        &handle.stats,
+    ) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("expected new UDP initializer"),
+    };
+    tokio::time::timeout(Duration::from_secs(5), handle.serve_udp_connection(lease))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut received = vec![0; packet.len() + 1];
+    let (length, _) =
+        tokio::time::timeout(Duration::from_secs(1), upstream.recv_from(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(&received[..length], packet.as_slice());
+
+    let connections: serde_json::Value = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{api_addr}/api/v1/connections?detail=full"))
+        .bearer_auth("udp-auto-mode-test")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(connections["total_udp"], 1);
+    let row = &connections["udp"][0];
+    assert!(row["flow_id"].is_null());
+    assert_eq!(row["outbound"], "Google");
+    assert_eq!(row["domain"], "dns.google");
+    assert_eq!(row["domain_source"], "quic_sni");
+    // Direct leaf inside Google group -> empty chain with explicit "evaluation" provenance.
+    assert_eq!(row["chain"], serde_json::json!([]));
+    assert_eq!(row["chain_source"], "evaluation");
+    assert_eq!(row["rule_id"], format!("{instance_id}:0:rule:0"));
+    assert_eq!(row["rule_expression"], "domain(suffix: dns.google)");
+    assert_eq!(row["rule_source"], "recomputed");
+
+    assert!(handle.udp_pool.shutdown().await.joined);
+    server.shutdown().await;
+}

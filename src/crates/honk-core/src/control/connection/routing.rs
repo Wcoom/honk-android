@@ -526,6 +526,100 @@ impl ControlPlaneHandle {
         Ok(())
     }
 
+    /// Re-evaluates the userspace router for display/attribution after a kernel
+    /// handoff already chose `expected_outbound`. Consults the in-memory DNS
+    /// domain bitmap (matching eBPF `DOMAIN_IP_MAP`) first and falls back to the
+    /// sniffed domain; returns `None` when the recomputed outbound contradicts
+    /// the kernel decision so attribution never reports a mismatched rule.
+    pub(super) fn recompute_kernel_display_route(
+        &self,
+        published: &PublishedGeneration,
+        conn_info: &ConnectionInfo,
+        expected_outbound: &str,
+    ) -> Option<RoutingDecision> {
+        let bitmap = self.dns_controller.cached_domain_bitmap(
+            conn_info.dst_ip,
+            &published.router,
+            published.generation,
+        );
+        let mut decision =
+            RoutingDecision::from_router(&published.router, conn_info, bitmap.as_ref(), None);
+        if decision.outbound != expected_outbound
+            && bitmap.is_some()
+            && conn_info.domain.is_some()
+        {
+            decision = RoutingDecision::from_router(&published.router, conn_info, None, None);
+        }
+        (decision.outbound == expected_outbound).then_some(decision)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_native_attribution(
+        &self,
+        published: &PublishedGeneration,
+        catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+        observation: &super::observation::ConnectionObservation,
+        rule_traffic: Option<(u64, u32)>,
+        routed_outbound: &str,
+        conn_info: &ConnectionInfo,
+        selection_chain: &[String],
+        target: &crate::group::OwnedTarget,
+        domain_source: Option<crate::observe::vocab::DomainSource>,
+    ) -> Option<Box<crate::connection_tracker::NativeAttribution>> {
+        if !self.connection_tracker.native_enabled() {
+            return None;
+        }
+        let (chain, chain_source) =
+            super::observation::native_selection_chain(selection_chain, target, catalog);
+        let (rule_id, rule_expression, rule_source) =
+            if let Some(captured) = observation.captured_rule() {
+                captured
+            } else if let Some(instance) = self
+                .native
+                .as_deref()
+                .map(crate::observe::Observation::instance_id)
+            {
+                let resolved = if let Some((generation, index)) = rule_traffic {
+                    Some((generation, index))
+                } else {
+                    self.recompute_kernel_display_route(published, conn_info, routed_outbound)
+                        .map(|decision| (published.generation, decision.matched_rule_index))
+                };
+                if let Some((generation, index)) = resolved {
+                    let matched = published
+                        .router
+                        .compiled_routes()
+                        .get(index as usize)
+                        .map(|route| (index, route));
+                    let id = crate::observe::rules::rule_id(
+                        instance,
+                        generation,
+                        matched.map(|(rule_idx, _)| rule_idx),
+                    );
+                    let expression = matched
+                        .map(|(_, route)| route.expression())
+                        .unwrap_or_else(|| "fallback".to_owned());
+                    (
+                        crate::observe::flows::sanitize_rule_id(&id),
+                        crate::observe::flows::sanitize_display(&expression),
+                        crate::observe::vocab::RuleSource::Recomputed,
+                    )
+                } else {
+                    (None, None, crate::observe::vocab::RuleSource::Unknown)
+                }
+            } else {
+                (None, None, crate::observe::vocab::RuleSource::Unknown)
+            };
+        Some(Box::new(crate::connection_tracker::NativeAttribution {
+            chain,
+            chain_source,
+            rule_id,
+            rule_expression,
+            rule_source,
+            domain_source,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_routing(
         &self,
@@ -553,13 +647,29 @@ impl ControlPlaneHandle {
             handoff.outbound != OutboundIndex::ControlPlaneRouting as u8
                 && !reroute_by_sniffed_domain
         });
-        if let Some(handoff) = kernel_route
-            && !self.connection_tracker.needs_rule_details()
-        {
+        if let Some(ho) = kernel_route {
+            debug!(
+                outbound = ho.outbound,
+                mark = ho.mark,
+                must = ho.must,
+                dscp = ho.dscp,
+                decision_token = ho.decision_token,
+                "eBPF routing handoff"
+            );
+            let outbound = handoff_name(ho.outbound);
+            let matched_rule = self
+                .connection_tracker
+                .needs_rule_details()
+                .then(|| self.recompute_kernel_display_route(published, conn_info, &outbound))
+                .flatten()
+                .and_then(|display| display.matched_rule);
             let decision = RoutingDecision {
-                outbound: handoff_name(handoff.outbound),
-                must: handoff.must != 0,
-                mark: (handoff.mark != 0).then_some(handoff.mark),
+                outbound,
+                must: ho.must != 0,
+                mark: (ho.mark != 0).then_some(ho.mark),
+                // A repeat for Clash display is not the decision that forwarded these bytes.
+                matched_rule,
+                matched_rule_index: UNATTRIBUTED_RULE,
                 native_route: RouteTraceSlot::kernel(record_route),
                 ..Default::default()
             };
@@ -569,7 +679,7 @@ impl ControlPlaneHandle {
             dial_mode,
             conn_info.domain.as_deref(),
             domain_verified,
-        ) && kernel_route.is_none();
+        );
         let mut routing_conn_info = conn_info.clone();
         if !route_with_domain {
             routing_conn_info.domain = None;
@@ -581,7 +691,7 @@ impl ControlPlaneHandle {
             None,
             self.native
                 .as_deref()
-                .filter(|_| record_route && kernel_route.is_none())
+                .filter(|_| record_route)
                 .map(|n| (n, rule_generation)),
         );
         if let Some(ho) = handoff {
@@ -593,14 +703,6 @@ impl ControlPlaneHandle {
                 decision_token = ho.decision_token,
                 "eBPF routing handoff"
             );
-        }
-        if let Some(ho) = kernel_route {
-            // A repeat for Clash display is not the decision that forwarded these bytes.
-            decision.matched_rule_index = UNATTRIBUTED_RULE;
-            decision.outbound = handoff_name(ho.outbound);
-            decision.must = ho.must != 0;
-            decision.mark = (ho.mark != 0).then_some(ho.mark);
-            decision.native_route = RouteTraceSlot::kernel(record_route);
         }
         decision.reroute_by_sniffed_domain = reroute_by_sniffed_domain;
         (decision, rule_generation)
@@ -806,6 +908,178 @@ mod native_tests {
         assert_eq!(decision.outbound, "direct");
         assert!(decision.matched_rule.is_none());
         assert_eq!(decision.matched_rule_index, UNATTRIBUTED_RULE);
+        handle.connection_tracker.disable_native();
+    }
+
+    #[tokio::test]
+    async fn kernel_handoff_attribution_recomputes_dns_bitmap_and_rejects_mismatched_outbound() {
+        use crate::dns::projection::{ProjectionObservation, ProjectionSource};
+        use honk_config::group::Group;
+        use honk_outbound::alive::IpVersion;
+
+        let mut config = honk_config::parser::parse_dae_config(
+            "routing { domain(suffix: dns.google) -> Google\n fallback: direct }",
+        )
+        .unwrap();
+        let leaf = crate::control::tests::support::canonical_socks5("hk2", "127.0.0.1", 1080, None);
+        let leaf_id = leaf.id;
+        config.nodes.push(leaf.clone());
+        config.ensure_builtin_nodes();
+        config.groups.push(Group {
+            name: "Google".into(),
+            nodes: vec![leaf_id],
+            default: Some("hk2".into()),
+            ..Default::default()
+        });
+        let router = Router::from_config(&config.routing).unwrap();
+        let mut plane = ControlPlane::new_with_dns(
+            config.clone(),
+            Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+            router,
+            Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            crate::control::tests::support::test_dns_forwarder(),
+        )
+        .unwrap();
+        let native = crate::observe::test_support::observation(&config);
+        plane.attach_observation(Arc::clone(&native), None).await;
+        let handle = plane.spawn_handle();
+        let published = handle.published.load();
+        let catalog = published.catalog.as_deref().unwrap();
+        let google_ip: std::net::IpAddr = "8.8.4.4".parse().unwrap();
+        let snapshot = Arc::clone(
+            handle
+                .dns_controller
+                .runtime_provider()
+                .current()
+                .routing_projection(),
+        );
+        handle.dns_controller.routing_projection().submit(
+            snapshot,
+            ProjectionObservation::Positive {
+                domain: "dns.google",
+                family: IpVersion::V4,
+                ips: &[google_ip],
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
+                source: ProjectionSource::Fresh,
+            },
+        );
+
+        let handoff = HandoffResult::from(RoutingHandoffEntry {
+            result: RoutingResult {
+                outbound: OutboundIndex::UserBase as u8,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let target = crate::group::OwnedTarget::node(leaf);
+        let chain = vec!["Google".to_owned(), "hk2".to_owned()];
+        let observation = super::super::observation::ConnectionObservation::default();
+
+        // 1. Clash API display recomputation on kernel handoff uses DNS bitmap even when
+        // dial_mode is domain+ (no reroute) or domain is absent (ip mode / opaque UDP).
+        handle.connection_tracker.enable();
+        handle.connection_tracker.enable_native();
+        for domain in [Some("dns.google".to_owned()), None] {
+            let info = build_connection_info(
+                domain.clone(),
+                "8.8.4.4:443".parse().unwrap(),
+                "192.0.2.10:53000".parse().unwrap(),
+                "udp",
+                Some(&handoff),
+            );
+            let (decision, _) = handle.prepare_routing(
+                &published,
+                DialMode::DomainPlus,
+                &info,
+                false,
+                Some(&handoff),
+                Some("Google"),
+                false,
+            );
+            assert_eq!(decision.outbound, "Google");
+            assert_eq!(
+                decision.matched_rule,
+                Some(("suffix".into(), "dns.google".into()))
+            );
+            assert_eq!(decision.matched_rule_index, UNATTRIBUTED_RULE);
+
+            let attr = handle
+                .build_native_attribution(
+                    &published,
+                    Some(catalog),
+                    &observation,
+                    None,
+                    "Google",
+                    &info,
+                    &chain,
+                    &target,
+                    domain
+                        .as_ref()
+                        .map(|_| crate::observe::vocab::DomainSource::QuicSni),
+                )
+                .unwrap();
+            assert_eq!(
+                attr.chain,
+                vec![catalog.groups["Google"].clone(), leaf_id.to_string()]
+            );
+            assert_eq!(attr.chain_source, "evaluation");
+            assert_eq!(
+                attr.rule_id.as_deref(),
+                Some(format!("{}:0:rule:0", native.instance_id()).as_str())
+            );
+            assert_eq!(
+                attr.rule_expression.as_deref(),
+                Some("domain(suffix: dns.google)")
+            );
+            assert_eq!(attr.rule_source, crate::observe::vocab::RuleSource::Recomputed);
+        }
+
+        // 2. When recomputation contradicts the kernel handoff outbound (unknown IP without
+        // DNS bitmap or SNI -> fallback direct, while kernel chose Google), attribution
+        // keeps the true chain but never fabricates a mismatched rule.
+        let unverified = build_connection_info(
+            None,
+            "9.9.9.9:443".parse().unwrap(),
+            "192.0.2.10:53001".parse().unwrap(),
+            "udp",
+            Some(&handoff),
+        );
+        let (mismatch_decision, _) = handle.prepare_routing(
+            &published,
+            DialMode::Ip,
+            &unverified,
+            false,
+            Some(&handoff),
+            Some("Google"),
+            false,
+        );
+        assert_eq!(mismatch_decision.outbound, "Google");
+        assert!(mismatch_decision.matched_rule.is_none());
+        let mismatch_attr = handle
+            .build_native_attribution(
+                &published,
+                Some(catalog),
+                &observation,
+                None,
+                "Google",
+                &unverified,
+                &chain,
+                &target,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            mismatch_attr.chain,
+            vec![catalog.groups["Google"].clone(), leaf_id.to_string()]
+        );
+        assert_eq!(mismatch_attr.chain_source, "evaluation");
+        assert!(mismatch_attr.rule_id.is_none());
+        assert!(mismatch_attr.rule_expression.is_none());
+        assert_eq!(
+            mismatch_attr.rule_source,
+            crate::observe::vocab::RuleSource::Unknown
+        );
+        handle.connection_tracker.disable_api();
         handle.connection_tracker.disable_native();
     }
 }

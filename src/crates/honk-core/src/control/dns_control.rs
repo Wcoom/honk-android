@@ -262,6 +262,16 @@ impl DnsController {
             .packet_domain_bitmap(ip, router, generation)
     }
 
+    pub(in crate::control) fn cached_domain_bitmap(
+        &self,
+        ip: std::net::IpAddr,
+        router: &crate::routing::Router,
+        generation: u64,
+    ) -> Option<honk_ebpf_common::DomainRouting> {
+        self.routing_projection
+            .cached_domain_bitmap(ip, router, generation)
+    }
+
     pub(in crate::control) fn hot_fill_packet_domain(
         &self,
         facts: crate::dns::projection::PacketDomainBitmap,

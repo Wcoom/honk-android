@@ -779,6 +779,29 @@ impl ConnectionObservation {
         );
     }
 
+    pub(super) fn captured_rule(
+        &self,
+    ) -> Option<(
+        Option<String>,
+        Option<String>,
+        crate::observe::vocab::RuleSource,
+    )> {
+        let route = self.record()?.route.as_ref()?;
+        let rule_id = route
+            .rule_id
+            .as_deref()
+            .and_then(crate::observe::flows::sanitize_rule_id)?;
+        let rule_expression = route
+            .rule_expression
+            .as_deref()
+            .and_then(crate::observe::flows::sanitize_display);
+        let source = match route.plane {
+            Plane::Kernel => crate::observe::vocab::RuleSource::Kernel,
+            Plane::Userspace => crate::observe::vocab::RuleSource::Recomputed,
+        };
+        Some((Some(rule_id), rule_expression, source))
+    }
+
     pub(super) fn selected<'a>(&self, chain: &[String], dialed: impl Into<Dialed<'a>>) {
         let Some(record) = self.record() else { return };
         let dialed = dialed.into();
@@ -998,7 +1021,47 @@ fn update_input(
     );
 }
 
-fn tcp_domain_source(sniff: &crate::sniffing::SniffResult) -> Option<DomainSource> {
+pub(super) fn native_selection_chain<'a>(
+    chain: &[String],
+    dialed: impl Into<Dialed<'a>>,
+    catalog: Option<&CatalogIdentity>,
+) -> (Vec<String>, &'static str) {
+    let dialed = dialed.into();
+    if matches!(
+        dialed.protocol(),
+        NodeProtocol::Direct | NodeProtocol::Block
+    ) {
+        return (Vec::new(), "evaluation");
+    }
+    let Some(catalog) = catalog else {
+        return (Vec::new(), "unknown");
+    };
+    let (member_id, _) = dialed.selected_member();
+    let count = chain.len().saturating_sub(1);
+    if count + 1 > crate::observe::flows::MAX_STEPS {
+        return (Vec::new(), "unknown");
+    }
+    let Some(mut resolved) = chain
+        .iter()
+        .take(count)
+        .map(|name| {
+            catalog
+                .groups
+                .get(name)
+                .and_then(|id| crate::observe::flows::sanitize_display(id))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return (Vec::new(), "unknown");
+    };
+    let Some(leaf) = crate::observe::flows::sanitize_display(&member_id.to_string()) else {
+        return (Vec::new(), "unknown");
+    };
+    resolved.push(leaf);
+    (resolved, "evaluation")
+}
+
+pub(super) fn tcp_domain_source(sniff: &crate::sniffing::SniffResult) -> Option<DomainSource> {
     match &sniff.traffic_type {
         crate::sniffing::TrafficType::Tls => Some(DomainSource::TlsSni),
         crate::sniffing::TrafficType::Http => Some(DomainSource::HttpHost),

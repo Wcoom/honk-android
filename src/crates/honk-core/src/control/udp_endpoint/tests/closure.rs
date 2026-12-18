@@ -295,6 +295,7 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
                         generation: 1,
                     },
                     groups: Vec::new(),
+                    attribution: None,
                 },
             );
             let stale = tracker
@@ -337,6 +338,7 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
                     signal: Arc::clone(&replacement),
                     action: CloseAction::Tcp,
                     groups: Vec::new(),
+                    attribution: None,
                 },
             );
             assert_eq!(tracker.close_selected(stale).await, CloseOutcome::Gone);

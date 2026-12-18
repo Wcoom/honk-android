@@ -437,6 +437,7 @@ impl ControlPlaneHandle {
         };
         let rule_traffic = route.rule_traffic(rule_generation);
         observation.routed(&mut route);
+        let routed_outbound = route.outbound.clone();
         #[cfg(feature = "legacy-tc")]
         let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
         let matched_rule = route.matched_rule.take();
@@ -554,6 +555,7 @@ impl ControlPlaneHandle {
         let (
             plan,
             close_group_id,
+            native_catalog,
             outbound_kind,
             selection_manager,
             runtime_generation,
@@ -628,6 +630,9 @@ impl ControlPlaneHandle {
                 None => select(),
             };
             observation.selection_observed(plan.observation.as_ref(), plan.health_family);
+            let native_catalog = pinned_native
+                .as_ref()
+                .map(|(_, catalog)| Arc::clone(catalog));
             let close_group_id = tracking.then_some({
                 move |name: &str, manager: &crate::group::GroupManager| {
                     if let Some((_, catalog)) = &pinned_native {
@@ -640,6 +645,7 @@ impl ControlPlaneHandle {
             (
                 plan,
                 close_group_id,
+                native_catalog,
                 kind,
                 gm,
                 Arc::clone(&published.runtime_registry),
@@ -994,6 +1000,35 @@ impl ControlPlaneHandle {
                     .collect()
             })
             .unwrap_or_default();
+        let attribution = if self.connection_tracker.native_enabled() {
+            let mut native_conn_info = build_connection_info(
+                quic_domain.clone(),
+                original_dst,
+                client_addr,
+                "udp",
+                handoff.as_ref(),
+            );
+            native_conn_info.mac = native_conn_info.mac.or(src_mac);
+            native_conn_info.dscp = dscp;
+            if let Some((process, _)) = packet_input {
+                native_conn_info.process_name = process.name();
+            }
+            self.build_native_attribution(
+                &published,
+                native_catalog.as_deref(),
+                observation,
+                rule_traffic,
+                &routed_outbound,
+                &native_conn_info,
+                &selection_chain,
+                &target,
+                quic_domain
+                    .as_ref()
+                    .map(|_| crate::observe::vocab::DomainSource::QuicSni),
+            )
+        } else {
+            None
+        };
         let registration = super::context::FlowRegistration {
             endpoints: (client_addr, original_dst),
             src_mac,
@@ -1003,7 +1038,7 @@ impl ControlPlaneHandle {
         };
         let tracker_id = self
             .udp_pool
-            .register_ready_tracker(
+            .register_ready_tracker_attributed(
                 lease.scope(),
                 client_addr,
                 original_dst,
@@ -1012,6 +1047,7 @@ impl ControlPlaneHandle {
                 &endpoint,
                 &self.connection_tracker,
                 groups,
+                attribution,
                 || {
                     registration.entry(
                         registration.flow.map_or_else(uuid::Uuid::new_v4, |f| f.key),

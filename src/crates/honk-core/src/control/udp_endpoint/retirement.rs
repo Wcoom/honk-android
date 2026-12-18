@@ -104,6 +104,7 @@ impl EndpointRemoval {
 }
 
 impl UdpEndpointPool {
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::control) fn register_ready_tracker(
         self: &Arc<Self>,
@@ -115,6 +116,25 @@ impl UdpEndpointPool {
         endpoint: &Arc<UdpEndpoint>,
         tracker: &crate::connection_tracker::ConnectionTracker,
         groups: Vec<String>,
+        make_entry: impl FnOnce() -> crate::connection_tracker::ConnectionEntry,
+    ) -> Result<Option<uuid::Uuid>, ()> {
+        self.register_ready_tracker_attributed(
+            scope, client, dst, token, generation, endpoint, tracker, groups, None, make_entry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::control) fn register_ready_tracker_attributed(
+        self: &Arc<Self>,
+        scope: ScopeId,
+        client: SocketAddr,
+        dst: SocketAddr,
+        token: u32,
+        generation: u64,
+        endpoint: &Arc<UdpEndpoint>,
+        tracker: &crate::connection_tracker::ConnectionTracker,
+        groups: Vec<String>,
+        attribution: Option<Box<crate::connection_tracker::NativeAttribution>>,
         make_entry: impl FnOnce() -> crate::connection_tracker::ConnectionEntry,
     ) -> Result<Option<uuid::Uuid>, ()> {
         let entry = self
@@ -158,6 +178,7 @@ impl UdpEndpointPool {
                     generation,
                 },
                 groups,
+                attribution,
             },
         );
         Ok(Some(id))

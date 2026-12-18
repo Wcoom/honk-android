@@ -369,6 +369,19 @@ impl RoutingProjection {
         })
     }
 
+    pub(crate) fn cached_domain_bitmap(
+        &self,
+        ip: IpAddr,
+        router: &Router,
+        generation: u64,
+    ) -> Option<DomainRouting> {
+        let mut state = self.state.lock();
+        if check_packet_authority(&state, router, generation).is_err() {
+            return None;
+        }
+        state.bitmap(ip)
+    }
+
     #[cfg(test)]
     pub(crate) fn packet_bitmap(
         &self,

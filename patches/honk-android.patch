@@ -610,6 +610,73 @@ index 46b84de..bbec3e6 100644
              }
              let frame = Arc::new(Bytes::from(
                  serde_json::json!({
+diff --git a/crates/honk-core/src/connection_tracker.rs b/crates/honk-core/src/connection_tracker.rs
+index d24c69f..6e7e3a0 100644
+--- a/crates/honk-core/src/connection_tracker.rs
++++ b/crates/honk-core/src/connection_tracker.rs
+@@ -113,10 +113,25 @@ pub(crate) enum CloseAction {
+     },
+ }
+ 
++/// Native API connection attribution frozen at admission time, independent of
++/// on-demand flow recording (`RecorderMode::Auto`) and `FlowStore` retention.
++#[derive(Clone, Debug)]
++#[cfg_attr(not(feature = "native-api"), allow(dead_code))]
++pub(crate) struct NativeAttribution {
++    pub(crate) chain: Vec<String>,
++    pub(crate) chain_source: &'static str,
++    pub(crate) rule_id: Option<String>,
++    pub(crate) rule_expression: Option<String>,
++    pub(crate) rule_source: crate::observe::vocab::RuleSource,
++    pub(crate) domain_source: Option<crate::observe::vocab::DomainSource>,
++}
++
+ pub(crate) struct ConnectionOwner {
+     pub(crate) signal: Arc<CloseSignal>,
+     pub(crate) action: CloseAction,
+     pub(crate) groups: Vec<String>,
++    #[cfg_attr(not(feature = "native-api"), allow(dead_code))]
++    pub(crate) attribution: Option<Box<NativeAttribution>>,
+ }
+ 
+ struct TrackedConnection {
+diff --git a/crates/honk-core/src/connection_tracker/observers.rs b/crates/honk-core/src/connection_tracker/observers.rs
+index f9ce546..1bf949a 100644
+--- a/crates/honk-core/src/connection_tracker/observers.rs
++++ b/crates/honk-core/src/connection_tracker/observers.rs
+@@ -22,12 +22,32 @@ impl ConnectionTracker {
+     }
+ 
+     /// The visitor must not re-enter the tracker or acquire control-plane locks.
++    #[cfg_attr(not(test), allow(dead_code))]
+     pub(crate) fn visit(&self, mut visitor: impl FnMut(&ConnectionEntry)) {
+         for entry in &self.entries {
+             visitor(&entry.value().entry);
+         }
+     }
+ 
++    /// Visits each live connection together with its admission-time native attribution.
++    /// The visitor must not re-enter the tracker or acquire control-plane locks.
++    #[cfg_attr(not(feature = "native-api"), allow(dead_code))]
++    pub(crate) fn visit_native(
++        &self,
++        mut visitor: impl FnMut(&ConnectionEntry, Option<&NativeAttribution>),
++    ) {
++        for entry in &self.entries {
++            let tracked = entry.value();
++            visitor(
++                &tracked.entry,
++                tracked
++                    .owner
++                    .as_ref()
++                    .and_then(|owner| owner.attribution.as_deref()),
++            );
++        }
++    }
++
+     pub(crate) fn rule_traffic_snapshot(
+         &self,
+         generation: u64,
 diff --git a/crates/honk-core/src/control/cache.rs b/crates/honk-core/src/control/cache.rs
 index aa701fb..5c3c973 100644
 --- a/crates/honk-core/src/control/cache.rs
@@ -681,11 +748,761 @@ index aa701fb..5c3c973 100644
                  tokio::select! {
                      _ = &mut stop => break,
                      _ = interval.tick() => {}
+diff --git a/crates/honk-core/src/control/connection/observation.rs b/crates/honk-core/src/control/connection/observation.rs
+index 29dba64..6f2f288 100644
+--- a/crates/honk-core/src/control/connection/observation.rs
++++ b/crates/honk-core/src/control/connection/observation.rs
+@@ -779,6 +779,29 @@ impl ConnectionObservation {
+         );
+     }
+ 
++    pub(super) fn captured_rule(
++        &self,
++    ) -> Option<(
++        Option<String>,
++        Option<String>,
++        crate::observe::vocab::RuleSource,
++    )> {
++        let route = self.record()?.route.as_ref()?;
++        let rule_id = route
++            .rule_id
++            .as_deref()
++            .and_then(crate::observe::flows::sanitize_rule_id)?;
++        let rule_expression = route
++            .rule_expression
++            .as_deref()
++            .and_then(crate::observe::flows::sanitize_display);
++        let source = match route.plane {
++            Plane::Kernel => crate::observe::vocab::RuleSource::Kernel,
++            Plane::Userspace => crate::observe::vocab::RuleSource::Recomputed,
++        };
++        Some((Some(rule_id), rule_expression, source))
++    }
++
+     pub(super) fn selected<'a>(&self, chain: &[String], dialed: impl Into<Dialed<'a>>) {
+         let Some(record) = self.record() else { return };
+         let dialed = dialed.into();
+@@ -998,7 +1021,47 @@ fn update_input(
+     );
+ }
+ 
+-fn tcp_domain_source(sniff: &crate::sniffing::SniffResult) -> Option<DomainSource> {
++pub(super) fn native_selection_chain<'a>(
++    chain: &[String],
++    dialed: impl Into<Dialed<'a>>,
++    catalog: Option<&CatalogIdentity>,
++) -> (Vec<String>, &'static str) {
++    let dialed = dialed.into();
++    if matches!(
++        dialed.protocol(),
++        NodeProtocol::Direct | NodeProtocol::Block
++    ) {
++        return (Vec::new(), "evaluation");
++    }
++    let Some(catalog) = catalog else {
++        return (Vec::new(), "unknown");
++    };
++    let (member_id, _) = dialed.selected_member();
++    let count = chain.len().saturating_sub(1);
++    if count + 1 > crate::observe::flows::MAX_STEPS {
++        return (Vec::new(), "unknown");
++    }
++    let Some(mut resolved) = chain
++        .iter()
++        .take(count)
++        .map(|name| {
++            catalog
++                .groups
++                .get(name)
++                .and_then(|id| crate::observe::flows::sanitize_display(id))
++        })
++        .collect::<Option<Vec<_>>>()
++    else {
++        return (Vec::new(), "unknown");
++    };
++    let Some(leaf) = crate::observe::flows::sanitize_display(&member_id.to_string()) else {
++        return (Vec::new(), "unknown");
++    };
++    resolved.push(leaf);
++    (resolved, "evaluation")
++}
++
++pub(super) fn tcp_domain_source(sniff: &crate::sniffing::SniffResult) -> Option<DomainSource> {
+     match &sniff.traffic_type {
+         crate::sniffing::TrafficType::Tls => Some(DomainSource::TlsSni),
+         crate::sniffing::TrafficType::Http => Some(DomainSource::HttpHost),
+diff --git a/crates/honk-core/src/control/connection/routing.rs b/crates/honk-core/src/control/connection/routing.rs
+index 0a6068b..474d8a8 100644
+--- a/crates/honk-core/src/control/connection/routing.rs
++++ b/crates/honk-core/src/control/connection/routing.rs
+@@ -526,6 +526,100 @@ impl ControlPlaneHandle {
+         Ok(())
+     }
+ 
++    /// Re-evaluates the userspace router for display/attribution after a kernel
++    /// handoff already chose `expected_outbound`. Consults the in-memory DNS
++    /// domain bitmap (matching eBPF `DOMAIN_IP_MAP`) first and falls back to the
++    /// sniffed domain; returns `None` when the recomputed outbound contradicts
++    /// the kernel decision so attribution never reports a mismatched rule.
++    pub(super) fn recompute_kernel_display_route(
++        &self,
++        published: &PublishedGeneration,
++        conn_info: &ConnectionInfo,
++        expected_outbound: &str,
++    ) -> Option<RoutingDecision> {
++        let bitmap = self.dns_controller.cached_domain_bitmap(
++            conn_info.dst_ip,
++            &published.router,
++            published.generation,
++        );
++        let mut decision =
++            RoutingDecision::from_router(&published.router, conn_info, bitmap.as_ref(), None);
++        if decision.outbound != expected_outbound
++            && bitmap.is_some()
++            && conn_info.domain.is_some()
++        {
++            decision = RoutingDecision::from_router(&published.router, conn_info, None, None);
++        }
++        (decision.outbound == expected_outbound).then_some(decision)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn build_native_attribution(
++        &self,
++        published: &PublishedGeneration,
++        catalog: Option<&crate::observe::catalog::CatalogIdentity>,
++        observation: &super::observation::ConnectionObservation,
++        rule_traffic: Option<(u64, u32)>,
++        routed_outbound: &str,
++        conn_info: &ConnectionInfo,
++        selection_chain: &[String],
++        target: &crate::group::OwnedTarget,
++        domain_source: Option<crate::observe::vocab::DomainSource>,
++    ) -> Option<Box<crate::connection_tracker::NativeAttribution>> {
++        if !self.connection_tracker.native_enabled() {
++            return None;
++        }
++        let (chain, chain_source) =
++            super::observation::native_selection_chain(selection_chain, target, catalog);
++        let (rule_id, rule_expression, rule_source) =
++            if let Some(captured) = observation.captured_rule() {
++                captured
++            } else if let Some(instance) = self
++                .native
++                .as_deref()
++                .map(crate::observe::Observation::instance_id)
++            {
++                let resolved = if let Some((generation, index)) = rule_traffic {
++                    Some((generation, index))
++                } else {
++                    self.recompute_kernel_display_route(published, conn_info, routed_outbound)
++                        .map(|decision| (published.generation, decision.matched_rule_index))
++                };
++                if let Some((generation, index)) = resolved {
++                    let matched = published
++                        .router
++                        .compiled_routes()
++                        .get(index as usize)
++                        .map(|route| (index, route));
++                    let id = crate::observe::rules::rule_id(
++                        instance,
++                        generation,
++                        matched.map(|(rule_idx, _)| rule_idx),
++                    );
++                    let expression = matched
++                        .map(|(_, route)| route.expression())
++                        .unwrap_or_else(|| "fallback".to_owned());
++                    (
++                        crate::observe::flows::sanitize_rule_id(&id),
++                        crate::observe::flows::sanitize_display(&expression),
++                        crate::observe::vocab::RuleSource::Recomputed,
++                    )
++                } else {
++                    (None, None, crate::observe::vocab::RuleSource::Unknown)
++                }
++            } else {
++                (None, None, crate::observe::vocab::RuleSource::Unknown)
++            };
++        Some(Box::new(crate::connection_tracker::NativeAttribution {
++            chain,
++            chain_source,
++            rule_id,
++            rule_expression,
++            rule_source,
++            domain_source,
++        }))
++    }
++
+     #[allow(clippy::too_many_arguments)]
+     pub(super) fn prepare_routing(
+         &self,
+@@ -553,13 +647,29 @@ impl ControlPlaneHandle {
+             handoff.outbound != OutboundIndex::ControlPlaneRouting as u8
+                 && !reroute_by_sniffed_domain
+         });
+-        if let Some(handoff) = kernel_route
+-            && !self.connection_tracker.needs_rule_details()
+-        {
++        if let Some(ho) = kernel_route {
++            debug!(
++                outbound = ho.outbound,
++                mark = ho.mark,
++                must = ho.must,
++                dscp = ho.dscp,
++                decision_token = ho.decision_token,
++                "eBPF routing handoff"
++            );
++            let outbound = handoff_name(ho.outbound);
++            let matched_rule = self
++                .connection_tracker
++                .needs_rule_details()
++                .then(|| self.recompute_kernel_display_route(published, conn_info, &outbound))
++                .flatten()
++                .and_then(|display| display.matched_rule);
+             let decision = RoutingDecision {
+-                outbound: handoff_name(handoff.outbound),
+-                must: handoff.must != 0,
+-                mark: (handoff.mark != 0).then_some(handoff.mark),
++                outbound,
++                must: ho.must != 0,
++                mark: (ho.mark != 0).then_some(ho.mark),
++                // A repeat for Clash display is not the decision that forwarded these bytes.
++                matched_rule,
++                matched_rule_index: UNATTRIBUTED_RULE,
+                 native_route: RouteTraceSlot::kernel(record_route),
+                 ..Default::default()
+             };
+@@ -569,7 +679,7 @@ impl ControlPlaneHandle {
+             dial_mode,
+             conn_info.domain.as_deref(),
+             domain_verified,
+-        ) && kernel_route.is_none();
++        );
+         let mut routing_conn_info = conn_info.clone();
+         if !route_with_domain {
+             routing_conn_info.domain = None;
+@@ -581,7 +691,7 @@ impl ControlPlaneHandle {
+             None,
+             self.native
+                 .as_deref()
+-                .filter(|_| record_route && kernel_route.is_none())
++                .filter(|_| record_route)
+                 .map(|n| (n, rule_generation)),
+         );
+         if let Some(ho) = handoff {
+@@ -594,14 +704,6 @@ impl ControlPlaneHandle {
+                 "eBPF routing handoff"
+             );
+         }
+-        if let Some(ho) = kernel_route {
+-            // A repeat for Clash display is not the decision that forwarded these bytes.
+-            decision.matched_rule_index = UNATTRIBUTED_RULE;
+-            decision.outbound = handoff_name(ho.outbound);
+-            decision.must = ho.must != 0;
+-            decision.mark = (ho.mark != 0).then_some(ho.mark);
+-            decision.native_route = RouteTraceSlot::kernel(record_route);
+-        }
+         decision.reroute_by_sniffed_domain = reroute_by_sniffed_domain;
+         (decision, rule_generation)
+     }
+@@ -808,6 +910,178 @@ mod native_tests {
+         assert_eq!(decision.matched_rule_index, UNATTRIBUTED_RULE);
+         handle.connection_tracker.disable_native();
+     }
++
++    #[tokio::test]
++    async fn kernel_handoff_attribution_recomputes_dns_bitmap_and_rejects_mismatched_outbound() {
++        use crate::dns::projection::{ProjectionObservation, ProjectionSource};
++        use honk_config::group::Group;
++        use honk_outbound::alive::IpVersion;
++
++        let mut config = honk_config::parser::parse_dae_config(
++            "routing { domain(suffix: dns.google) -> Google\n fallback: direct }",
++        )
++        .unwrap();
++        let leaf = crate::control::tests::support::canonical_socks5("hk2", "127.0.0.1", 1080, None);
++        let leaf_id = leaf.id;
++        config.nodes.push(leaf.clone());
++        config.ensure_builtin_nodes();
++        config.groups.push(Group {
++            name: "Google".into(),
++            nodes: vec![leaf_id],
++            default: Some("hk2".into()),
++            ..Default::default()
++        });
++        let router = Router::from_config(&config.routing).unwrap();
++        let mut plane = ControlPlane::new_with_dns(
++            config.clone(),
++            Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
++            router,
++            Arc::new(ProxyRegistry::default_resolver().unwrap()),
++            crate::control::tests::support::test_dns_forwarder(),
++        )
++        .unwrap();
++        let native = crate::observe::test_support::observation(&config);
++        plane.attach_observation(Arc::clone(&native), None).await;
++        let handle = plane.spawn_handle();
++        let published = handle.published.load();
++        let catalog = published.catalog.as_deref().unwrap();
++        let google_ip: std::net::IpAddr = "8.8.4.4".parse().unwrap();
++        let snapshot = Arc::clone(
++            handle
++                .dns_controller
++                .runtime_provider()
++                .current()
++                .routing_projection(),
++        );
++        handle.dns_controller.routing_projection().submit(
++            snapshot,
++            ProjectionObservation::Positive {
++                domain: "dns.google",
++                family: IpVersion::V4,
++                ips: &[google_ip],
++                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(300),
++                source: ProjectionSource::Fresh,
++            },
++        );
++
++        let handoff = HandoffResult::from(RoutingHandoffEntry {
++            result: RoutingResult {
++                outbound: OutboundIndex::UserBase as u8,
++                ..Default::default()
++            },
++            ..Default::default()
++        });
++        let target = crate::group::OwnedTarget::node(leaf);
++        let chain = vec!["Google".to_owned(), "hk2".to_owned()];
++        let observation = super::super::observation::ConnectionObservation::default();
++
++        // 1. Clash API display recomputation on kernel handoff uses DNS bitmap even when
++        // dial_mode is domain+ (no reroute) or domain is absent (ip mode / opaque UDP).
++        handle.connection_tracker.enable();
++        handle.connection_tracker.enable_native();
++        for domain in [Some("dns.google".to_owned()), None] {
++            let info = build_connection_info(
++                domain.clone(),
++                "8.8.4.4:443".parse().unwrap(),
++                "192.0.2.10:53000".parse().unwrap(),
++                "udp",
++                Some(&handoff),
++            );
++            let (decision, _) = handle.prepare_routing(
++                &published,
++                DialMode::DomainPlus,
++                &info,
++                false,
++                Some(&handoff),
++                Some("Google"),
++                false,
++            );
++            assert_eq!(decision.outbound, "Google");
++            assert_eq!(
++                decision.matched_rule,
++                Some(("suffix".into(), "dns.google".into()))
++            );
++            assert_eq!(decision.matched_rule_index, UNATTRIBUTED_RULE);
++
++            let attr = handle
++                .build_native_attribution(
++                    &published,
++                    Some(catalog),
++                    &observation,
++                    None,
++                    "Google",
++                    &info,
++                    &chain,
++                    &target,
++                    domain
++                        .as_ref()
++                        .map(|_| crate::observe::vocab::DomainSource::QuicSni),
++                )
++                .unwrap();
++            assert_eq!(
++                attr.chain,
++                vec![catalog.groups["Google"].clone(), leaf_id.to_string()]
++            );
++            assert_eq!(attr.chain_source, "evaluation");
++            assert_eq!(
++                attr.rule_id.as_deref(),
++                Some(format!("{}:0:rule:0", native.instance_id()).as_str())
++            );
++            assert_eq!(
++                attr.rule_expression.as_deref(),
++                Some("domain(suffix: dns.google)")
++            );
++            assert_eq!(attr.rule_source, crate::observe::vocab::RuleSource::Recomputed);
++        }
++
++        // 2. When recomputation contradicts the kernel handoff outbound (unknown IP without
++        // DNS bitmap or SNI -> fallback direct, while kernel chose Google), attribution
++        // keeps the true chain but never fabricates a mismatched rule.
++        let unverified = build_connection_info(
++            None,
++            "9.9.9.9:443".parse().unwrap(),
++            "192.0.2.10:53001".parse().unwrap(),
++            "udp",
++            Some(&handoff),
++        );
++        let (mismatch_decision, _) = handle.prepare_routing(
++            &published,
++            DialMode::Ip,
++            &unverified,
++            false,
++            Some(&handoff),
++            Some("Google"),
++            false,
++        );
++        assert_eq!(mismatch_decision.outbound, "Google");
++        assert!(mismatch_decision.matched_rule.is_none());
++        let mismatch_attr = handle
++            .build_native_attribution(
++                &published,
++                Some(catalog),
++                &observation,
++                None,
++                "Google",
++                &unverified,
++                &chain,
++                &target,
++                None,
++            )
++            .unwrap();
++        assert_eq!(
++            mismatch_attr.chain,
++            vec![catalog.groups["Google"].clone(), leaf_id.to_string()]
++        );
++        assert_eq!(mismatch_attr.chain_source, "evaluation");
++        assert!(mismatch_attr.rule_id.is_none());
++        assert!(mismatch_attr.rule_expression.is_none());
++        assert_eq!(
++            mismatch_attr.rule_source,
++            crate::observe::vocab::RuleSource::Unknown
++        );
++        handle.connection_tracker.disable_api();
++        handle.connection_tracker.disable_native();
++    }
+ }
+ 
+ #[cfg(all(test, target_os = "linux"))]
+diff --git a/crates/honk-core/src/control/connection/tcp.rs b/crates/honk-core/src/control/connection/tcp.rs
+index 116c1d9..5b54ebb 100644
+--- a/crates/honk-core/src/control/connection/tcp.rs
++++ b/crates/honk-core/src/control/connection/tcp.rs
+@@ -702,6 +702,7 @@ impl ControlPlaneHandle {
+                 };
+                 let rule_traffic = route.rule_traffic(rule_generation);
+                 observation.routed(&mut route);
++                let routed_outbound = route.outbound.clone();
+                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
+                 let matched_rule = route.matched_rule.take();
+                 let kernel_group = handoff_group
+@@ -1023,6 +1024,19 @@ impl ControlPlaneHandle {
+                         generation_config,
+                         close_catalog.as_ref().map(|catalog| &catalog.groups),
+                     );
++                    let attribution = self.build_native_attribution(
++                        &published,
++                        close_catalog.as_deref(),
++                        &observation,
++                        rule_traffic,
++                        &routed_outbound,
++                        &conn_info,
++                        &selection_chain,
++                        &target,
++                        target_domain
++                            .as_ref()
++                            .and_then(|_| super::observation::tcp_domain_source(&sniff_result)),
++                    );
+                     flow.track_if_enabled(
+                         observed_id,
+                         |id| {
+@@ -1045,6 +1059,7 @@ impl ControlPlaneHandle {
+                             signal: Arc::clone(close),
+                             action: CloseAction::Tcp,
+                             groups,
++                            attribution,
+                         },
+                     )
+                 } else {
+diff --git a/crates/honk-core/src/control/connection/tcp_native_flow_tests/recording.rs b/crates/honk-core/src/control/connection/tcp_native_flow_tests/recording.rs
+index 5c9896b..eccde21 100644
+--- a/crates/honk-core/src/control/connection/tcp_native_flow_tests/recording.rs
++++ b/crates/honk-core/src/control/connection/tcp_native_flow_tests/recording.rs
+@@ -870,3 +870,161 @@ async fn a_routed_flow_reports_the_captured_leaf() -> anyhow::Result<()> {
+     })
+     .await?
+ }
++
++#[tokio::test]
++async fn native_tcp_connections_keep_chain_and_rule_without_flow_recording_and_after_eviction()
++-> anyhow::Result<()> {
++    tokio::time::timeout(Duration::from_secs(15), async {
++        // 1. Proxy chain with flow recording disabled (record_flows = false):
++        // `/api/v1/connections` still exposes frozen evaluation chain & rule attribution.
++        let mut fixture = Fixture::with_config("peer", "ip", false, |config| {
++            config.routing = honk_config::parser::parse_dae_config(
++                "routing { l4proto(tcp) -> outer\n fallback: block }",
++            )
++            .unwrap()
++            .routing;
++        })
++        .await?;
++        let (mut upstream, _) = fixture.listener.accept().await?;
++        let mut greeting = [0; 3];
++        upstream.read_exact(&mut greeting).await?;
++        upstream.write_all(&[5, 0]).await?;
++        let mut connect = [0; 10];
++        upstream.read_exact(&mut connect).await?;
++        upstream
++            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
++            .await?;
++        fixture.client.write_all(b"hi").await?;
++        let mut req = [0; 2];
++        upstream.read_exact(&mut req).await?;
++
++        let catalog = fixture.handle.native.as_ref().unwrap().catalog.snapshot();
++        let leaf_id = fixture
++            .handle
++            .published
++            .load()
++            .config
++            .nodes
++            .iter()
++            .find(|node| node.name == "peer")
++            .unwrap()
++            .id
++            .to_string();
++        let instance_id = fixture.handle.native.as_ref().unwrap().instance_id().to_owned();
++        let expected_chain = serde_json::json!([
++            catalog.groups["outer"],
++            catalog.groups["inner"],
++            leaf_id
++        ]);
++        let expected_rule_id = format!("{instance_id}:0:rule:0");
++
++        // Mutate live selector to verify connection attribution stays frozen at admission.
++        fixture
++            .handle
++            .published
++            .load()
++            .group_manager
++            .set_selector_choice(
++                "inner",
++                "block",
++                honk_outbound::group::SelectorNetworks::Both,
++            )
++            .unwrap();
++
++        let connections: Value = fixture
++            .http
++            .get(format!("{}/connections?detail=full", fixture.api))
++            .send()
++            .await?
++            .error_for_status()?
++            .json()
++            .await?;
++        let row = &connections["tcp"][0];
++        assert!(row["flow_id"].is_null());
++        assert_eq!(row["outbound"], "outer");
++        assert_eq!(row["chain"], expected_chain);
++        assert_eq!(row["chain_source"], "evaluation");
++        assert_eq!(row["rule_id"], expected_rule_id);
++        assert_eq!(row["rule_expression"], "l4proto(tcp)");
++        assert_eq!(row["rule_source"], "recomputed");
++        fixture.client.shutdown().await?;
++        upstream.shutdown().await?;
++        (&mut fixture.task).await??;
++        fixture.finish_removals().await?;
++        fixture.server.shutdown().await;
++
++        // 2. Direct outbound with flow recording disabled: chain is empty but
++        // chain_source is explicitly "evaluation" (not "unknown") and rule is populated.
++        let mut direct_fixture = Fixture::with_recording("direct", "ip", false).await?;
++        let (mut direct_up, _) = direct_fixture.listener.accept().await?;
++        direct_fixture.client.write_all(b"ok").await?;
++        let mut buf = [0; 2];
++        direct_up.read_exact(&mut buf).await?;
++        let direct_conns: Value = direct_fixture
++            .http
++            .get(format!("{}/connections?detail=full", direct_fixture.api))
++            .send()
++            .await?
++            .error_for_status()?
++            .json()
++            .await?;
++        let direct_row = &direct_conns["tcp"][0];
++        assert!(direct_row["flow_id"].is_null());
++        assert_eq!(direct_row["outbound"], "outer");
++        assert_eq!(direct_row["chain"], serde_json::json!([]));
++        assert_eq!(direct_row["chain_source"], "evaluation");
++        assert_eq!(direct_row["rule_expression"], "fallback");
++        assert_eq!(direct_row["rule_source"], "recomputed");
++        direct_fixture.client.shutdown().await?;
++        direct_up.shutdown().await?;
++        (&mut direct_fixture.task).await??;
++        direct_fixture.finish_removals().await?;
++        direct_fixture.server.shutdown().await;
++
++        // 3. Recorded flow whose FlowStore record is cleared while the connection stays active
++        // (simulating RecorderMode::Auto grace timeout or ring eviction): attribution survives.
++        let mut evicted = Fixture::new("peer", "ip").await?;
++        let (mut evicted_up, _) = evicted.listener.accept().await?;
++        let mut greeting = [0; 3];
++        evicted_up.read_exact(&mut greeting).await?;
++        evicted_up.write_all(&[5, 0]).await?;
++        let mut connect = [0; 10];
++        evicted_up.read_exact(&mut connect).await?;
++        evicted_up
++            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
++            .await?;
++        evicted.client.write_all(b"go").await?;
++        let mut req = [0; 2];
++        evicted_up.read_exact(&mut req).await?;
++        let before = evicted.flow("active").await?;
++        evicted
++            .handle
++            .native
++            .as_ref()
++            .unwrap()
++            .flows
++            .set_recording(false);
++        let after_evict: Value = evicted
++            .http
++            .get(format!("{}/connections?detail=full", evicted.api))
++            .send()
++            .await?
++            .error_for_status()?
++            .json()
++            .await?;
++        let row = &after_evict["tcp"][0];
++        assert_eq!(row["flow_id"], before["id"]);
++        assert_eq!(row["chain"], before["chain"]);
++        assert_eq!(row["chain_source"], "evaluation");
++        assert_eq!(row["rule_id"], before["rule_id"]);
++        assert_eq!(row["rule_expression"], "fallback");
++        assert_eq!(row["rule_source"], "recomputed");
++        evicted.client.shutdown().await?;
++        evicted_up.shutdown().await?;
++        (&mut evicted.task).await??;
++        evicted.finish_removals().await?;
++        evicted.server.shutdown().await;
++        Ok::<_, anyhow::Error>(())
++    })
++    .await?
++}
+diff --git a/crates/honk-core/src/control/connection/udp.rs b/crates/honk-core/src/control/connection/udp.rs
+index 896e93b..3326f4e 100644
+--- a/crates/honk-core/src/control/connection/udp.rs
++++ b/crates/honk-core/src/control/connection/udp.rs
+@@ -437,6 +437,7 @@ impl ControlPlaneHandle {
+         };
+         let rule_traffic = route.rule_traffic(rule_generation);
+         observation.routed(&mut route);
++        let routed_outbound = route.outbound.clone();
+         #[cfg(feature = "legacy-tc")]
+         let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
+         let matched_rule = route.matched_rule.take();
+@@ -554,6 +555,7 @@ impl ControlPlaneHandle {
+         let (
+             plan,
+             close_group_id,
++            native_catalog,
+             outbound_kind,
+             selection_manager,
+             runtime_generation,
+@@ -628,6 +630,9 @@ impl ControlPlaneHandle {
+                 None => select(),
+             };
+             observation.selection_observed(plan.observation.as_ref(), plan.health_family);
++            let native_catalog = pinned_native
++                .as_ref()
++                .map(|(_, catalog)| Arc::clone(catalog));
+             let close_group_id = tracking.then_some({
+                 move |name: &str, manager: &crate::group::GroupManager| {
+                     if let Some((_, catalog)) = &pinned_native {
+@@ -640,6 +645,7 @@ impl ControlPlaneHandle {
+             (
+                 plan,
+                 close_group_id,
++                native_catalog,
+                 kind,
+                 gm,
+                 Arc::clone(&published.runtime_registry),
+@@ -994,6 +1000,35 @@ impl ControlPlaneHandle {
+                     .collect()
+             })
+             .unwrap_or_default();
++        let attribution = if self.connection_tracker.native_enabled() {
++            let mut native_conn_info = build_connection_info(
++                quic_domain.clone(),
++                original_dst,
++                client_addr,
++                "udp",
++                handoff.as_ref(),
++            );
++            native_conn_info.mac = native_conn_info.mac.or(src_mac);
++            native_conn_info.dscp = dscp;
++            if let Some((process, _)) = packet_input {
++                native_conn_info.process_name = process.name();
++            }
++            self.build_native_attribution(
++                &published,
++                native_catalog.as_deref(),
++                observation,
++                rule_traffic,
++                &routed_outbound,
++                &native_conn_info,
++                &selection_chain,
++                &target,
++                quic_domain
++                    .as_ref()
++                    .map(|_| crate::observe::vocab::DomainSource::QuicSni),
++            )
++        } else {
++            None
++        };
+         let registration = super::context::FlowRegistration {
+             endpoints: (client_addr, original_dst),
+             src_mac,
+@@ -1003,7 +1038,7 @@ impl ControlPlaneHandle {
+         };
+         let tracker_id = self
+             .udp_pool
+-            .register_ready_tracker(
++            .register_ready_tracker_attributed(
+                 lease.scope(),
+                 client_addr,
+                 original_dst,
+@@ -1012,6 +1047,7 @@ impl ControlPlaneHandle {
+                 &endpoint,
+                 &self.connection_tracker,
+                 groups,
++                attribution,
+                 || {
+                     registration.entry(
+                         registration.flow.map_or_else(uuid::Uuid::new_v4, |f| f.key),
 diff --git a/crates/honk-core/src/control/dns_control.rs b/crates/honk-core/src/control/dns_control.rs
-index 0686049..85054fd 100644
+index 0686049..b857322 100644
 --- a/crates/honk-core/src/control/dns_control.rs
 +++ b/crates/honk-core/src/control/dns_control.rs
-@@ -367,7 +367,7 @@ impl DnsController {
+@@ -262,6 +262,16 @@ impl DnsController {
+             .packet_domain_bitmap(ip, router, generation)
+     }
+ 
++    pub(in crate::control) fn cached_domain_bitmap(
++        &self,
++        ip: std::net::IpAddr,
++        router: &crate::routing::Router,
++        generation: u64,
++    ) -> Option<honk_ebpf_common::DomainRouting> {
++        self.routing_projection
++            .cached_domain_bitmap(ip, router, generation)
++    }
++
+     pub(in crate::control) fn hot_fill_packet_domain(
+         &self,
+         facts: crate::dns::projection::PacketDomainBitmap,
+@@ -367,7 +377,7 @@ impl DnsController {
                  }
                  Err(error) => {
                      crate::logging::warn_throttled!(
@@ -2017,6 +2834,213 @@ index 9c10a84..bc9cbf9 100644
      pub(super) fn capture_route(
          &self,
          key: &TuplesKey,
+diff --git a/crates/honk-core/src/control/udp_endpoint/retirement.rs b/crates/honk-core/src/control/udp_endpoint/retirement.rs
+index 841691d..fc638ea 100644
+--- a/crates/honk-core/src/control/udp_endpoint/retirement.rs
++++ b/crates/honk-core/src/control/udp_endpoint/retirement.rs
+@@ -104,6 +104,7 @@ impl EndpointRemoval {
+ }
+ 
+ impl UdpEndpointPool {
++    #[cfg_attr(not(test), allow(dead_code))]
+     #[allow(clippy::too_many_arguments)]
+     pub(in crate::control) fn register_ready_tracker(
+         self: &Arc<Self>,
+@@ -116,6 +117,25 @@ impl UdpEndpointPool {
+         tracker: &crate::connection_tracker::ConnectionTracker,
+         groups: Vec<String>,
+         make_entry: impl FnOnce() -> crate::connection_tracker::ConnectionEntry,
++    ) -> Result<Option<uuid::Uuid>, ()> {
++        self.register_ready_tracker_attributed(
++            scope, client, dst, token, generation, endpoint, tracker, groups, None, make_entry,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(in crate::control) fn register_ready_tracker_attributed(
++        self: &Arc<Self>,
++        scope: ScopeId,
++        client: SocketAddr,
++        dst: SocketAddr,
++        token: u32,
++        generation: u64,
++        endpoint: &Arc<UdpEndpoint>,
++        tracker: &crate::connection_tracker::ConnectionTracker,
++        groups: Vec<String>,
++        attribution: Option<Box<crate::connection_tracker::NativeAttribution>>,
++        make_entry: impl FnOnce() -> crate::connection_tracker::ConnectionEntry,
+     ) -> Result<Option<uuid::Uuid>, ()> {
+         let entry = self
+             .endpoints
+@@ -158,6 +178,7 @@ impl UdpEndpointPool {
+                     generation,
+                 },
+                 groups,
++                attribution,
+             },
+         );
+         Ok(Some(id))
+diff --git a/crates/honk-core/src/control/udp_endpoint/tests/closure.rs b/crates/honk-core/src/control/udp_endpoint/tests/closure.rs
+index 8c54c31..5b21f2b 100644
+--- a/crates/honk-core/src/control/udp_endpoint/tests/closure.rs
++++ b/crates/honk-core/src/control/udp_endpoint/tests/closure.rs
+@@ -295,6 +295,7 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
+                         generation: 1,
+                     },
+                     groups: Vec::new(),
++                    attribution: None,
+                 },
+             );
+             let stale = tracker
+@@ -337,6 +338,7 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
+                     signal: Arc::clone(&replacement),
+                     action: CloseAction::Tcp,
+                     groups: Vec::new(),
++                    attribution: None,
+                 },
+             );
+             assert_eq!(tracker.close_selected(stale).await, CloseOutcome::Gone);
+diff --git a/crates/honk-core/src/control/udp_endpoint/tests/native_flow_tests.rs b/crates/honk-core/src/control/udp_endpoint/tests/native_flow_tests.rs
+index df23319..1a6eebd 100644
+--- a/crates/honk-core/src/control/udp_endpoint/tests/native_flow_tests.rs
++++ b/crates/honk-core/src/control/udp_endpoint/tests/native_flow_tests.rs
+@@ -1081,3 +1081,136 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
+         server.shutdown().await;
+     }
+ }
++
++#[tokio::test]
++async fn native_udp_connections_keep_chain_and_rule_without_flow_recording() {
++    use crate::native_api::{NativeServer, NativeState};
++    use tokio::net::TcpListener;
++
++    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let destination = upstream.local_addr().unwrap();
++    let client_addr = make_addr("127.0.0.1", 41234);
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let api_addr = listener.local_addr().unwrap();
++
++    let mut config = honk_config::parser::parse_dae_config(
++        "routing { domain(suffix: dns.google) -> Google\n fallback: block }",
++    )
++    .unwrap();
++    config.global.dial_mode = "domain++".into();
++    config.global.nfqueue_enable = false;
++    config.global.connect_timeout_ms = 5_000;
++    config.experimental.native_api.enabled = true;
++    config.experimental.native_api.secret = "udp-auto-mode-test".into();
++    // Default RecorderMode::Auto with no /api/v1/flows demand -> flows.recording() == false.
++    config.experimental.native_api.record_flows = true;
++    config.ensure_builtin_nodes();
++    let direct = config
++        .nodes
++        .iter()
++        .find(|node| node.name == "direct")
++        .unwrap()
++        .id;
++    config.groups.push(honk_config::group::Group {
++        name: "Google".into(),
++        policy: honk_config::group::GroupPolicy::Selector,
++        nodes: vec![direct],
++        default: Some("direct".into()),
++        ..Default::default()
++    });
++    let router =
++        crate::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
++            .unwrap();
++    let mut control = crate::control::ControlPlane::new_with_dns(
++        config,
++        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
++        router,
++        Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
++        crate::control::tests::support::test_dns_forwarder(),
++    )
++    .unwrap();
++    control.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
++        2,
++        Arc::new(crate::control::tests::support::UdpTestReplySocketFactory),
++    ));
++    let state = Arc::new(
++        NativeState::new(
++            &mut control,
++            api_addr,
++            std::time::SystemTime::now(),
++            Instant::now(),
++        )
++        .await
++        .unwrap(),
++    );
++    let handle = control.spawn_handle();
++    let native = handle.native.as_ref().unwrap();
++    assert!(
++        !native.flows.recording(),
++        "Auto mode must start idle without /api/v1/flows demand"
++    );
++    let instance_id = native.instance_id().to_owned();
++    let server = NativeServer::start(listener, state);
++    let hello = crate::control::quic::test_utils::build_client_hello(Some("dns.google"));
++    let packet = crate::control::quic::test_utils::protect_initial_packet(
++        b"dcid5678",
++        b"",
++        1,
++        0,
++        1,
++        &crate::control::quic::test_utils::wrap_crypto_frame(0, &hello),
++    );
++    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
++    let lease = match handle.udp_pool.reserve_or_enqueue(
++        honk_datapath::ScopeId::HOST,
++        client_addr,
++        destination,
++        &packet,
++        permit,
++        &handle.stats,
++    ) {
++        EndpointReservation::Initializing(lease) => lease,
++        _ => panic!("expected new UDP initializer"),
++    };
++    tokio::time::timeout(Duration::from_secs(5), handle.serve_udp_connection(lease))
++        .await
++        .unwrap()
++        .unwrap();
++    let mut received = vec![0; packet.len() + 1];
++    let (length, _) =
++        tokio::time::timeout(Duration::from_secs(1), upstream.recv_from(&mut received))
++            .await
++            .unwrap()
++            .unwrap();
++    assert_eq!(&received[..length], packet.as_slice());
++
++    let connections: serde_json::Value = reqwest::Client::builder()
++        .no_proxy()
++        .build()
++        .unwrap()
++        .get(format!("http://{api_addr}/api/v1/connections?detail=full"))
++        .bearer_auth("udp-auto-mode-test")
++        .send()
++        .await
++        .unwrap()
++        .error_for_status()
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(connections["total_udp"], 1);
++    let row = &connections["udp"][0];
++    assert!(row["flow_id"].is_null());
++    assert_eq!(row["outbound"], "Google");
++    assert_eq!(row["domain"], "dns.google");
++    assert_eq!(row["domain_source"], "quic_sni");
++    // Direct leaf inside Google group -> empty chain with explicit "evaluation" provenance.
++    assert_eq!(row["chain"], serde_json::json!([]));
++    assert_eq!(row["chain_source"], "evaluation");
++    assert_eq!(row["rule_id"], format!("{instance_id}:0:rule:0"));
++    assert_eq!(row["rule_expression"], "domain(suffix: dns.google)");
++    assert_eq!(row["rule_source"], "recomputed");
++
++    assert!(handle.udp_pool.shutdown().await.joined);
++    server.shutdown().await;
++}
 diff --git a/crates/honk-core/src/control/udp_ingress.rs b/crates/honk-core/src/control/udp_ingress.rs
 index 2b1ec71..5ff03a6 100644
 --- a/crates/honk-core/src/control/udp_ingress.rs
@@ -2474,6 +3498,30 @@ index d113732..bc23de7 100644
  }
  
  /// Run `f` with the calling thread temporarily switched into the `daens`
+diff --git a/crates/honk-core/src/dns/projection/mod.rs b/crates/honk-core/src/dns/projection/mod.rs
+index 8010c90..2d1361a 100644
+--- a/crates/honk-core/src/dns/projection/mod.rs
++++ b/crates/honk-core/src/dns/projection/mod.rs
+@@ -369,6 +369,19 @@ impl RoutingProjection {
+         })
+     }
+ 
++    pub(crate) fn cached_domain_bitmap(
++        &self,
++        ip: IpAddr,
++        router: &Router,
++        generation: u64,
++    ) -> Option<DomainRouting> {
++        let mut state = self.state.lock();
++        if check_packet_authority(&state, router, generation).is_err() {
++            return None;
++        }
++        state.bitmap(ip)
++    }
++
+     #[cfg(test)]
+     pub(crate) fn packet_bitmap(
+         &self,
 diff --git a/crates/honk-core/src/dns/service/name_resolution.rs b/crates/honk-core/src/dns/service/name_resolution.rs
 index 86c9456..a61a84e 100644
 --- a/crates/honk-core/src/dns/service/name_resolution.rs
@@ -10913,7 +11961,7 @@ index 657085a..d5833af 100644
  }
  
 diff --git a/crates/honk-core/src/native_api.rs b/crates/honk-core/src/native_api.rs
-index 0c4c2db..bca26c7 100644
+index 0c4c2db..dbd8185 100644
 --- a/crates/honk-core/src/native_api.rs
 +++ b/crates/honk-core/src/native_api.rs
 @@ -6,6 +6,7 @@ pub(crate) mod catalog;
@@ -10993,6 +12041,85 @@ index 0c4c2db..bca26c7 100644
              subscription_db,
              usage,
              ui: ui::load(&settings.ui).await?,
+@@ -656,7 +696,11 @@ impl Ord for Candidate {
+     }
+ }
+ 
+-fn connection(entry: &ConnectionEntry, full: bool) -> Connection {
++fn connection(
++    entry: &ConnectionEntry,
++    attribution: Option<&crate::connection_tracker::NativeAttribution>,
++    full: bool,
++) -> Connection {
+     Connection {
+         id: entry.id,
+         flow_id: entry.has_flow.then_some(entry.id),
+@@ -668,13 +712,16 @@ fn connection(entry: &ConnectionEntry, full: bool) -> Connection {
+         dst: full.then(|| entry.destination.to_string()),
+         domain: full.then(|| entry.domain.clone()),
+         outbound: entry.routed_outbound.clone(),
+-        chain: Vec::new(),
+-        chain_source: "unknown",
+-        rule_id: None,
+-        rule_expression: None,
+-        rule_source: crate::observe::vocab::RuleSource::Unknown,
++        chain: attribution.map_or_else(Vec::new, |item| item.chain.clone()),
++        chain_source: attribution.map_or("unknown", |item| item.chain_source),
++        rule_id: attribution.and_then(|item| item.rule_id.clone()),
++        rule_expression: attribution.and_then(|item| item.rule_expression.clone()),
++        rule_source: attribution
++            .map_or(crate::observe::vocab::RuleSource::Unknown, |item| {
++                item.rule_source
++            }),
+         ingress: None,
+-        domain_source: None,
++        domain_source: attribution.and_then(|item| item.domain_source),
+         started_at: None,
+         observed_by: "userspace",
+         upload_bytes: Some(entry.upload.load(Ordering::Relaxed).to_string()),
+@@ -692,7 +739,7 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
+     let mut total_tcp = 0;
+     let mut total_udp = 0;
+     let mut selected: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit);
+-    state.tracker.visit(|entry| {
++    state.tracker.visit_native(|entry, attribution| {
+         let tcp = match entry.network {
+             "tcp" => true,
+             "udp" => false,
+@@ -719,7 +766,7 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
+             observed: entry.start_time,
+             started_at: entry.started_at,
+             tcp,
+-            value: connection(entry, full),
++            value: connection(entry, attribution, full),
+         });
+     });
+     let truncated = total_tcp + total_udp > selected.len() as u64;
+@@ -730,12 +777,18 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
+         let value = &mut entry.value;
+         let found = value.flow_id.as_ref().and_then(|id| {
+             state.observation.core.flows.with_summary(id, |summary| {
+-                value.chain.clone_from(&summary.chain);
+-                value.chain_source = summary.chain_source;
+-                value.rule_id.clone_from(&summary.rule_id);
+-                value.rule_expression.clone_from(&summary.rule_expression);
+-                value.rule_source = summary.rule_source;
+-                value.domain_source = summary.domain_source;
++                if summary.chain_source != "unknown" || value.chain_source == "unknown" {
++                    value.chain.clone_from(&summary.chain);
++                    value.chain_source = summary.chain_source;
++                }
++                if summary.rule_id.is_some() || value.rule_id.is_none() {
++                    value.rule_id.clone_from(&summary.rule_id);
++                    value.rule_expression.clone_from(&summary.rule_expression);
++                    value.rule_source = summary.rule_source;
++                }
++                if summary.domain_source.is_some() {
++                    value.domain_source = summary.domain_source;
++                }
+                 value.started_at = Some(summary.started_at.clone());
+             })
+         });
 diff --git a/crates/honk-core/src/native_api/config/coordinator/geodata.rs b/crates/honk-core/src/native_api/config/coordinator/geodata.rs
 index eaebf19..7a64079 100644
 --- a/crates/honk-core/src/native_api/config/coordinator/geodata.rs
@@ -14003,6 +15130,27 @@ index daa3934..773ef9f 100644
      buf: &[u8],
      mut visit: impl FnMut(u16, &[u8]) -> io::Result<()>,
  ) -> io::Result<()> {
+diff --git a/crates/honk-core/src/observe/flows.rs b/crates/honk-core/src/observe/flows.rs
+index a3df9a3..7bc18e1 100644
+--- a/crates/honk-core/src/observe/flows.rs
++++ b/crates/honk-core/src/observe/flows.rs
+@@ -681,6 +681,16 @@ fn bounded_display(value: &str, redacted: &mut bool, overflow: &mut bool) -> Opt
+     Some(value[..end].to_owned())
+ }
+ 
++pub(crate) fn sanitize_display(value: &str) -> Option<String> {
++    let mut redacted = false;
++    let mut overflow = false;
++    bounded_display(value, &mut redacted, &mut overflow)
++}
++
++pub(crate) fn sanitize_rule_id(value: &str) -> Option<String> {
++    safe_text(value).then(|| value.to_owned())
++}
++
+ fn safe_text(value: &str) -> bool {
+     !value.is_empty()
+         && value.len() <= MAX_TEXT
 diff --git a/crates/honk-core/src/subscription.rs b/crates/honk-core/src/subscription.rs
 index 1d3a9a8..0f1bfd4 100644
 --- a/crates/honk-core/src/subscription.rs

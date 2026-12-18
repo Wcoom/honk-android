@@ -696,7 +696,11 @@ impl Ord for Candidate {
     }
 }
 
-fn connection(entry: &ConnectionEntry, full: bool) -> Connection {
+fn connection(
+    entry: &ConnectionEntry,
+    attribution: Option<&crate::connection_tracker::NativeAttribution>,
+    full: bool,
+) -> Connection {
     Connection {
         id: entry.id,
         flow_id: entry.has_flow.then_some(entry.id),
@@ -708,13 +712,16 @@ fn connection(entry: &ConnectionEntry, full: bool) -> Connection {
         dst: full.then(|| entry.destination.to_string()),
         domain: full.then(|| entry.domain.clone()),
         outbound: entry.routed_outbound.clone(),
-        chain: Vec::new(),
-        chain_source: "unknown",
-        rule_id: None,
-        rule_expression: None,
-        rule_source: crate::observe::vocab::RuleSource::Unknown,
+        chain: attribution.map_or_else(Vec::new, |item| item.chain.clone()),
+        chain_source: attribution.map_or("unknown", |item| item.chain_source),
+        rule_id: attribution.and_then(|item| item.rule_id.clone()),
+        rule_expression: attribution.and_then(|item| item.rule_expression.clone()),
+        rule_source: attribution
+            .map_or(crate::observe::vocab::RuleSource::Unknown, |item| {
+                item.rule_source
+            }),
         ingress: None,
-        domain_source: None,
+        domain_source: attribution.and_then(|item| item.domain_source),
         started_at: None,
         observed_by: "userspace",
         upload_bytes: Some(entry.upload.load(Ordering::Relaxed).to_string()),
@@ -732,7 +739,7 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
     let mut total_tcp = 0;
     let mut total_udp = 0;
     let mut selected: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit);
-    state.tracker.visit(|entry| {
+    state.tracker.visit_native(|entry, attribution| {
         let tcp = match entry.network {
             "tcp" => true,
             "udp" => false,
@@ -759,7 +766,7 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
             observed: entry.start_time,
             started_at: entry.started_at,
             tcp,
-            value: connection(entry, full),
+            value: connection(entry, attribution, full),
         });
     });
     let truncated = total_tcp + total_udp > selected.len() as u64;
@@ -770,12 +777,18 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
         let value = &mut entry.value;
         let found = value.flow_id.as_ref().and_then(|id| {
             state.observation.core.flows.with_summary(id, |summary| {
-                value.chain.clone_from(&summary.chain);
-                value.chain_source = summary.chain_source;
-                value.rule_id.clone_from(&summary.rule_id);
-                value.rule_expression.clone_from(&summary.rule_expression);
-                value.rule_source = summary.rule_source;
-                value.domain_source = summary.domain_source;
+                if summary.chain_source != "unknown" || value.chain_source == "unknown" {
+                    value.chain.clone_from(&summary.chain);
+                    value.chain_source = summary.chain_source;
+                }
+                if summary.rule_id.is_some() || value.rule_id.is_none() {
+                    value.rule_id.clone_from(&summary.rule_id);
+                    value.rule_expression.clone_from(&summary.rule_expression);
+                    value.rule_source = summary.rule_source;
+                }
+                if summary.domain_source.is_some() {
+                    value.domain_source = summary.domain_source;
+                }
                 value.started_at = Some(summary.started_at.clone());
             })
         });

@@ -113,10 +113,25 @@ pub(crate) enum CloseAction {
     },
 }
 
+/// Native API connection attribution frozen at admission time, independent of
+/// on-demand flow recording (`RecorderMode::Auto`) and `FlowStore` retention.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "native-api"), allow(dead_code))]
+pub(crate) struct NativeAttribution {
+    pub(crate) chain: Vec<String>,
+    pub(crate) chain_source: &'static str,
+    pub(crate) rule_id: Option<String>,
+    pub(crate) rule_expression: Option<String>,
+    pub(crate) rule_source: crate::observe::vocab::RuleSource,
+    pub(crate) domain_source: Option<crate::observe::vocab::DomainSource>,
+}
+
 pub(crate) struct ConnectionOwner {
     pub(crate) signal: Arc<CloseSignal>,
     pub(crate) action: CloseAction,
     pub(crate) groups: Vec<String>,
+    #[cfg_attr(not(feature = "native-api"), allow(dead_code))]
+    pub(crate) attribution: Option<Box<NativeAttribution>>,
 }
 
 struct TrackedConnection {

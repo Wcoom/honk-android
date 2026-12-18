@@ -702,6 +702,7 @@ impl ControlPlaneHandle {
                 };
                 let rule_traffic = route.rule_traffic(rule_generation);
                 observation.routed(&mut route);
+                let routed_outbound = route.outbound.clone();
                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
                 let matched_rule = route.matched_rule.take();
                 let kernel_group = handoff_group
@@ -1023,6 +1024,19 @@ impl ControlPlaneHandle {
                         generation_config,
                         close_catalog.as_ref().map(|catalog| &catalog.groups),
                     );
+                    let attribution = self.build_native_attribution(
+                        &published,
+                        close_catalog.as_deref(),
+                        &observation,
+                        rule_traffic,
+                        &routed_outbound,
+                        &conn_info,
+                        &selection_chain,
+                        &target,
+                        target_domain
+                            .as_ref()
+                            .and_then(|_| super::observation::tcp_domain_source(&sniff_result)),
+                    );
                     flow.track_if_enabled(
                         observed_id,
                         |id| {
@@ -1045,6 +1059,7 @@ impl ControlPlaneHandle {
                             signal: Arc::clone(close),
                             action: CloseAction::Tcp,
                             groups,
+                            attribution,
                         },
                     )
                 } else {

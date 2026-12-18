@@ -22,9 +22,29 @@ impl ConnectionTracker {
     }
 
     /// The visitor must not re-enter the tracker or acquire control-plane locks.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn visit(&self, mut visitor: impl FnMut(&ConnectionEntry)) {
         for entry in &self.entries {
             visitor(&entry.value().entry);
+        }
+    }
+
+    /// Visits each live connection together with its admission-time native attribution.
+    /// The visitor must not re-enter the tracker or acquire control-plane locks.
+    #[cfg_attr(not(feature = "native-api"), allow(dead_code))]
+    pub(crate) fn visit_native(
+        &self,
+        mut visitor: impl FnMut(&ConnectionEntry, Option<&NativeAttribution>),
+    ) {
+        for entry in &self.entries {
+            let tracked = entry.value();
+            visitor(
+                &tracked.entry,
+                tracked
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| owner.attribution.as_deref()),
+            );
         }
     }
 

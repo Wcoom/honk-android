@@ -870,3 +870,161 @@ async fn a_routed_flow_reports_the_captured_leaf() -> anyhow::Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn native_tcp_connections_keep_chain_and_rule_without_flow_recording_and_after_eviction()
+-> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // 1. Proxy chain with flow recording disabled (record_flows = false):
+        // `/api/v1/connections` still exposes frozen evaluation chain & rule attribution.
+        let mut fixture = Fixture::with_config("peer", "ip", false, |config| {
+            config.routing = honk_config::parser::parse_dae_config(
+                "routing { l4proto(tcp) -> outer\n fallback: block }",
+            )
+            .unwrap()
+            .routing;
+        })
+        .await?;
+        let (mut upstream, _) = fixture.listener.accept().await?;
+        let mut greeting = [0; 3];
+        upstream.read_exact(&mut greeting).await?;
+        upstream.write_all(&[5, 0]).await?;
+        let mut connect = [0; 10];
+        upstream.read_exact(&mut connect).await?;
+        upstream
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+            .await?;
+        fixture.client.write_all(b"hi").await?;
+        let mut req = [0; 2];
+        upstream.read_exact(&mut req).await?;
+
+        let catalog = fixture.handle.native.as_ref().unwrap().catalog.snapshot();
+        let leaf_id = fixture
+            .handle
+            .published
+            .load()
+            .config
+            .nodes
+            .iter()
+            .find(|node| node.name == "peer")
+            .unwrap()
+            .id
+            .to_string();
+        let instance_id = fixture.handle.native.as_ref().unwrap().instance_id().to_owned();
+        let expected_chain = serde_json::json!([
+            catalog.groups["outer"],
+            catalog.groups["inner"],
+            leaf_id
+        ]);
+        let expected_rule_id = format!("{instance_id}:0:rule:0");
+
+        // Mutate live selector to verify connection attribution stays frozen at admission.
+        fixture
+            .handle
+            .published
+            .load()
+            .group_manager
+            .set_selector_choice(
+                "inner",
+                "block",
+                honk_outbound::group::SelectorNetworks::Both,
+            )
+            .unwrap();
+
+        let connections: Value = fixture
+            .http
+            .get(format!("{}/connections?detail=full", fixture.api))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let row = &connections["tcp"][0];
+        assert!(row["flow_id"].is_null());
+        assert_eq!(row["outbound"], "outer");
+        assert_eq!(row["chain"], expected_chain);
+        assert_eq!(row["chain_source"], "evaluation");
+        assert_eq!(row["rule_id"], expected_rule_id);
+        assert_eq!(row["rule_expression"], "l4proto(tcp)");
+        assert_eq!(row["rule_source"], "recomputed");
+        fixture.client.shutdown().await?;
+        upstream.shutdown().await?;
+        (&mut fixture.task).await??;
+        fixture.finish_removals().await?;
+        fixture.server.shutdown().await;
+
+        // 2. Direct outbound with flow recording disabled: chain is empty but
+        // chain_source is explicitly "evaluation" (not "unknown") and rule is populated.
+        let mut direct_fixture = Fixture::with_recording("direct", "ip", false).await?;
+        let (mut direct_up, _) = direct_fixture.listener.accept().await?;
+        direct_fixture.client.write_all(b"ok").await?;
+        let mut buf = [0; 2];
+        direct_up.read_exact(&mut buf).await?;
+        let direct_conns: Value = direct_fixture
+            .http
+            .get(format!("{}/connections?detail=full", direct_fixture.api))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let direct_row = &direct_conns["tcp"][0];
+        assert!(direct_row["flow_id"].is_null());
+        assert_eq!(direct_row["outbound"], "outer");
+        assert_eq!(direct_row["chain"], serde_json::json!([]));
+        assert_eq!(direct_row["chain_source"], "evaluation");
+        assert_eq!(direct_row["rule_expression"], "fallback");
+        assert_eq!(direct_row["rule_source"], "recomputed");
+        direct_fixture.client.shutdown().await?;
+        direct_up.shutdown().await?;
+        (&mut direct_fixture.task).await??;
+        direct_fixture.finish_removals().await?;
+        direct_fixture.server.shutdown().await;
+
+        // 3. Recorded flow whose FlowStore record is cleared while the connection stays active
+        // (simulating RecorderMode::Auto grace timeout or ring eviction): attribution survives.
+        let mut evicted = Fixture::new("peer", "ip").await?;
+        let (mut evicted_up, _) = evicted.listener.accept().await?;
+        let mut greeting = [0; 3];
+        evicted_up.read_exact(&mut greeting).await?;
+        evicted_up.write_all(&[5, 0]).await?;
+        let mut connect = [0; 10];
+        evicted_up.read_exact(&mut connect).await?;
+        evicted_up
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+            .await?;
+        evicted.client.write_all(b"go").await?;
+        let mut req = [0; 2];
+        evicted_up.read_exact(&mut req).await?;
+        let before = evicted.flow("active").await?;
+        evicted
+            .handle
+            .native
+            .as_ref()
+            .unwrap()
+            .flows
+            .set_recording(false);
+        let after_evict: Value = evicted
+            .http
+            .get(format!("{}/connections?detail=full", evicted.api))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let row = &after_evict["tcp"][0];
+        assert_eq!(row["flow_id"], before["id"]);
+        assert_eq!(row["chain"], before["chain"]);
+        assert_eq!(row["chain_source"], "evaluation");
+        assert_eq!(row["rule_id"], before["rule_id"]);
+        assert_eq!(row["rule_expression"], "fallback");
+        assert_eq!(row["rule_source"], "recomputed");
+        evicted.client.shutdown().await?;
+        evicted_up.shutdown().await?;
+        (&mut evicted.task).await??;
+        evicted.finish_removals().await?;
+        evicted.server.shutdown().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
