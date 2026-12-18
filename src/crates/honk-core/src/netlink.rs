@@ -658,12 +658,40 @@ impl NlSock {
     /// Create an L2 netkit pair when supported, otherwise a veth pair.
     pub(crate) fn add_link_pair(&mut self, name: &str, peer: &str) -> io::Result<LinkPairKind> {
         match self.add_netkit_pair(name, peer) {
-            Ok(()) => Ok(LinkPairKind::Netkit),
+            Ok(()) => {
+                tracing::info!(name, peer, "[K5X-DIAG] created netkit link pair");
+                Ok(LinkPairKind::Netkit)
+            }
             Err(error) if netkit_unavailable(&error) => {
-                self.add_veth_pair(name, peer)?;
+                tracing::info!(
+                    name,
+                    peer,
+                    raw_os_error = ?error.raw_os_error(),
+                    error = %error,
+                    "[K5X-DIAG] netkit unavailable (expected on Linux < 6.7); falling back to veth pair"
+                );
+                self.add_veth_pair(name, peer).map_err(|veth_err| {
+                    tracing::error!(
+                        name,
+                        peer,
+                        raw_os_error = ?veth_err.raw_os_error(),
+                        error = %veth_err,
+                        "[K5X-DIAG] add_veth_pair fallback failed"
+                    );
+                    veth_err
+                })?;
                 Ok(LinkPairKind::Veth)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                tracing::error!(
+                    name,
+                    peer,
+                    raw_os_error = ?error.raw_os_error(),
+                    error = %error,
+                    "[K5X-DIAG] add_netkit_pair failed with unexpected error"
+                );
+                Err(error)
+            }
         }
     }
 

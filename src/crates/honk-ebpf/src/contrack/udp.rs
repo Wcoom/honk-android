@@ -331,6 +331,7 @@ pub fn renew_udp_reply(
 }
 
 /// Returns an invocation-local snapshot after publication, never a map payload pointer.
+#[cfg_attr(feature = "compat-5x", inline(always))]
 fn __mark_udp_seen(
     key: *const TuplesKey,
     is_wan_ingress_direction: u8,
@@ -475,6 +476,7 @@ pub fn reverse_udp_available(key: &TuplesKey, learn: bool) -> bool {
 }
 
 // Keep reversed tuple storage off the LAN classifier's near-limit stack.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(never)]
 pub fn local_udp_reply_seen(key: &TuplesKey) -> bool {
     if super::is_short_lived_udp_traffic(key) {
@@ -485,7 +487,22 @@ pub fn local_udp_reply_seen(key: &TuplesKey) -> bool {
     lookup_udp_seen(&reversed).is_some_and(|state| state.is_wan_ingress_direction != 0)
 }
 
-#[inline(never)]
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+pub fn local_udp_reply_seen(key: &TuplesKey) -> bool {
+    if super::is_short_lived_udp_traffic(key) {
+        return false;
+    }
+    let Some(compat) = crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) else {
+        return false;
+    };
+    let reversed = unsafe { &mut (*compat).reversed_key };
+    super::copy_reversed_tuples(key, reversed);
+    lookup_udp_seen(reversed).is_some_and(|state| state.is_wan_ingress_direction != 0)
+}
+
+#[cfg_attr(feature = "compat-5x", inline(always))]
+#[cfg_attr(not(feature = "compat-5x"), inline(never))]
 pub fn observe_local_udp_reply(key: &TuplesKey, reversed: &mut TuplesKey) {
     if super::is_short_lived_udp_traffic(key) || !crate::new_flow_limit::try_acquire(&key.src_ip) {
         return;

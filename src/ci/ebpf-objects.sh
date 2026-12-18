@@ -18,7 +18,7 @@ trap 'exit 1' HUP INT TERM
 
 # Each row selects both the producer's Cargo bin and the consumer's include_bytes! binding.
 objects='honk-host:HONK_HOST_EBPF_OBJECT honk-tun:HONK_TUN_EBPF_OBJECT'
-if [ "$profile" = legacy-tc ]; then objects="honk-ebpf:HONK_EBPF_OBJECT $objects"; fi
+if [ "$profile" = legacy-tc ]; then objects="honk-ebpf:HONK_EBPF_OBJECT honk-ebpf-compat:HONK_EBPF_COMPAT_OBJECT $objects"; fi
 inputs="$ebpf/src $ebpf/.cargo/config.toml $ebpf/Cargo.toml $ebpf/Cargo.lock $ebpf/rust-toolchain.toml crates/honk-ebpf-common/src crates/honk-ebpf-common/Cargo.toml Cargo.toml crates/honk-core/build.rs ci/ebpf-objects.sh"
 # Relative names and content survive artifact downloads, checkout paths and mtime changes.
 find $inputs -type f -exec sha256sum '{}' + > "$work/input-files"
@@ -49,7 +49,12 @@ verify() {
 build() {
     [ -z "${HONK_EBPF_PREBUILT_DIR:-}" ] || { echo 'external prebuilt input is read-only' >&2; exit 1; }
     set --
-    for entry in $objects; do set -- "$@" --bin "${entry%:*}"; done
+    for entry in $objects; do
+        name=${entry%:*}
+        if [ "$name" != honk-ebpf-compat ]; then
+            set -- "$@" --bin "$name"
+        fi
+    done
     # Resolve from the tracked pin without letting optional host-only dependencies rewrite it.
     cp "$ebpf/Cargo.lock" "$work/Cargo.lock"
     (
@@ -63,7 +68,9 @@ build() {
     staging=$(mktemp -d "$bundle/.build-XXXXXXXX")
     trap 'rm -rf "$work" "$staging"' EXIT
     for entry in $objects; do
-        name=${entry%:*}; staged="$staging/$name"
+        name=${entry%:*}
+        [ "$name" = honk-ebpf-compat ] && continue
+        staged="$staging/$name"
         if [ "$name" = honk-host ] && [ "$(wc -c < "$raw/$name")" -ge 32768 ]; then
             sysroot=$(rustc "+$channel" --print sysroot)
             host=$(rustc "+$channel" --print host-tuple)
@@ -71,6 +78,19 @@ build() {
         else
             cp "$raw/$name" "$staged"
         fi
+    done
+    if [ "$profile" = legacy-tc ]; then
+        (
+            cd "$ebpf"
+            unset RUSTC RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER CLIPPY_ARGS
+            for key in $(env | sed -n 's/^\(CARGO_PROFILE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$key"; done
+            export CARGO_TARGET_DIR="$root/$ebpf/target" CARGO_RESOLVER_LOCKFILE_PATH="$work/Cargo.lock"
+            cargo "+$channel" build --release -Zbuild-std=core --target bpfel-unknown-none --bin honk-ebpf --features compat-5x
+        )
+        cp "$raw/honk-ebpf" "$staging/honk-ebpf-compat"
+    fi
+    for entry in $objects; do
+        name=${entry%:*}; staged="$staging/$name"
         valid_elf "$name" "$staged" || { echo "invalid built $name" >&2; exit 1; }
         receipt "$name" "$staged" > "$staging/$name.receipt"
         mv "$staged" "$bundle/$name"

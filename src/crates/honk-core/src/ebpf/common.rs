@@ -11,20 +11,53 @@ pub(crate) enum PnameCaptureMode {
 
 /// Load the actual selected capture pair before attaching either program.
 pub(crate) fn load_pair(bpf: &mut aya::Ebpf, sock_name: &str, sock_addr_name: &str) -> bool {
-    let sock_ok = bpf
-        .program_mut(sock_name)
-        .and_then(|program| {
-            let program: &mut CgroupSock = program.try_into().ok()?;
-            program.load().ok()
-        })
-        .is_some();
+    let sock_ok = match bpf.program_mut(sock_name) {
+        Some(program) => match TryInto::<&mut CgroupSock>::try_into(program) {
+            Ok(program) => match program.load() {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        program = sock_name,
+                        error = %err,
+                        "[K5X-DIAG] process_name load_pair CgroupSock load failed"
+                    );
+                    false
+                }
+            },
+            Err(err) => {
+                tracing::warn!(program = sock_name, error = %err, "[K5X-DIAG] load_pair wrong prog type");
+                false
+            }
+        },
+        None => {
+            tracing::warn!(program = sock_name, "[K5X-DIAG] load_pair program missing");
+            false
+        }
+    };
     if !sock_ok {
         return false;
     }
-    bpf.program_mut(sock_addr_name)
-        .and_then(|program| {
-            let program: &mut CgroupSockAddr = program.try_into().ok()?;
-            program.load().ok()
-        })
-        .is_some()
+    match bpf.program_mut(sock_addr_name) {
+        Some(program) => match TryInto::<&mut CgroupSockAddr>::try_into(program) {
+            Ok(program) => match program.load() {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        program = sock_addr_name,
+                        error = %err,
+                        "[K5X-DIAG] process_name load_pair CgroupSockAddr load failed"
+                    );
+                    false
+                }
+            },
+            Err(err) => {
+                tracing::warn!(program = sock_addr_name, error = %err, "[K5X-DIAG] load_pair wrong prog type");
+                false
+            }
+        },
+        None => {
+            tracing::warn!(program = sock_addr_name, "[K5X-DIAG] load_pair program missing");
+            false
+        }
+    }
 }

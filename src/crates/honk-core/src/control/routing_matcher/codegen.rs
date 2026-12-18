@@ -35,6 +35,8 @@ const R8: u8 = 8;
 const R9: u8 = 9;
 const R10: u8 = 10;
 const MAP_LOOKUP_ELEM: i32 = 1;
+const TAIL_CALL_HELPER: i32 = 12;
+const TC_ACT_SHOT_IMM: i32 = 2;
 const BPF_INSTRUCTION_CAPACITY: usize = 1_000_000;
 const PSEUDO_MAP_FD: u8 = 1;
 /// Bytes of one `DomainRouting` bitmap, copied out of a map value.
@@ -43,6 +45,12 @@ const FACT_BYTES: i16 = (ROUTING_FACT_CAPACITY / 8) as i16;
 const STACK_KEY: i16 = -(4 * FACT_BYTES) - 32;
 /// Domain lookup key: the 16-byte destination address.
 const STACK_DOMAIN_KEY: i16 = STACK_KEY - 16;
+/// Compat-5x tail-call spilled `__sk_buff *ctx` pointer (8 bytes).
+const STACK_TC_CTX: i16 = STACK_DOMAIN_KEY - 8;
+/// Compat-5x tail-call spilled `ParsedPacket *pkt` map value pointer (8 bytes).
+const STACK_TC_PKT: i16 = STACK_TC_CTX - 8;
+/// Compat-5x tail-call map lookup key `0u32` (4 bytes, 8-byte aligned slot).
+const STACK_TC_ZERO: i16 = STACK_TC_PKT - 8;
 const INPUT_SRC_IP: i16 = std::mem::offset_of!(RoutingInput, src_ip) as i16;
 const INPUT_DST_IP: i16 = std::mem::offset_of!(RoutingInput, dst_ip) as i16;
 const INPUT_MAC: i16 = std::mem::offset_of!(RoutingInput, mac) as i16;
@@ -96,6 +104,18 @@ pub struct RoutingMapFds {
     pub source_v6: i32,
     pub mac: i32,
     pub domain: i32,
+}
+
+/// Map FDs and `ParsedPacket` byte offsets for a standalone `BPF_PROG_TYPE_SCHED_CLS`
+/// tail-call routing program (`compat-5x` mode, Linux 5.4 / 5.10 / 5.15 without freplace).
+#[derive(Debug, Clone, Copy)]
+pub struct TailCallRoutingFds {
+    pub pkt_scratch_map: i32,
+    pub stage_prog_array: i32,
+    pub input_offset: i16,
+    pub output_offset: i16,
+    pub status_offset: i16,
+    pub cont_offset: i16,
 }
 
 #[derive(Debug, Clone)]
@@ -293,6 +313,11 @@ impl Assembler {
         self.emit(BPF_JMP | BPF_CALL, 0, 0, 0, helper)?;
         Ok(())
     }
+    fn load_map_fd_reg(&mut self, dst: u8, fd: i32) -> anyhow::Result<()> {
+        self.emit(BPF_LD | BPF_DW | BPF_IMM, dst, PSEUDO_MAP_FD, 0, fd)?;
+        self.emit(0, 0, 0, 0, 0)?;
+        Ok(())
+    }
     fn exit(&mut self) -> anyhow::Result<()> {
         self.emit(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)?;
         Ok(())
@@ -325,7 +350,39 @@ pub fn emit_routing_program(
     plan: &RoutingPushPlan,
     fds: RoutingMapFds,
 ) -> anyhow::Result<RoutingBytecode> {
-    emit_routing_program_inner(plan, fds, false, false, false, true)
+    emit_routing_program_inner(plan, fds, false, false, false, true, None)
+}
+
+/// Emit a standalone `BPF_PROG_TYPE_SCHED_CLS` tail-call routing program for
+/// Linux 5.4 / 5.10 / 5.15 kernels that lack ARM64 BPF trampoline (`freplace`).
+///
+/// Entry: `R1 = *mut __sk_buff`. Looks up `PKT_SCRATCH_KEY[0]`, sets
+/// `R6 = &pkt.routing_input` and `R7 = &pkt.route_witness.output`, runs the
+/// exact same compiled rule body, stores status `0` into `pkt.route_status`,
+/// and tail-calls `COMPAT_STAGE_PROGS[pkt.route_cont_id]`.
+pub fn emit_tailcall_routing_program(
+    plan: &RoutingPushPlan,
+    fds: RoutingMapFds,
+    tail_call: TailCallRoutingFds,
+) -> anyhow::Result<RoutingBytecode> {
+    ensure!(
+        tail_call.pkt_scratch_map >= 0,
+        "invalid pkt_scratch_map fd {}",
+        tail_call.pkt_scratch_map
+    );
+    ensure!(
+        tail_call.stage_prog_array >= 0,
+        "invalid stage_prog_array fd {}",
+        tail_call.stage_prog_array
+    );
+    ensure!(
+        tail_call.input_offset >= 0
+            && tail_call.output_offset >= 0
+            && tail_call.status_offset >= 0
+            && tail_call.cont_offset >= 0,
+        "tail-call ParsedPacket offsets must be non-negative"
+    );
+    emit_routing_program_inner(plan, fds, false, false, false, true, Some(tail_call))
 }
 
 /// Host callers reserve the output's unused trace payload as scratch under their busy guard.
@@ -334,7 +391,7 @@ pub fn emit_host_routing_program(
     plan: &RoutingPushPlan,
     fds: RoutingMapFds,
 ) -> anyhow::Result<RoutingBytecode> {
-    emit_routing_program_inner(plan, fds, true, false, false, true)
+    emit_routing_program_inner(plan, fds, true, false, false, true, None)
 }
 
 /// Emit gateway classification using canonical predicates and map-backed scratch.
@@ -355,6 +412,7 @@ pub fn emit_gateway_routing_program(
         true,
         dns_shadow && plan.has_domain_rules,
         allow_process,
+        None,
     )
     .map_err(std::io::Error::other)?;
     Ok(GatewayBytecode {
@@ -438,6 +496,7 @@ fn emit_routing_program_inner(
     gateway: bool,
     dns_shadow: bool,
     allow_process: bool,
+    tail_call: Option<TailCallRoutingFds>,
 ) -> anyhow::Result<RoutingBytecode> {
     validate_plan(plan)?;
     validate_map_fds(&fds, !gateway)?;
@@ -449,16 +508,37 @@ fn emit_routing_program_inner(
     } else {
         plan.trace_layout()
     };
+    let tail_call_epilogue = tail_call.map(|tc| (asm.label(), tc));
     asm.source(0, "routing function prologue");
-    for register in [R1, R2] {
-        let nonnull = asm.label();
-        asm.jump(BPF_JNE, register, 0, nonnull)?;
-        asm.mov_imm(R0, -libc::EFAULT)?;
+    if let Some((_, tc)) = tail_call_epilogue {
+        // Standalone SCHED_CLS entry: R1 is `*mut __sk_buff`.
+        asm.stx_dw(R10, R1, STACK_TC_CTX)?;
+        asm.st_imm(R10, STACK_TC_ZERO, 0)?;
+        asm.load_map_fd_reg(R1, tc.pkt_scratch_map)?;
+        asm.mov_reg(R2, R10)?;
+        asm.add_imm(R2, i32::from(STACK_TC_ZERO))?;
+        asm.call(MAP_LOOKUP_ELEM)?;
+        let pkt_ok = asm.label();
+        asm.jump(BPF_JNE, R0, 0, pkt_ok)?;
+        asm.mov_imm(R0, TC_ACT_SHOT_IMM)?;
         asm.exit()?;
-        asm.bind(nonnull);
+        asm.bind(pkt_ok);
+        asm.stx_dw(R10, R0, STACK_TC_PKT)?;
+        asm.mov_reg(R6, R0)?;
+        asm.add_imm(R6, i32::from(tc.input_offset))?;
+        asm.mov_reg(R7, R0)?;
+        asm.add_imm(R7, i32::from(tc.output_offset))?;
+    } else {
+        for register in [R1, R2] {
+            let nonnull = asm.label();
+            asm.jump(BPF_JNE, register, 0, nonnull)?;
+            asm.mov_imm(R0, -libc::EFAULT)?;
+            asm.exit()?;
+            asm.bind(nonnull);
+        }
+        asm.mov_reg(R6, R1)?;
+        asm.mov_reg(R7, R2)?;
     }
-    asm.mov_reg(R6, R1)?;
-    asm.mov_reg(R7, R2)?;
     if asm.host_scratch {
         asm.mov_reg(R9, R2)?;
         asm.add_imm(R9, i32::from(HOST_SCRATCH_END))?;
@@ -495,6 +575,7 @@ fn emit_routing_program_inner(
     let domain_reroute = plan.features & ROUTING_FEATURE_DOMAIN_REROUTE != 0;
     let mut domain_prefix = false;
     let mut trace_slot = 0;
+    let mut unconditional_match = false;
     for rule in &plan.rules {
         let rule_slot = trace_slot;
         trace_slot += 1 + rule.conditions.len();
@@ -582,32 +663,52 @@ fn emit_routing_program_inner(
             emit_trace_or(&mut asm, TRACE_FLAGS, ROUTE_TRACE_COMPLETE)?;
             if gateway {
                 emit_gateway_terminal(&mut asm, rule.action, dns_shadow)?;
+            } else if let Some((epilogue, _)) = tail_call_epilogue {
+                asm.mov_imm(R0, 0)?;
+                asm.ja(epilogue)?;
             } else {
                 asm.mov_imm(R0, 0)?;
                 asm.exit()?;
             }
         }
         if !conditional {
-            return asm.finish();
+            unconditional_match = true;
+            break;
         }
         asm.bind(fail);
         emit_trace_outcome(&mut asm, rule_slot, ROUTE_TRACE_NOT_MATCHED)?;
     }
 
-    // Keep the prologue's zero MARK available to seed lazy fact areas.
-    asm.source(0, "fallback");
-    emit_trace_outcome(&mut asm, trace_slot, ROUTE_TRACE_MATCHED)?;
-    emit_action(
-        &mut asm,
-        plan.fallback,
-        None,
-        domain_reroute && !domain_prefix,
-    )?;
-    emit_trace_or(&mut asm, TRACE_FLAGS, ROUTE_TRACE_COMPLETE)?;
-    if gateway {
-        emit_gateway_terminal(&mut asm, plan.fallback, dns_shadow)?;
-    } else {
-        asm.mov_imm(R0, 0)?;
+    if !unconditional_match {
+        // Keep the prologue's zero MARK available to seed lazy fact areas.
+        asm.source(0, "fallback");
+        emit_trace_outcome(&mut asm, trace_slot, ROUTE_TRACE_MATCHED)?;
+        emit_action(
+            &mut asm,
+            plan.fallback,
+            None,
+            domain_reroute && !domain_prefix,
+        )?;
+        emit_trace_or(&mut asm, TRACE_FLAGS, ROUTE_TRACE_COMPLETE)?;
+        if gateway {
+            emit_gateway_terminal(&mut asm, plan.fallback, dns_shadow)?;
+        } else if let Some((epilogue, _)) = tail_call_epilogue {
+            asm.mov_imm(R0, 0)?;
+            asm.ja(epilogue)?;
+        } else {
+            asm.mov_imm(R0, 0)?;
+            asm.exit()?;
+        }
+    }
+    if let Some((epilogue, tc)) = tail_call_epilogue {
+        asm.bind(epilogue);
+        asm.ldx_dw(R4, R10, STACK_TC_PKT)?;
+        asm.stx_w(R4, R0, tc.status_offset)?;
+        asm.ldx_w(R3, R4, tc.cont_offset)?;
+        asm.ldx_dw(R1, R10, STACK_TC_CTX)?;
+        asm.load_map_fd_reg(R2, tc.stage_prog_array)?;
+        asm.call(TAIL_CALL_HELPER)?;
+        asm.mov_imm(R0, TC_ACT_SHOT_IMM)?;
         asm.exit()?;
     }
     asm.finish()

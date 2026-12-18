@@ -4,7 +4,72 @@
 
 use super::*;
 use crate::ebpf::common::{btf, syscall::validate_map_layout};
-use honk_ebpf_common::event::DaeEvent;
+use honk_ebpf_common::event::{
+    COMPAT_EVENT_RING_SIZE, CompatEventHead, CompatEventSlot, DaeEvent, EVENT_COMPAT_HEAD_NAME,
+    EVENT_COMPAT_SLOTS_NAME,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CompatPacketOffsets {
+    pub(super) input_offset: i16,
+    pub(super) output_offset: i16,
+    pub(super) status_offset: i16,
+    pub(super) cont_offset: i16,
+}
+
+/// Detect whether `obj` is a `compat-5x` BPF ELF (carrying `ROUTING_PROG_ARRAY`
+/// and `COMPAT_STAGE_PROGS`) and return the BTF-verified `ParsedPacket` byte
+/// offsets used by the tail-call routing JIT emitter.
+pub(super) fn detect_compat_layout(obj: &[u8]) -> anyhow::Result<Option<CompatPacketOffsets>> {
+    let object = aya_obj::Object::parse(obj)?;
+    let has_routing_prog_array = object.maps.contains_key(ROUTING_PROG_ARRAY_NAME);
+    let has_stage_progs = object.maps.contains_key(COMPAT_STAGE_PROGS_NAME);
+    if !has_routing_prog_array && !has_stage_progs {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        has_routing_prog_array && has_stage_progs,
+        "incomplete compat-5x eBPF object (missing {ROUTING_PROG_ARRAY_NAME} or {COMPAT_STAGE_PROGS_NAME})"
+    );
+    let data = object
+        .btf
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("compat-5x eBPF object BTF missing"))?
+        .to_bytes();
+    let btf = btf::Btf::parse(&data).ok_or_else(|| anyhow::anyhow!("invalid compat-5x BTF"))?;
+    let input_off = btf
+        .sized_member_offset(
+            "ParsedPacket",
+            "routing_input",
+            core::mem::size_of::<RoutingInput>() as u32,
+        )
+        .ok_or_else(|| anyhow::anyhow!("ParsedPacket.routing_input BTF offset missing"))?;
+    let witness_off = btf
+        .sized_member_offset(
+            "ParsedPacket",
+            "route_witness",
+            core::mem::size_of::<KernelRouteWitness>() as u32,
+        )
+        .ok_or_else(|| anyhow::anyhow!("ParsedPacket.route_witness BTF offset missing"))?;
+    let status_off = btf
+        .sized_member_offset("ParsedPacket", "route_status", 4)
+        .ok_or_else(|| anyhow::anyhow!("ParsedPacket.route_status BTF offset missing"))?;
+    let cont_off = btf
+        .sized_member_offset("ParsedPacket", "route_cont_id", 4)
+        .ok_or_else(|| anyhow::anyhow!("ParsedPacket.route_cont_id BTF offset missing"))?;
+    // KernelRouteWitness.output is asserted at offset 0 in honk-ebpf-common.
+    let output_off = witness_off + core::mem::offset_of!(KernelRouteWitness, output) as u32;
+    Ok(Some(CompatPacketOffsets {
+        input_offset: i16::try_from(input_off)
+            .map_err(|_| anyhow::anyhow!("ParsedPacket.routing_input offset overflow"))?,
+        output_offset: i16::try_from(output_off)
+            .map_err(|_| anyhow::anyhow!("ParsedPacket.route_witness.output offset overflow"))?,
+        status_offset: i16::try_from(status_off)
+            .map_err(|_| anyhow::anyhow!("ParsedPacket.route_status offset overflow"))?,
+        cont_offset: i16::try_from(cont_off)
+            .map_err(|_| anyhow::anyhow!("ParsedPacket.route_cont_id offset overflow"))?,
+    }))
+}
 
 pub(super) fn validate_object(obj: &[u8]) -> anyhow::Result<()> {
     let object = aya_obj::Object::parse(obj)?;
@@ -215,7 +280,12 @@ fn validate_flow_lifetime_btf(data: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn validate_loaded_maps(bpf: &Ebpf) -> anyhow::Result<()> {
+    validate_loaded_maps_with_mode(bpf, false)
+}
+
+pub(super) fn validate_loaded_maps_with_mode(bpf: &Ebpf, compat_5x: bool) -> anyhow::Result<()> {
     use aya_obj::generated::bpf_map_type::*;
     for (name, type_, key, value, count, flags) in [
         (
@@ -239,6 +309,37 @@ pub(super) fn validate_loaded_maps(bpf: &Ebpf) -> anyhow::Result<()> {
         ("ADMISSION_PRESSURE", BPF_MAP_TYPE_ARRAY, 4, 4, 1, 0),
     ] {
         validate_map_layout(bpf, name, type_, key, value, count, flags)?;
+    }
+    if compat_5x {
+        for (name, type_, key, value, count, flags) in [
+            (ROUTING_PROG_ARRAY_NAME, BPF_MAP_TYPE_PROG_ARRAY, 4, 4, 2, 0),
+            (
+                COMPAT_STAGE_PROGS_NAME,
+                BPF_MAP_TYPE_PROG_ARRAY,
+                4,
+                4,
+                COMPAT_STAGE_COUNT as u32,
+                0,
+            ),
+            (
+                EVENT_COMPAT_HEAD_NAME,
+                BPF_MAP_TYPE_ARRAY,
+                4,
+                core::mem::size_of::<CompatEventHead>() as u32,
+                1,
+                0,
+            ),
+            (
+                EVENT_COMPAT_SLOTS_NAME,
+                BPF_MAP_TYPE_ARRAY,
+                4,
+                core::mem::size_of::<CompatEventSlot>() as u32,
+                COMPAT_EVENT_RING_SIZE,
+                0,
+            ),
+        ] {
+            validate_map_layout(bpf, name, type_, key, value, count, flags)?;
+        }
     }
     Ok(())
 }
@@ -603,5 +704,93 @@ mod tests {
         let handoff_offset = proof + 32;
         data[handoff_offset..handoff_offset + 4].copy_from_slice(&328u32.to_le_bytes());
         assert!(validate(&data).is_err());
+    }
+
+    #[test]
+    fn compat_ebpf_object_satisfies_linux_5x_invariants() {
+        validate_object(crate::DEFAULT_COMPAT_BPF_OBJECT)
+            .expect("compat-5x object must pass ABI validation");
+        assert!(
+            detect_compat_layout(crate::DEFAULT_BPF_OBJECT)
+                .unwrap()
+                .is_none(),
+            "modern object must not report compat-5x layout"
+        );
+        let offsets = detect_compat_layout(crate::DEFAULT_COMPAT_BPF_OBJECT)
+            .unwrap()
+            .expect("compat-5x object must report ParsedPacket offsets");
+        assert!(offsets.input_offset > 0);
+        assert!(offsets.output_offset > offsets.input_offset);
+        assert!(offsets.status_offset > offsets.output_offset);
+        assert_eq!(offsets.cont_offset, offsets.status_offset + 4);
+
+        let object = aya_obj::Object::parse(crate::DEFAULT_COMPAT_BPF_OBJECT).unwrap();
+        // No Linux 5.8+ RINGBUF, no SOCKMAP, no 5.5+ BPF_F_MMAPABLE
+        for (name, map) in &object.maps {
+            assert_ne!(
+                map.map_type(),
+                aya_obj::generated::bpf_map_type::BPF_MAP_TYPE_SOCKMAP as u32,
+                "compat-5x must not contain SOCKMAP ({name})"
+            );
+            assert_ne!(
+                map.map_type(),
+                aya_obj::generated::bpf_map_type::BPF_MAP_TYPE_RINGBUF as u32,
+                "compat-5x must not contain RINGBUF ({name})"
+            );
+            assert_eq!(
+                map.map_flags() & 0x400,
+                0,
+                "compat-5x must not use BPF_F_MMAPABLE ({name})"
+            );
+        }
+        for stage in COMPAT_STAGE_PROGRAM_NAMES {
+            assert!(
+                object.programs.contains_key(stage),
+                "compat-5x missing tail-call stage program {stage}"
+            );
+        }
+        assert!(!object.programs.contains_key("tproxy_sk_lookup"));
+
+        // Verify every function in the ELF respects Linux 5.4/5.10 ARM64 constraints:
+        // (1) ZERO forbidden 5.5+/5.6+/5.8+/5.10+/5.15+/5.17+ helpers
+        // (2) NO function mixes bpf_tail_call (12) with BPF_PSEUDO_CALL (src_reg == 1)
+        const FORBIDDEN_HELPERS: &[i32] = &[
+            113, // bpf_probe_read_kernel (5.5+)
+            114, // bpf_probe_read_user_str (5.5+)
+            122, // bpf_get_netns_cookie (5.15+)
+            124, // bpf_sk_assign (5.6+)
+            130, 131, 132, 133, 134, // bpf_ringbuf_* (5.8+)
+            152, // bpf_redirect_neigh (5.10+)
+            155, // bpf_redirect_peer (5.10+)
+            181, // bpf_loop (5.17+)
+        ];
+        for (key, func) in &object.functions {
+            let mut has_tail_call = false;
+            let mut has_pseudo_call = false;
+            for insn in &func.instructions {
+                if insn.code == (aya_obj::generated::BPF_JMP | aya_obj::generated::BPF_CALL) as u8 {
+                    if insn.src_reg() == 1 {
+                        has_pseudo_call = true;
+                    } else if insn.src_reg() == 0 {
+                        assert!(
+                            !FORBIDDEN_HELPERS.contains(&insn.imm),
+                            "compat-5x function {:?} ({}) calls forbidden helper {}",
+                            key,
+                            func.name,
+                            insn.imm
+                        );
+                        if insn.imm == 12 {
+                            has_tail_call = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                !(has_tail_call && has_pseudo_call),
+                "compat-5x function {:?} ({}) mixes bpf_tail_call and BPF_PSEUDO_CALL (rejected on ARM64 < 6.0)",
+                key,
+                func.name
+            );
+        }
     }
 }

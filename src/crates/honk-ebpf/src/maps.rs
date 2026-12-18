@@ -1,7 +1,12 @@
 use aya_ebpf::Global;
+#[cfg(not(feature = "compat-5x"))]
 use aya_ebpf::btf_maps::{
     Array, ArrayOfMaps, HashMap, LruHashMap, LruPerCpuHashMap, PerCpuArray, RingBuf, SkStorage,
     SockMap,
+};
+#[cfg(feature = "compat-5x")]
+use aya_ebpf::btf_maps::{
+    Array, ArrayOfMaps, HashMap, LruHashMap, LruPerCpuHashMap, PerCpuArray, ProgramArray, SkStorage,
 };
 use aya_ebpf::macros::btf_map;
 use honk_ebpf_common::conn::{
@@ -9,7 +14,10 @@ use honk_ebpf_common::conn::{
     MAX_CONN_STATE_NUM, ParseTransportCtx, RetirementFence, UdpDecisionSequence,
 };
 use honk_ebpf_common::dae_ip::In6Addr;
+#[cfg(not(feature = "compat-5x"))]
 use honk_ebpf_common::event::DaeEvent;
+#[cfg(feature = "compat-5x")]
+use honk_ebpf_common::event::{COMPAT_EVENT_RING_SIZE, CompatEventHead, CompatEventSlot};
 use honk_ebpf_common::redirect_need::{
     RoutingHandoffEntry, SocketIdentity, TcpSocketBinding, TuplesKey,
 };
@@ -47,8 +55,18 @@ pub static DAE0PEER_IFINDEX: Global<u32> = Global::new(0);
 #[btf_map]
 pub static OUTBOUND_CONNECTIVITY_MAP: Array<u64, 1536, 0> = Array::new();
 
+#[cfg(not(feature = "compat-5x"))]
 #[btf_map]
 pub static LISTEN_SOCKET_MAP: SockMap<16> = SockMap::new();
+
+#[cfg(feature = "compat-5x")]
+#[btf_map]
+pub static ROUTING_PROG_ARRAY: ProgramArray<2> = ProgramArray::new();
+
+#[cfg(feature = "compat-5x")]
+#[btf_map]
+pub static COMPAT_STAGE_PROGS: ProgramArray<{ honk_ebpf_common::COMPAT_STAGE_COUNT }> =
+    ProgramArray::new();
 
 #[btf_map]
 pub static DATAPATH_STATE_MAP: Array<u32, 1, 0> = Array::new();
@@ -248,8 +266,18 @@ pub static OUTBOUND_STATS: PerCpuArray<
     { honk_ebpf_common::OUTBOUND_STATS_MAP_LEN as usize },
 > = PerCpuArray::new();
 
+#[cfg(not(feature = "compat-5x"))]
 #[btf_map]
 pub static EVENT_RINGBUF: RingBuf<DaeEvent, 262144> = RingBuf::new();
+
+#[cfg(feature = "compat-5x")]
+#[btf_map]
+pub static EVENT_COMPAT_HEAD: Array<CompatEventHead, 1> = Array::new();
+
+#[cfg(feature = "compat-5x")]
+#[btf_map]
+pub static EVENT_COMPAT_SLOTS: Array<CompatEventSlot, { COMPAT_EVENT_RING_SIZE as usize }> =
+    Array::new();
 
 #[repr(C)]
 pub struct FlowExpiryHint {
@@ -295,3 +323,39 @@ const _: () = assert!(core::mem::offset_of!(ConnSnapshotSlot, value) == 8);
 
 #[btf_map]
 pub static CONNTRACK_SNAPSHOT_MAP: PerCpuArray<ConnSnapshotSlot, 1> = PerCpuArray::new();
+
+/// Per-CPU scratch carrying live stage state across tail-calls in `compat-5x`
+/// mode (eliminates bpf-to-bpf subprograms and keeps every stage stack frame
+/// well below 512 bytes on ARM64 Linux 5.4 / 5.10 / 5.15).
+#[cfg(feature = "compat-5x")]
+#[repr(C)]
+pub struct CompatRouteState {
+    pub link_h_len: u32,
+    pub flags: u32,
+    pub routing_generation: u64,
+    pub policy_id: u32,
+    pub trace_enabled: u8,
+    pub has_handoff_pname: u8,
+    pub has_tcp_state: u8,
+    pub short_lived_udp: u8,
+    pub expired_native_direct_reuse: u8,
+    pub tcp_pub_syn: u8,
+    pub tcp_pub_claimed: u8,
+    pub _pad0: u8,
+    pub handoff_pid: u32,
+    pub handoff_pname: [u8; honk_ebpf_common::TASK_COMM_LEN],
+    pub mac: [u8; 6],
+    pub _pad1: [u8; 2],
+    pub tcp_pub_incarnation: u64,
+    pub tcp_pub_expected_incarnation: u64,
+    pub pending_meta_raw: u64,
+    pub tcp_state: ConnState,
+    pub frag_key: FragmentKey,
+    pub reversed_key: TuplesKey,
+    pub sock_tuple: aya_ebpf_bindings::bindings::bpf_sock_tuple,
+    pub fib: aya_ebpf_bindings::bindings::bpf_fib_lookup,
+}
+
+#[cfg(feature = "compat-5x")]
+#[btf_map]
+pub static COMPAT_ROUTE_STATE: PerCpuArray<CompatRouteState, 1> = PerCpuArray::new();

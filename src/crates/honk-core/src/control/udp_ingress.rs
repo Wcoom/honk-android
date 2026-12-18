@@ -330,7 +330,17 @@ impl UdpLoopState {
         let original_dst = destination.address;
         let input = IngressDatagram::new(src_addr, original_dst, data);
         let mut work = if self.requires_dns_route_mark && original_dst.port() == 53 {
-            let Some(route) = recv_meta.packet_mark.and_then(UdpDnsRoute::from_mark) else {
+            let route = if let Some(mark) = recv_meta.packet_mark {
+                UdpDnsRoute::from_mark(mark)
+            } else if !sockets::so_recvmark_available() {
+                // Linux < 5.18 lacks SO_RCVMARK (ENOPROTOOPT); `daens` xt_TPROXY
+                // already filtered by TPROXY_MARK, so resolve active generation /
+                // handoff outbound directly from TC authority.
+                self.compat_dns_route(src_addr, original_dst).await
+            } else {
+                None
+            };
+            let Some(route) = route else {
                 debug!(%src_addr, %original_dst, "Dropping UDP/53 without a valid route mark");
                 return;
             };
@@ -356,6 +366,29 @@ impl UdpLoopState {
             );
         }
         self.spawn_work(src_addr, original_dst, work);
+    }
+
+    async fn compat_dns_route(
+        &self,
+        src_addr: SocketAddr,
+        original_dst: SocketAddr,
+    ) -> Option<UdpDnsRoute> {
+        let backend = self.handle.udp_admission().await.ok()?;
+        let generation = backend.generation();
+        let key = crate::control::connection::build_tuples_key(
+            original_dst.ip(),
+            original_dst.port(),
+            src_addr.ip(),
+            src_addr.port(),
+            17,
+        );
+        if let Ok(Some(handoff)) = backend.handoff(&key)
+            && handoff.routing_generation == generation
+            && let Some(route) = UdpDnsRoute::new(handoff.result.outbound, generation)
+        {
+            return Some(route);
+        }
+        UdpDnsRoute::new(OutboundIndex::ControlPlaneRouting as u8, generation)
     }
 
     pub(super) async fn admit_routed_dns_at(

@@ -186,8 +186,24 @@ pub fn build_routing_meta_with_offload(
 #[inline(always)]
 pub fn copy_reversed_tuples(key: &TuplesKey, dst: &mut TuplesKey) {
     unsafe { honk_ebpf_common::conn::zero_in_place_volatile(dst as *mut TuplesKey) };
-    dst.dst_ip = key.src_ip;
-    dst.src_ip = key.dst_ip;
+    #[cfg(feature = "compat-5x")]
+    unsafe {
+        // Explicit 64-bit volatile word copies prevent LLVM from emitting a
+        // `memmove` subprogram call (forbidden alongside `bpf_tail_call` on ARM64 < 6.0).
+        let dst_d = core::ptr::addr_of_mut!(dst.dst_ip) as *mut u64;
+        let dst_s = core::ptr::addr_of_mut!(dst.src_ip) as *mut u64;
+        let src_s = core::ptr::addr_of!(key.src_ip) as *const u64;
+        let src_d = core::ptr::addr_of!(key.dst_ip) as *const u64;
+        core::ptr::write_volatile(dst_d, core::ptr::read_volatile(src_s));
+        core::ptr::write_volatile(dst_d.add(1), core::ptr::read_volatile(src_s.add(1)));
+        core::ptr::write_volatile(dst_s, core::ptr::read_volatile(src_d));
+        core::ptr::write_volatile(dst_s.add(1), core::ptr::read_volatile(src_d.add(1)));
+    }
+    #[cfg(not(feature = "compat-5x"))]
+    {
+        dst.dst_ip = key.src_ip;
+        dst.src_ip = key.dst_ip;
+    }
     dst.dst_port = key.src_port;
     dst.src_port = key.dst_port;
     dst.l4proto = key.l4proto;

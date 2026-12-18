@@ -164,6 +164,37 @@ impl TcpPublisher {
     pub fn acquire_fresh(&mut self) -> bool {
         self.claim() && self.select_fresh()
     }
+
+    /// Save ownership metadata into per-CPU scratch before tail-calling a
+    /// continuation stage. If the tail-call succeeds, this instance never drops
+    /// and the continuation adopts cleanup responsibility via [`Self::from_parts`];
+    /// if the tail-call fails, this instance drops normally and releases the claim.
+    #[cfg(feature = "compat-5x")]
+    #[inline(always)]
+    pub fn save_to_compat(&self, compat: &mut crate::maps::CompatRouteState) {
+        compat.tcp_pub_incarnation = self.incarnation;
+        compat.tcp_pub_expected_incarnation = self.expected_incarnation;
+        compat.tcp_pub_syn = self.syn as u8;
+        compat.tcp_pub_claimed = self.claimed;
+    }
+
+    /// Reconstruct a `TcpPublisher` transferred across a `compat-5x` tail-call.
+    #[cfg(feature = "compat-5x")]
+    #[inline(always)]
+    pub fn from_compat(key: &TuplesKey, compat: &crate::maps::CompatRouteState) -> Self {
+        let syn = match compat.tcp_pub_syn {
+            1 => TcpSyn::Fresh,
+            2 => TcpSyn::Cached,
+            _ => TcpSyn::NonSyn,
+        };
+        Self {
+            key: core::ptr::NonNull::from(key),
+            incarnation: compat.tcp_pub_incarnation,
+            expected_incarnation: compat.tcp_pub_expected_incarnation,
+            syn,
+            claimed: compat.tcp_pub_claimed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -398,6 +429,7 @@ fn publish_fresh_tcp(
 }
 
 /// Returns invocation-local scratch, never a borrowed map payload.
+#[cfg_attr(feature = "compat-5x", inline(always))]
 fn __mark_tcp_seen(
     key: *const TuplesKey,
     syn: TcpSyn,

@@ -4,6 +4,8 @@
 //! hand a fixed POD input to exactly one generation-selected extension slot;
 //! there is deliberately no interpreter or fallback evaluator here.
 
+#[cfg(feature = "compat-5x")]
+use aya_ebpf::programs::TcContext;
 #[cfg(feature = "routing-test")]
 use aya_ebpf::bindings::__sk_buff;
 
@@ -14,7 +16,9 @@ use honk_ebpf_common::{
     ROUTE_TRACE_VERSION, ROUTING_FEATURE_PROCESS, ROUTING_INPUT_ALLOW_DIRECT_FINALITY,
     ROUTING_INPUT_MAC_PRESENT, ROUTING_PROCESS_MAX_LEN, RoutingDecision, RoutingInput,
 };
-use honk_ebpf_common::{KernelRouteOutput, KernelRouteWitness};
+#[cfg(not(feature = "compat-5x"))]
+use honk_ebpf_common::KernelRouteOutput;
+use honk_ebpf_common::KernelRouteWitness;
 
 use crate::{
     errno::{EFAULT, EINVAL, ENOEXEC},
@@ -26,7 +30,9 @@ pub const OUTBOUND_BLOCK: u8 = 0x1;
 pub const OUTBOUND_CONTROL_PLANE_ROUTING: u8 = 0xFD;
 
 /// 32-bit words through the canonical effect, and of the whole map-backed output.
+#[cfg(not(feature = "compat-5x"))]
 const EFFECT_WORDS: usize = core::mem::offset_of!(KernelRouteOutput, mark_kind) / 4 + 1;
+#[cfg(not(feature = "compat-5x"))]
 const OUTPUT_WORDS: usize = core::mem::size_of::<KernelRouteOutput>() / 4;
 
 /// Both extension targets share the documented two-pointer POD ABI. Generated
@@ -34,6 +40,7 @@ const OUTPUT_WORDS: usize = core::mem::size_of::<KernelRouteOutput>() / 4;
 ///
 /// # Safety
 /// Non-null input must be readable and output writable for their ABI types.
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn honk_route_slot0(
@@ -64,6 +71,7 @@ pub unsafe extern "C" fn honk_route_slot0(
 
 /// # Safety
 /// Non-null input must be readable and output writable for their ABI types.
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn honk_route_slot1(
@@ -91,13 +99,16 @@ pub unsafe extern "C" fn honk_route_slot1(
     }
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 pub static mut ROUTING_SLOT0_ERROR: i32 = -ENOEXEC;
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 pub static mut ROUTING_SLOT1_ERROR: i32 = -(ENOEXEC + 1);
 
 /// # Safety
 /// Non-null pointers must address valid, non-overlapping state and byte arrays.
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn honk_normalize_process_step(
@@ -115,6 +126,7 @@ pub unsafe extern "C" fn honk_normalize_process_step(
 // Verify Unicode decoding independently rather than multiplying WAN parser states.
 /// # Safety
 /// Non-null input and output must address valid, non-overlapping byte arrays.
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn honk_normalize_process_name(
@@ -137,9 +149,140 @@ pub unsafe extern "C" fn honk_normalize_process_name(
     state.normalized_len() as u32
 }
 
+/// Bounded inline process-name normalizer for `compat-5x` (zero bpf2bpf subprog
+/// calls, so callers may execute `bpf_tail_call` on ARM64 Linux 5.4 / 5.10 / 5.15).
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+fn normalize_process_name_compat(
+    input: &[u8; 16],
+    output: &mut [u8; ROUTING_PROCESS_MAX_LEN],
+) -> u32 {
+    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(output as *mut _) };
+    let mut written: usize = 0;
+    let mut trimmed: usize = 0;
+    let mut i: usize = 0;
+    while i < 16 {
+        let b = unsafe { core::ptr::read_volatile(input.as_ptr().add(i)) };
+        if b == 0 {
+            break;
+        }
+        let ws = b == b' ' || (b >= 0x09 && b <= 0x0d);
+        if written != 0 || !ws {
+            let dst_idx = unsafe { core::ptr::read_volatile(&written) } & 0x0f;
+            unsafe { core::ptr::write_volatile(output.as_mut_ptr().add(dst_idx), b) };
+            written += 1;
+            if !ws {
+                trimmed = written;
+            }
+        }
+        i += 1;
+    }
+    trimmed as u32
+}
+
+/// Prepare `RoutingInput`/`KernelRouteOutput` and tail-call the active JIT
+/// `SCHED_CLS` routing slot in `ROUTING_PROG_ARRAY`, which will then tail-call
+/// `COMPAT_STAGE_PROGS[cont_id]`. Returns a negative errno only if the lookup
+/// or tail-call fails.
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+pub fn prepare_and_tail_call(
+    ctx: &TcContext,
+    pkt: &mut crate::transport::ParsedPacket,
+    compat: &mut crate::maps::CompatRouteState,
+    use_compat_pname: bool,
+    flags: u32,
+    cont_id: u32,
+) -> c_long {
+    let zero = 0u32;
+    pkt.route_witness.output.flags = 0;
+    let Some(descriptor) = ROUTING_POLICY_ROOT.get_value(0, &zero) else {
+        return -(EFAULT as c_long);
+    };
+    let generation = descriptor.generation;
+    let policy_id = descriptor.trace_policy;
+    let trace_enabled = policy_id != 0 && flags & DATAPATH_FLAG_TRACE_ENABLED != 0;
+
+    compat.flags = flags;
+    compat.routing_generation = generation;
+    compat.policy_id = policy_id;
+    compat.trace_enabled = trace_enabled as u8;
+
+    // Read process name directly from the fixed-offset map value buffer
+    // `compat.handoff_pname` instead of passing a nullable `Option<&[u8; 16]>`:
+    // Linux 5.4 loses branch correlation across a spilled NULL option pointer
+    // and rejects dereferencing it as `invalid mem access 'inv'`.
+    if use_compat_pname
+        && pkt.routing_input.is_wan != 0
+        && descriptor.features & ROUTING_FEATURE_PROCESS != 0
+        && compat.has_handoff_pname != 0
+    {
+        pkt.routing_input.pname_len =
+            normalize_process_name_compat(&compat.handoff_pname, &mut pkt.routing_input.pname);
+    } else {
+        unsafe {
+            honk_ebpf_common::conn::zero_in_place_volatile(&mut pkt.routing_input.pname as *mut _)
+        };
+        pkt.routing_input.pname_len = 0;
+    }
+    if trace_enabled {
+        pkt.route_witness.output.flags = ROUTE_TRACE_VERSION | ROUTE_TRACE_ENABLED;
+    }
+    pkt.routing_input.flags = (pkt.routing_input.flags & ROUTING_INPUT_MAC_PRESENT)
+        | if flags & DATAPATH_FLAG_OFFLOAD_RULE_DIRECT != 0 {
+            ROUTING_INPUT_ALLOW_DIRECT_FINALITY
+        } else {
+            0
+        };
+    pkt.route_status = -ENOEXEC;
+    pkt.route_cont_id = cont_id;
+
+    let slot = descriptor.slot;
+    if slot >= 2 {
+        return -(EINVAL as c_long);
+    }
+    unsafe { crate::maps::ROUTING_PROG_ARRAY.tail_call(ctx, slot) };
+    -(ENOEXEC as c_long)
+}
+
+/// Finalize the decision produced by the JIT tail-called routing program.
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+pub fn finish_compat_route(
+    pkt: &mut crate::transport::ParsedPacket,
+    compat: &crate::maps::CompatRouteState,
+) -> Result<(RoutingDecision, u64), c_long> {
+    let status = pkt.route_status;
+    let trace_enabled = compat.trace_enabled != 0;
+    if trace_enabled {
+        pkt.route_witness.output.generation = compat.routing_generation;
+        pkt.route_witness.output.policy_id = compat.policy_id;
+    }
+    let mut decision = pkt.route_witness.output.decision;
+    if status == 0
+        && pkt.routing_input.dst_port == 53
+        && (pkt.routing_input.l4proto == L4ProtoType::Tcp as u32
+            || pkt.routing_input.l4proto == L4ProtoType::Udp as u32)
+        && decision.must == 0
+    {
+        decision.outbound = OUTBOUND_CONTROL_PLANE_ROUTING as u32;
+        if trace_enabled {
+            pkt.route_witness.output.flags |= ROUTE_TRACE_DNS_OVERRIDE;
+        }
+    }
+    if status == 0 {
+        Ok((decision, compat.routing_generation))
+    } else if status < 0 {
+        Err(status as c_long)
+    } else {
+        Err(-(EINVAL as c_long))
+    }
+}
+
 /// Evaluate one input against the committed descriptor and slot. Production
 /// supplies raw fixed-width pname metadata; the optional differential target
 /// supplies an already-canonical input and reaches this same root/slot path.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 fn evaluate_policy(
     input: &mut RoutingInput,
@@ -213,6 +356,7 @@ fn evaluate_policy(
 }
 
 /// Invoke the committed policy and return its decision and descriptor generation.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 pub fn route(
     input: &mut RoutingInput,
@@ -231,7 +375,7 @@ pub fn route(
 }
 
 /// Test-run-only classifier for real generated-policy differential checks.
-#[cfg(feature = "routing-test")]
+#[cfg(all(feature = "routing-test", not(feature = "compat-5x")))]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = "classifier")]
 pub fn routing_test(_ctx: *mut __sk_buff) -> c_long {

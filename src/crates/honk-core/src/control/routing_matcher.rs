@@ -366,6 +366,65 @@ impl RoutingPushPlan {
         self.trace_enabled = enabled;
     }
 
+    /// Minimal realistic plan (port + process-name rules + fallback) for
+    /// non-destructive compat-5x JIT tail-call verifier diagnostics.
+    #[cfg(feature = "legacy-tc")]
+    pub(crate) fn diagnostic_probe() -> Self {
+        use honk_ebpf_common::{OutboundIndex, ROUTING_FEATURE_PROCESS};
+        Self {
+            rules: vec![
+                KernelRule {
+                    id: 0,
+                    source: "dport(443) -> direct".to_owned(),
+                    conditions: vec![KernelCondition {
+                        not: false,
+                        predicate: KernelPredicate::DestinationPort(vec![
+                            crate::routing::PortRange {
+                                start: 443,
+                                end: 443,
+                            },
+                        ]),
+                    }],
+                    action: KernelAction {
+                        outbound: OutboundIndex::Direct as u8,
+                        must: false,
+                        mark: None,
+                        direct_mark_index: None,
+                    },
+                },
+                KernelRule {
+                    id: 1,
+                    source: "pname(honk-core) -> must_direct".to_owned(),
+                    conditions: vec![KernelCondition {
+                        not: false,
+                        predicate: KernelPredicate::ProcessName(vec![b"honk-core".to_vec()]),
+                    }],
+                    action: KernelAction {
+                        outbound: OutboundIndex::Direct as u8,
+                        must: true,
+                        mark: None,
+                        direct_mark_index: None,
+                    },
+                },
+            ],
+            facts: RoutingFactMaps::default(),
+            fallback: KernelAction {
+                outbound: OutboundIndex::UserBase as u8,
+                must: false,
+                mark: None,
+                direct_mark_index: None,
+            },
+            dial_mode: DialMode::Ip,
+            features: ROUTING_FEATURE_PROCESS,
+            fingerprint: [0u8; 32],
+            policy_fingerprint: [0u8; 32],
+            has_domain_rules: false,
+            domain_predicate_count: 0,
+            trace_enabled: false,
+            group_slots: Vec::new(),
+        }
+    }
+
     pub fn trace_enabled(&self) -> bool {
         self.trace_enabled
     }

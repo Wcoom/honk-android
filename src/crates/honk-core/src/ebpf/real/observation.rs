@@ -36,7 +36,12 @@ impl RealEbpfBackend {
                         }
                     }
                     Err(ProgramError::NotLoaded) => {}
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(
+                            program = name,
+                            error = %error,
+                            "[K5X-DIAG] observe_backend: program.info() failed"
+                        );
                         result.programs = DatapathCheck::Error;
                         result.record_error(DatapathObservationError::Programs);
                     }
@@ -51,7 +56,11 @@ impl RealEbpfBackend {
                 result.routing_generation = Some(generation);
             }
             Ok(None) => result.routing = DatapathCheck::Absent,
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(
+                    error = %format_args!("{error:#}"),
+                    "[K5X-DIAG] observe_backend: observed_routing_generation failed"
+                );
                 result.routing = DatapathCheck::Error;
                 result.record_error(DatapathObservationError::Routing);
             }
@@ -59,14 +68,26 @@ impl RealEbpfBackend {
         match self.array_get::<u32>("DATAPATH_STATE_MAP", 0) {
             Ok(Some(0)) => result.admission = Some(false),
             Ok(Some(1)) => result.admission = Some(true),
-            _ => result.record_error(DatapathObservationError::Admission),
+            other => {
+                tracing::warn!(
+                    result = ?other,
+                    "[K5X-DIAG] observe_backend: unexpected DATAPATH_STATE_MAP[0]"
+                );
+                result.record_error(DatapathObservationError::Admission);
+            }
         }
         match self
             .hash_map::<TuplesKey, FlowMapValue<ConnState>>("CONN_STATE_MAP")
             .and_then(|map| Ok(map.map().info()?.max_entries()))
         {
             Ok(capacity) => result.conn_state_capacity = Some(capacity),
-            Err(_) => result.record_error(DatapathObservationError::Maps),
+            Err(error) => {
+                tracing::warn!(
+                    error = %format_args!("{error:#}"),
+                    "[K5X-DIAG] observe_backend: CONN_STATE_MAP info failed"
+                );
+                result.record_error(DatapathObservationError::Maps);
+            }
         }
         // A retained link FD alone does not prove its hook is still installed.
         // TCX queries below check the host interfaces and dae0. aya exposes no
@@ -104,22 +125,38 @@ impl RealEbpfBackend {
             match observed {
                 Ok(attachment) => {
                     if attachment.state != DatapathCheck::Verified {
+                        tracing::warn!(
+                            program = %attachment.program,
+                            interface = %attachment.interface,
+                            egress = attachment.egress,
+                            state = ?attachment.state,
+                            "[K5X-DIAG] observe_backend: TC attachment not verified"
+                        );
                         result.record_error(DatapathObservationError::Hooks);
                     }
                     result.attachments.push(attachment);
                 }
-                Err(_) => result.record_error(DatapathObservationError::Hooks),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format_args!("{error:#}"),
+                        "[K5X-DIAG] observe_backend: observe TC attachment failed"
+                    );
+                    result.record_error(DatapathObservationError::Hooks);
+                }
             }
         }
         if tracked > MAX_DATAPATH_ATTACHMENTS {
             result.record_error(DatapathObservationError::Limit);
         }
         // Every hook the real datapath owns is required: the configured TCX
-        // hooks, the cgroup hooks when cgroup v2 is present, and dae0_ingress,
-        // dae0peer_ingress and tproxy_sk_lookup, which startup always attaches.
+        // hooks, the attached cgroup hooks, and dae0_ingress, dae0peer_ingress
+        // (plus tproxy_sk_lookup in modern mode; compat-5x uses daens xt_TPROXY).
         let verified_extra = self.verify_non_host_tc_hooks(&mut result);
-        let required =
-            owned.len() + self.cgroup_sock_links.len() + self.cgroup_sock_addr_links.len() + 3;
+        let daens_hooks = if self.compat_5x { 2 } else { 3 };
+        let required = owned.len()
+            + self.cgroup_sock_links.len()
+            + self.cgroup_sock_addr_links.len()
+            + daens_hooks;
         result.verify_required_hooks(required.saturating_sub(verified_extra));
         result.checked_at = std::time::SystemTime::now();
         result
@@ -161,7 +198,21 @@ impl RealEbpfBackend {
                             &result.loaded_programs,
                         ) {
                             Ok(true) => verified += self.cgroup_sock_links.len(),
-                            _ => result.record_error(DatapathObservationError::Hooks),
+                            Ok(false) => {
+                                tracing::warn!(
+                                    program = create_name,
+                                    "[K5X-DIAG] verify_non_host_tc_hooks: cgroup sock_create prog not in query result"
+                                );
+                                result.record_error(DatapathObservationError::Hooks);
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    program = create_name,
+                                    error = %format_args!("{error:#}"),
+                                    "[K5X-DIAG] verify_non_host_tc_hooks: cgroup sock_create query failed"
+                                );
+                                result.record_error(DatapathObservationError::Hooks);
+                            }
                         }
                     }
                     if self.cgroup_sock_addr_links.len() == cg_addr_names.len() {
@@ -175,14 +226,41 @@ impl RealEbpfBackend {
                             match verify_target_prog(fd, attach_type, name, &result.loaded_programs)
                             {
                                 Ok(true) => verified += 1,
-                                _ => result.record_error(DatapathObservationError::Hooks),
+                                Ok(false) => {
+                                    tracing::warn!(
+                                        program = name,
+                                        attach_type,
+                                        "[K5X-DIAG] verify_non_host_tc_hooks: cgroup sock_addr prog not in query result"
+                                    );
+                                    result.record_error(DatapathObservationError::Hooks);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        program = name,
+                                        attach_type,
+                                        error = %format_args!("{error:#}"),
+                                        "[K5X-DIAG] verify_non_host_tc_hooks: cgroup sock_addr query failed"
+                                    );
+                                    result.record_error(DatapathObservationError::Hooks);
+                                }
                             }
                         }
                     } else if !self.cgroup_sock_addr_links.is_empty() {
+                        tracing::warn!(
+                            attached = self.cgroup_sock_addr_links.len(),
+                            expected = cg_addr_names.len(),
+                            "[K5X-DIAG] verify_non_host_tc_hooks: partial cgroup_sock_addr_links count"
+                        );
                         result.record_error(DatapathObservationError::Hooks);
                     }
                 }
-                Err(_) => result.record_error(DatapathObservationError::Hooks),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format_args!("{error:#}"),
+                        "[K5X-DIAG] verify_non_host_tc_hooks: open cgroup2 path failed"
+                    );
+                    result.record_error(DatapathObservationError::Hooks);
+                }
             }
         }
 
@@ -192,7 +270,21 @@ impl RealEbpfBackend {
                 observe_named_tc(link, "dae0peer", progs)
             }) {
                 Ok(attachment) if attachment.state == DatapathCheck::Verified => verified += 1,
-                _ => result.record_error(DatapathObservationError::Hooks),
+                Ok(attachment) => {
+                    tracing::warn!(
+                        state = ?attachment.state,
+                        program = %attachment.program,
+                        "[K5X-DIAG] verify_non_host_tc_hooks: dae0peer_ingress not verified"
+                    );
+                    result.record_error(DatapathObservationError::Hooks);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format_args!("{error:#}"),
+                        "[K5X-DIAG] verify_non_host_tc_hooks: observe dae0peer_ingress failed"
+                    );
+                    result.record_error(DatapathObservationError::Hooks);
+                }
             }
         }
 
@@ -206,7 +298,19 @@ impl RealEbpfBackend {
                 )
             }) {
                 Ok(true) => verified += 1,
-                _ => result.record_error(DatapathObservationError::Hooks),
+                Ok(false) => {
+                    tracing::warn!(
+                        "[K5X-DIAG] verify_non_host_tc_hooks: tproxy_sk_lookup not found in daens BPF_PROG_QUERY"
+                    );
+                    result.record_error(DatapathObservationError::Hooks);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format_args!("{error:#}"),
+                        "[K5X-DIAG] verify_non_host_tc_hooks: daens BPF_SK_LOOKUP query failed"
+                    );
+                    result.record_error(DatapathObservationError::Hooks);
+                }
             }
         }
 

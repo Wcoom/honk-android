@@ -1,6 +1,9 @@
 use super::*;
 use honk_ebpf_common::dae_ip::In6Addr;
-use honk_ebpf_common::event::{DaeEvent, DaeEventType};
+use honk_ebpf_common::event::{
+    COMPAT_EVENT_RING_MASK, COMPAT_EVENT_RING_SIZE, CompatEventHead, CompatEventSlot, DaeEvent,
+    DaeEventType,
+};
 
 /// Format a `DaeEvent` IP field — four u32 chunks of a 16-byte address in
 /// network order, IPv4-mapped for v4 flows — as an `IpAddr` for logging.
@@ -53,6 +56,60 @@ fn dispatch_expiry_event(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_dae_event(
+    ev: &DaeEvent,
+    expiry_hints: &tokio::sync::mpsc::Sender<FlowExpiryHint>,
+    window: &mut std::time::Instant,
+    emitted: &mut u32,
+    suppressed: &mut u64,
+) {
+    if dispatch_expiry_event(ev, expiry_hints) {
+        return;
+    }
+    if window.elapsed() >= std::time::Duration::from_secs(1) {
+        if *suppressed > 0 {
+            warn!(
+                "eBPF datapath events suppressed: {} in the last second",
+                *suppressed
+            );
+        }
+        *window = std::time::Instant::now();
+        *emitted = 0;
+        *suppressed = 0;
+    }
+    if *emitted >= EVENT_LOG_MAX_PER_SEC {
+        *suppressed += 1;
+        return;
+    }
+    *emitted += 1;
+    let pname_end = ev
+        .pname
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(ev.pname.len());
+    let pname = String::from_utf8_lossy(&ev.pname[..pname_end]);
+    let sip = event_ip(&ev.sip);
+    let dip = event_ip(&ev.dip);
+    let is_overflow = ev.type_ == DaeEventType::UdpConnOverflow as u32
+        || ev.type_ == DaeEventType::TcpConnOverflow as u32;
+    let is_token_exhaustion = ev.type_ == DaeEventType::UdpDecisionTokenExhausted as u32;
+    let kind = match ev.type_ {
+        t if t == DaeEventType::UdpConnOverflow as u32 => "udp_conn_overflow",
+        t if t == DaeEventType::TcpConnOverflow as u32 => "tcp_conn_overflow",
+        t if t == DaeEventType::Blocked as u32 => "blocked",
+        t if t == DaeEventType::UdpDecisionTokenExhausted as u32 => "udp_decision_token_exhausted",
+        _ => "unknown",
+    };
+    if is_overflow {
+        debug!(target: "honk-ebpf", event = kind, pid = ev.pid, pname = %pname, l4proto = ev.l4proto, %sip, sport = ev.sport, %dip, dport = ev.dport, outbound = ev.outbound, "eBPF conntrack overflow");
+    } else if is_token_exhaustion {
+        warn!(target: "honk-ebpf", event = kind, "UDP decision token allocator exhausted");
+    } else {
+        debug!(target: "honk-ebpf", event = kind, pid = ev.pid, pname = %pname, l4proto = ev.l4proto, %sip, sport = ev.sport, %dip, dport = ev.dport, outbound = ev.outbound, "eBPF datapath event");
+    }
+}
+
 /// Drain functional expiry hints before rate-limiting diagnostic events.
 pub async fn consume_dae_events(
     mut async_fd: tokio::io::unix::AsyncFd<aya::maps::RingBuf<aya::maps::MapData>>,
@@ -78,56 +135,70 @@ pub async fn consume_dae_events(
                 }
                 let ev: DaeEvent =
                     unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const DaeEvent) };
-                if dispatch_expiry_event(&ev, &expiry_hints) {
-                    continue;
-                }
-                if window.elapsed() >= std::time::Duration::from_secs(1) {
-                    if suppressed > 0 {
-                        warn!(
-                            "eBPF datapath events suppressed: {} in the last second",
-                            suppressed
-                        );
-                    }
-                    window = std::time::Instant::now();
-                    emitted = 0;
-                    suppressed = 0;
-                }
-                if emitted >= EVENT_LOG_MAX_PER_SEC {
-                    suppressed += 1;
-                    continue;
-                }
-                emitted += 1;
-                let pname_end = ev
-                    .pname
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(ev.pname.len());
-                let pname = String::from_utf8_lossy(&ev.pname[..pname_end]);
-                let sip = event_ip(&ev.sip);
-                let dip = event_ip(&ev.dip);
-                let is_overflow = ev.type_ == DaeEventType::UdpConnOverflow as u32
-                    || ev.type_ == DaeEventType::TcpConnOverflow as u32;
-                let is_token_exhaustion =
-                    ev.type_ == DaeEventType::UdpDecisionTokenExhausted as u32;
-                let kind = match ev.type_ {
-                    t if t == DaeEventType::UdpConnOverflow as u32 => "udp_conn_overflow",
-                    t if t == DaeEventType::TcpConnOverflow as u32 => "tcp_conn_overflow",
-                    t if t == DaeEventType::Blocked as u32 => "blocked",
-                    t if t == DaeEventType::UdpDecisionTokenExhausted as u32 => {
-                        "udp_decision_token_exhausted"
-                    }
-                    _ => "unknown",
-                };
-                if is_overflow {
-                    debug!(target: "honk-ebpf", event = kind, pid = ev.pid, pname = %pname, l4proto = ev.l4proto, %sip, sport = ev.sport, %dip, dport = ev.dport, outbound = ev.outbound, "eBPF conntrack overflow");
-                } else if is_token_exhaustion {
-                    warn!(target: "honk-ebpf", event = kind, "UDP decision token allocator exhausted");
-                } else {
-                    debug!(target: "honk-ebpf", event = kind, pid = ev.pid, pname = %pname, l4proto = ev.l4proto, %sip, sport = ev.sport, %dip, dport = ev.dport, outbound = ev.outbound, "eBPF datapath event");
-                }
+                handle_dae_event(
+                    &ev,
+                    &expiry_hints,
+                    &mut window,
+                    &mut emitted,
+                    &mut suppressed,
+                );
             }
         }
         guard.clear_ready();
+    }
+}
+
+/// Poll the spin-locked compat event ring (`EVENT_COMPAT_HEAD` + `EVENT_COMPAT_SLOTS`)
+/// on Linux 5.4 / 5.10 kernels that lack `BPF_MAP_TYPE_RINGBUF`.
+pub async fn consume_compat_dae_events(
+    head: AyaArray<AyaMapData, CompatEventHead>,
+    slots: AyaArray<AyaMapData, CompatEventSlot>,
+    expiry_hints: tokio::sync::mpsc::Sender<FlowExpiryHint>,
+) {
+    let lock_flag = aya_obj::generated::BPF_F_LOCK as u64;
+    let mut read_seq: u32 = head.get(&0, lock_flag).map(|h| h.write_seq).unwrap_or(0);
+    let mut window = std::time::Instant::now();
+    let mut emitted: u32 = 0;
+    let mut suppressed: u64 = 0;
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(50));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let write_seq = match head.get(&0, lock_flag) {
+            Ok(h) => h.write_seq,
+            Err(error) => {
+                debug!("Compat DaeEvent head lookup failed: {}", error);
+                continue;
+            }
+        };
+        if write_seq == read_seq {
+            continue;
+        }
+        let pending = write_seq.wrapping_sub(read_seq);
+        if pending > COMPAT_EVENT_RING_SIZE {
+            read_seq = write_seq.wrapping_sub(COMPAT_EVENT_RING_SIZE);
+        }
+        let mut drained = 0u32;
+        while read_seq != write_seq && drained < COMPAT_EVENT_RING_SIZE {
+            let mut next_seq = read_seq.wrapping_add(1);
+            if next_seq == 0 {
+                next_seq = 1;
+            }
+            let idx = next_seq & COMPAT_EVENT_RING_MASK;
+            if let Ok(slot) = slots.get(&idx, lock_flag)
+                && slot.seq == next_seq
+            {
+                handle_dae_event(
+                    &slot.event,
+                    &expiry_hints,
+                    &mut window,
+                    &mut emitted,
+                    &mut suppressed,
+                );
+            }
+            read_seq = next_seq;
+            drained += 1;
+        }
     }
 }
 

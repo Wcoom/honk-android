@@ -8,27 +8,36 @@
 //! three-way handshake can complete without involving host IP forwarding.
 
 use crate::ctx::{raw_skb, tc_context};
+#[cfg(not(feature = "compat-5x"))]
+use core::ptr;
 use core::{
     ffi::{c_long, c_void},
-    mem, ptr,
+    mem,
 };
 
+#[cfg(not(feature = "compat-5x"))]
+use crate::maps::LISTEN_SOCKET_MAP;
 use crate::{
     action::{TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC, Verdict, flatten},
     egress::wan_outbound_is_alive,
     log_shim::*,
-    maps::LISTEN_SOCKET_MAP,
     transport::ParsedPacket,
 };
 use aya_ebpf::programs::TcContext;
+#[cfg(not(feature = "compat-5x"))]
+use aya_ebpf_bindings::helpers::bpf_redirect_peer;
 use aya_ebpf_bindings::{
     bindings::{
         __sk_buff, BPF_FIB_LKUP_RET_NOT_FWDED, bpf_fib_lookup as BpfFibLookup, bpf_sock_tuple,
         bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
     },
-    helpers::{
-        bpf_fib_lookup, bpf_ktime_get_ns, bpf_redirect, bpf_redirect_peer, bpf_skb_store_bytes,
-    },
+    helpers::{bpf_fib_lookup, bpf_ktime_get_ns, bpf_redirect, bpf_skb_store_bytes},
+};
+#[cfg(feature = "compat-5x")]
+use honk_ebpf_common::{
+    COMPAT_STAGE_LAN_INGRESS_TCP, COMPAT_STAGE_LAN_INGRESS_TCP_POST,
+    COMPAT_STAGE_LAN_INGRESS_UDP_POST, COMPAT_STAGE_LAN_INGRESS_UDP_PRE,
+    COMPAT_STAGE_LAN_INGRESS_UDP_ROUTE, COMPAT_STAGE_LAN_INGRESS_UDP_STAGE,
 };
 use honk_ebpf_common::{
     CLASSIFIED_MARK, DATAPATH_FLAG_NFQ_ENABLED, DATAPATH_FLAG_NFQ_READY, IpVersionType,
@@ -41,6 +50,8 @@ use honk_ebpf_common::{
 };
 use network_types::eth::EthHdr;
 
+#[cfg(not(feature = "compat-5x"))]
+use crate::transport::ETH_P_IPV6;
 use crate::{
     auxiliary::{AuxPrep, redirect_needs_publish},
     maps::{
@@ -50,7 +61,7 @@ use crate::{
     route::{OUTBOUND_BLOCK, OUTBOUND_CONTROL_PLANE_ROUTING, OUTBOUND_DIRECT},
     sk,
     transport::{
-        ETH_HLEN, ETH_P_IP, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP, PARSE_FRAGMENT, PASS_UNSUPPORTED,
+        ETH_HLEN, ETH_P_IP, IPPROTO_TCP, IPPROTO_UDP, PARSE_FRAGMENT, PASS_UNSUPPORTED,
         is_vlan_tagged, parse_packet, udp_has_quic_long_header,
     },
 };
@@ -212,11 +223,13 @@ fn redirect_lan_packet_to_control_plane(
     // bpf_redirect_peer() bypasses the CPU backlog for paired links.
     // Requires kernel >= 6.8 (CVE-2025-37959 fix). Userspace verifies the
     // kernel version before enabling this flag.
+    // In `compat-5x` (Linux 5.4 / 5.10), compile out `bpf_redirect_peer`
+    // entirely because Linux 5.4 rejects unknown helper ID 155 at load time.
+    #[cfg(not(feature = "compat-5x"))]
     if param.use_redirect_peer != 0 {
-        Ok(unsafe { bpf_redirect_peer(param.dae0_ifindex, 0) } as c_long)
-    } else {
-        Ok(unsafe { bpf_redirect(param.dae0_ifindex, 0) } as c_long)
+        return Ok(unsafe { bpf_redirect_peer(param.dae0_ifindex, 0) } as c_long);
     }
+    Ok(unsafe { bpf_redirect(param.dae0_ifindex, 0) } as c_long)
 }
 
 /// The client record for a UDP reply with no exact flow record. Replies from
@@ -237,6 +250,7 @@ fn client_reply_entry(pkt: &ParsedPacket, mut key: RedirectTuple) -> Option<Redi
 /// Publish all token-bound auxiliary state before exposing Pending to followers.
 // [honk-android] Returns flat c_long so BPF subprogram calls never rely on r2
 // (avoiding `R2 !read_ok` on Android GKI 6.1/6.6 verifiers).
+#[cfg(not(feature = "compat-5x"))]
 #[inline(never)]
 fn stage_udp_decision(
     ctx: &TcContext,
@@ -450,8 +464,17 @@ fn pass_through_classified(ctx: &TcContext) -> Verdict {
 /// ambiguous FIB result stays on the transparent routing path.
 #[inline(always)]
 fn wildcard_socket_destination_is_local(ctx: &TcContext, pkt: &ParsedPacket) -> bool {
+    #[cfg(not(feature = "compat-5x"))]
     let mut fib_buf = core::mem::MaybeUninit::<BpfFibLookup>::uninit();
+    #[cfg(not(feature = "compat-5x"))]
     let fib = fib_buf.as_mut_ptr();
+    #[cfg(feature = "compat-5x")]
+    let fib = {
+        let Some(compat) = crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) else {
+            return false;
+        };
+        unsafe { core::ptr::addr_of_mut!((*compat).fib) }
+    };
     unsafe { honk_ebpf_common::conn::zero_in_place_volatile(fib) };
     let family = if pkt.ethh.ether_type == ETH_P_IP.to_be() {
         AF_INET
@@ -498,6 +521,7 @@ const LAN_CONTINUE_UDP_ROUTE: i32 = 0x1_0002;
 
 /// # Safety
 /// `ctx` must be a valid TC `__sk_buff` context pointer passed by the kernel verifier.
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn honk_lan_ingress_prelude(ctx: *mut __sk_buff, is_l2: u32) -> i32 {
@@ -552,9 +576,22 @@ fn lan_ingress_prelude_body(ctx: &TcContext, link_h_len: u32) -> Verdict {
 
     if pkt.l4proto == IPPROTO_TCP || pkt.l4proto == IPPROTO_UDP {
         // An originated socket must also survive an explicitly LAN-bound lo.
-        let bypass_mark = PARAM.load().dae_socket_mark;
-        if bypass_mark != 0 && unsafe { (*raw_skb(ctx)).mark } == bypass_mark {
-            return pass_through_classified(ctx);
+        #[cfg(feature = "compat-5x")]
+        {
+            let cp_pid = PARAM.load().control_plane_pid;
+            if cp_pid != 0
+                && let Some(pid_pname) = crate::socket_identity::lookup(ctx)
+                && pid_pname.pid == cp_pid
+            {
+                return pass_through_classified(ctx);
+            }
+        }
+        #[cfg(not(feature = "compat-5x"))]
+        {
+            let bypass_mark = PARAM.load().dae_socket_mark;
+            if bypass_mark != 0 && unsafe { (*raw_skb(ctx)).mark } == bypass_mark {
+                return pass_through_classified(ctx);
+            }
         }
     }
     // Ordinary UDP combines availability with its cached lookup below.
@@ -575,6 +612,7 @@ fn lan_ingress_prelude_body(ctx: &TcContext, link_h_len: u32) -> Verdict {
 
 /// # Safety
 /// `ctx` must be a valid TC `__sk_buff` context pointer passed by the kernel verifier.
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn honk_lan_ingress_tcp(ctx: *mut __sk_buff, is_l2: u32) -> i32 {
@@ -585,6 +623,7 @@ pub unsafe extern "C" fn honk_lan_ingress_tcp(ctx: *mut __sk_buff, is_l2: u32) -
     }
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 fn do_tproxy_lan_ingress_tcp(ctx: &TcContext, link_h_len: u32) -> Verdict {
     let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
@@ -815,6 +854,7 @@ fn do_tproxy_lan_ingress_tcp(ctx: &TcContext, link_h_len: u32) -> Verdict {
 ///
 /// # Safety
 /// `ctx` must be a valid TC `__sk_buff` context pointer passed by the kernel verifier.
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn honk_lan_ingress_udp_pre(ctx: *mut __sk_buff) -> i32 {
@@ -862,8 +902,17 @@ fn lan_ingress_udp_pre(ctx: &TcContext) -> Verdict {
         if crate::contrack::udp::local_udp_reply_seen(&pkt.tuples.five) {
             return pass_through_classified(ctx);
         }
+        #[cfg(not(feature = "compat-5x"))]
         let mut tuple_buf = core::mem::MaybeUninit::<bpf_sock_tuple>::uninit();
+        #[cfg(not(feature = "compat-5x"))]
         let tuple = tuple_buf.as_mut_ptr();
+        #[cfg(feature = "compat-5x")]
+        let tuple = {
+            let Some(compat) = crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) else {
+                return Err(TC_ACT_SHOT);
+            };
+            unsafe { core::ptr::addr_of_mut!((*compat).sock_tuple) }
+        };
         unsafe { honk_ebpf_common::conn::zero_in_place_volatile(tuple) };
         let tuple_size = if pkt.ethh.ether_type == ETH_P_IP.to_be() {
             unsafe {
@@ -915,6 +964,7 @@ fn lan_ingress_udp_pre(ctx: &TcContext) -> Verdict {
 
 /// # Safety
 /// `ctx` must be a valid TC `__sk_buff` context pointer passed by the kernel verifier.
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn honk_lan_ingress_udp_route(ctx: *mut __sk_buff, is_l2: u32) -> i32 {
@@ -925,6 +975,7 @@ pub unsafe extern "C" fn honk_lan_ingress_udp_route(ctx: *mut __sk_buff, is_l2: 
     }
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 fn do_tproxy_lan_ingress_udp_route(ctx: &TcContext, link_h_len: u32) -> Verdict {
     let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
@@ -1143,6 +1194,7 @@ fn do_tproxy_lan_ingress_udp_route(ctx: &TcContext, link_h_len: u32) -> Verdict 
     )
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 fn lan_ingress_dispatch(ctx: *mut __sk_buff, is_l2: u32) -> i32 {
     match unsafe { honk_lan_ingress_prelude(ctx, is_l2) } {
@@ -1153,6 +1205,612 @@ fn lan_ingress_dispatch(ctx: *mut __sk_buff, is_l2: u32) -> i32 {
         },
         other => other,
     }
+}
+
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+fn lan_ingress_dispatch(ctx: *mut __sk_buff, is_l2: u32) -> i32 {
+    let tc_ctx = tc_context(ctx);
+    let link_h_len = if is_l2 != 0 { ETH_HLEN } else { 0 };
+    let res = match lan_ingress_prelude_body(&tc_ctx, link_h_len) {
+        Ok(a) | Err(a) => a as i32,
+    };
+    if res == LAN_CONTINUE_TCP || res == LAN_CONTINUE_UDP {
+        let Some(compat) = crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) else {
+            return TC_ACT_SHOT as i32;
+        };
+        unsafe { (*compat).link_h_len = link_h_len };
+        let stage = if res == LAN_CONTINUE_TCP {
+            COMPAT_STAGE_LAN_INGRESS_TCP
+        } else {
+            COMPAT_STAGE_LAN_INGRESS_UDP_PRE
+        };
+        unsafe { crate::maps::COMPAT_STAGE_PROGS.tail_call(&tc_ctx, stage) };
+        return TC_ACT_SHOT as i32;
+    }
+    res
+}
+
+#[cfg(feature = "compat-5x")]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
+pub fn honk_compat_lan_ingress_tcp(ctx: *mut __sk_buff) -> i32 {
+    let tc_ctx = tc_context(ctx);
+    crate::fragment::record(flatten(do_compat_lan_ingress_tcp(&tc_ctx)))
+}
+
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+fn copy_conn_state_volatile(dst: *mut ConnState, src: &ConnState) {
+    let s = src as *const ConnState as *const u64;
+    let d = dst as *mut u64;
+    const WORDS: usize = core::mem::size_of::<ConnState>() / 8;
+    let mut i = 0;
+    while i < WORDS {
+        unsafe {
+            core::ptr::write_volatile(d.add(i), core::ptr::read_volatile(s.add(i)));
+        }
+        i += 1;
+    }
+}
+
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+fn do_compat_lan_ingress_tcp(ctx: &TcContext) -> Verdict {
+    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
+        Some(ptr) => unsafe { &mut *ptr },
+        None => return Err(TC_ACT_SHOT),
+    };
+    let compat = match crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) {
+        Some(ptr) => unsafe { &mut *ptr },
+        None => return Err(TC_ACT_SHOT),
+    };
+    let link_h_len = compat.link_h_len;
+
+    let mut tcp_publisher = crate::contrack::tcp::TcpPublisher::new(&pkt.tuples.five);
+    if crate::contrack::is_new_tcp_connection(&pkt.tcph) {
+        if crate::new_flow_limit::exceeded(&pkt.tuples.five.src_ip) {
+            return Err(TC_ACT_SHOT);
+        }
+        if !tcp_publisher.acquire(ctx, &pkt.tcph) {
+            return Err(TC_ACT_SHOT);
+        }
+        pkt.incarnation = tcp_publisher.incarnation;
+    }
+
+    if !tcp_publisher.is_fresh() {
+        let tcp_state = crate::contrack::tcp::mark_tcp_seen(
+            &pkt.tuples.five,
+            &pkt.tcph,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+            0,
+            0,
+            &tcp_publisher,
+        );
+        let tcp_state = match tcp_state {
+            Some(state) => state,
+            None => {
+                if crate::contrack::is_new_tcp_connection(&pkt.tcph)
+                    || crate::contrack::tuple_unavailable(&pkt.tuples.five)
+                {
+                    return Err(TC_ACT_SHOT);
+                }
+                return pass_through_classified(ctx);
+            }
+        };
+        if (unsafe { tcp_state.meta.raw } >> 56) & 1 == 0 {
+            return pass_through_classified(ctx);
+        }
+        let outbound = unsafe { tcp_state.meta.data.outbound };
+        let mark = unsafe { tcp_state.meta.data.mark };
+        let must = unsafe { tcp_state.meta.data.must };
+        if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
+            return Err(TC_ACT_SHOT);
+        }
+        let offload =
+            unsafe { tcp_state.meta.raw } & honk_ebpf_common::ROUTING_META_FLAG_OFFLOAD != 0;
+        if outbound == OUTBOUND_DIRECT && (must != 0 || offload) {
+            crate::stats::count_tx(ctx, outbound);
+            ctx.skb.set_mark(mark | CLASSIFIED_MARK);
+            return Err(TC_ACT_OK);
+        }
+        return redirect_lan_packet_to_control_plane(
+            ctx,
+            link_h_len,
+            pkt,
+            unsafe { tcp_state.meta.raw },
+            AuxPrep::tcp(&tcp_publisher),
+            0,
+            0,
+            tcp_state.trace_id,
+            tcp_state.incarnation,
+        );
+    }
+
+    if PARAM.load().padding2 & 1 != 0 {
+        info!(ctx, target: "honk", "lan new flow: l4proto={} sport={} dport={}", pkt.l4proto, pkt.tuples.five.src_port, pkt.tuples.five.dst_port);
+    }
+
+    let tcp_state = crate::contrack::tcp::mark_tcp_seen(
+        &pkt.tuples.five,
+        &pkt.tcph,
+        None,
+        None,
+        None,
+        None,
+        pkt.tuples.dscp,
+        None,
+        0,
+        0,
+        &tcp_publisher,
+    );
+    if tcp_state.is_none() && crate::maps::tuple_retiring(&pkt.tuples.five) {
+        return Err(TC_ACT_SHOT);
+    }
+    if let Some(state) = &tcp_state {
+        compat.has_tcp_state = 1;
+        copy_conn_state_volatile(&raw mut compat.tcp_state, state);
+    } else {
+        compat.has_tcp_state = 0;
+    }
+
+    let protocol = unsafe { (*raw_skb(ctx)).protocol as u16 };
+    let ip_version = if protocol == ETH_P_IP.to_be() {
+        IpVersionType::V4 as u8
+    } else {
+        IpVersionType::V6 as u8
+    };
+    let flags = crate::maps::datapath_flags();
+    let route_mac = if link_h_len == ETH_HLEN {
+        Some(&pkt.ethh.src_addr)
+    } else {
+        None
+    };
+    crate::route::build_input(
+        &mut pkt.routing_input,
+        &pkt.tuples,
+        route_mac,
+        L4ProtoType::Tcp as u8,
+        ip_version,
+        false,
+    );
+    tcp_publisher.save_to_compat(compat);
+    let _ = crate::route::prepare_and_tail_call(
+        ctx,
+        pkt,
+        compat,
+        false,
+        flags,
+        COMPAT_STAGE_LAN_INGRESS_TCP_POST,
+    );
+    Err(TC_ACT_SHOT)
+}
+
+#[cfg(feature = "compat-5x")]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
+pub fn honk_compat_lan_ingress_tcp_post(ctx: *mut __sk_buff) -> i32 {
+    let tc_ctx = tc_context(ctx);
+    crate::fragment::record(flatten(do_compat_lan_ingress_tcp_post(&tc_ctx)))
+}
+
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+fn do_compat_lan_ingress_tcp_post(ctx: &TcContext) -> Verdict {
+    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
+        Some(ptr) => unsafe { &mut *ptr },
+        None => return Err(TC_ACT_SHOT),
+    };
+    let compat = match crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) {
+        Some(ptr) => unsafe { &mut *ptr },
+        None => return Err(TC_ACT_SHOT),
+    };
+    let _tcp_publisher = crate::contrack::tcp::TcpPublisher::from_compat(&pkt.tuples.five, compat);
+    let link_h_len = compat.link_h_len;
+    let flags = compat.flags;
+    let (mut decision, routing_generation) = match crate::route::finish_compat_route(pkt, compat) {
+        Ok(res) => res,
+        Err(_error) => {
+            error!(ctx, target: "honk", "lan_ingress route fail: {}", _error);
+            return Err(TC_ACT_SHOT);
+        }
+    };
+    decision.apply_mode_flags(flags, pkt.tuples.five.dst_port);
+
+    let outbound = decision.outbound as u8;
+    let mark = decision.mark;
+    let must = decision.must as u8;
+    let domain_final = decision.domain_final != 0;
+
+    let offload_direct = pkt.tuples.five.dst_port != 53
+        && must == 0
+        && outbound != OUTBOUND_BLOCK
+        && ((flags & honk_ebpf_common::DATAPATH_FLAG_OFFLOAD_ALL != 0)
+            || (flags & honk_ebpf_common::DATAPATH_FLAG_OFFLOAD_RULE_DIRECT != 0
+                && outbound == OUTBOUND_DIRECT
+                && domain_final));
+    let meta_outbound = if offload_direct {
+        OUTBOUND_DIRECT
+    } else {
+        decision.handoff_outbound()
+    };
+
+    pkt.trace_id = 0;
+    if !offload_direct && !(outbound == OUTBOUND_DIRECT && must != 0) {
+        let ambiguous = pkt.route_witness.output.flags & honk_ebpf_common::ROUTE_TRACE_ENABLED != 0
+            && ((compat.has_tcp_state != 0
+                && compat.tcp_state.trace_id == honk_ebpf_common::ROUTE_TRACE_LOST)
+                || ROUTING_HANDOFF_MAP.get_ptr(&pkt.tuples.five).is_some());
+        pkt.trace_id =
+            crate::route::capture(&mut pkt.route_witness, &pkt.tuples.five, 0, ambiguous);
+    }
+
+    if compat.has_tcp_state != 0 {
+        let state = &mut compat.tcp_state;
+        for i in 0..6 {
+            unsafe {
+                core::ptr::write_volatile(
+                    state.mac.as_mut_ptr().add(i),
+                    core::ptr::read_volatile(pkt.ethh.src_addr.as_ptr().add(i)),
+                );
+            }
+        }
+        state.trace_id = pkt.trace_id;
+        let meta = crate::contrack::build_routing_meta_with_offload(
+            meta_outbound,
+            mark,
+            must,
+            pkt.tuples.dscp,
+            offload_direct,
+        );
+        state.meta = meta;
+        if !crate::contrack::tcp::publish_tcp_routing(&pkt.tuples.five, state) {
+            return Err(TC_ACT_SHOT);
+        }
+    } else {
+        if (outbound == OUTBOUND_DIRECT && must != 0 || offload_direct) && mark == 0 {
+            ctx.skb.set_mark(mark | CLASSIFIED_MARK);
+            return Err(TC_ACT_OK);
+        }
+        return Err(TC_ACT_SHOT);
+    }
+
+    if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
+        return Err(TC_ACT_SHOT);
+    }
+    if (outbound == OUTBOUND_DIRECT && must != 0) || offload_direct {
+        if PARAM.load().padding2 & 1 != 0 {
+            info!(ctx, target: "honk", "direct offload path");
+        }
+        crate::stats::count_tx(ctx, meta_outbound);
+        ctx.skb.set_mark(mark | CLASSIFIED_MARK);
+        return Err(TC_ACT_OK);
+    }
+    if outbound == OUTBOUND_DIRECT && PARAM.load().padding2 & 1 != 0 {
+        info!(ctx, target: "honk", "direct(no must, no offload) → control plane");
+    }
+    if outbound != OUTBOUND_DIRECT
+        && !wan_outbound_is_alive(ctx, outbound, pkt.l4proto, pkt.tuples.five.dst_port)
+    {
+        return Err(TC_ACT_SHOT);
+    }
+    let redirect_must = if outbound == OUTBOUND_BLOCK { 0 } else { must };
+    redirect_lan_packet_to_control_plane(
+        ctx,
+        link_h_len,
+        pkt,
+        unsafe {
+            crate::contrack::build_routing_meta(meta_outbound, mark, redirect_must, pkt.tuples.dscp)
+                .raw
+        },
+        AuxPrep::Publish,
+        0,
+        routing_generation,
+        pkt.trace_id,
+        pkt.incarnation,
+    )
+}
+
+#[cfg(feature = "compat-5x")]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
+pub fn honk_compat_lan_ingress_udp_pre(ctx: *mut __sk_buff) -> i32 {
+    let tc_ctx = tc_context(ctx);
+    let res = match lan_ingress_udp_pre(&tc_ctx) {
+        Ok(a) | Err(a) => a as i32,
+    };
+    if res == LAN_CONTINUE_UDP_ROUTE {
+        unsafe {
+            crate::maps::COMPAT_STAGE_PROGS.tail_call(&tc_ctx, COMPAT_STAGE_LAN_INGRESS_UDP_ROUTE)
+        };
+        return crate::fragment::record(TC_ACT_SHOT as i32);
+    }
+    crate::fragment::record(res)
+}
+
+#[cfg(feature = "compat-5x")]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
+pub fn honk_compat_lan_ingress_udp_route(ctx: *mut __sk_buff) -> i32 {
+    let tc_ctx = tc_context(ctx);
+    crate::fragment::record(flatten(do_compat_lan_ingress_udp_route(&tc_ctx)))
+}
+
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+fn do_compat_lan_ingress_udp_route(ctx: &TcContext) -> Verdict {
+    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
+        Some(ptr) => unsafe { &mut *ptr },
+        None => return Err(TC_ACT_SHOT),
+    };
+    let compat = match crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) {
+        Some(ptr) => unsafe { &mut *ptr },
+        None => return Err(TC_ACT_SHOT),
+    };
+    let link_h_len = compat.link_h_len;
+
+    if crate::new_flow_limit::exceeded(&pkt.tuples.five.src_ip) {
+        return Err(TC_ACT_SHOT);
+    }
+
+    let short_lived_udp = crate::contrack::is_short_lived_udp_traffic(&pkt.tuples.five);
+    let mut expired_native_direct_reuse = false;
+    if !short_lived_udp {
+        if let Some(incarnation) =
+            crate::contrack::udp::claim_udp_preparing_scratch(&pkt.tuples.five, &pkt.ethh.src_addr)
+        {
+            pkt.incarnation = incarnation;
+        } else if let Some(state) = crate::contrack::udp::lookup_udp_seen(&pkt.tuples.five) {
+            return cached_udp_decision(ctx, link_h_len, pkt, state);
+        } else if crate::contrack::udp::is_expired_native_direct_udp(&pkt.tuples.five) {
+            expired_native_direct_reuse = true;
+        } else {
+            return Err(TC_ACT_SHOT);
+        }
+    }
+
+    compat.short_lived_udp = short_lived_udp as u8;
+    compat.expired_native_direct_reuse = expired_native_direct_reuse as u8;
+
+    let protocol = unsafe { (*raw_skb(ctx)).protocol as u16 };
+    let ip_version = if protocol == ETH_P_IP.to_be() {
+        IpVersionType::V4 as u8
+    } else {
+        IpVersionType::V6 as u8
+    };
+    let flags = crate::maps::datapath_flags();
+    let route_mac = if link_h_len == ETH_HLEN {
+        Some(&pkt.ethh.src_addr)
+    } else {
+        None
+    };
+    crate::route::build_input(
+        &mut pkt.routing_input,
+        &pkt.tuples,
+        route_mac,
+        L4ProtoType::Udp as u8,
+        ip_version,
+        false,
+    );
+    let _ = crate::route::prepare_and_tail_call(
+        ctx,
+        pkt,
+        compat,
+        false,
+        flags,
+        COMPAT_STAGE_LAN_INGRESS_UDP_POST,
+    );
+    if !short_lived_udp && !expired_native_direct_reuse {
+        crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
+    }
+    Err(TC_ACT_SHOT)
+}
+
+#[cfg(feature = "compat-5x")]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
+pub fn honk_compat_lan_ingress_udp_post(ctx: *mut __sk_buff) -> i32 {
+    let tc_ctx = tc_context(ctx);
+    crate::fragment::record(flatten(do_compat_lan_ingress_udp_post(&tc_ctx)))
+}
+
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+fn do_compat_lan_ingress_udp_post(ctx: &TcContext) -> Verdict {
+    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
+        Some(ptr) => unsafe { &mut *ptr },
+        None => return Err(TC_ACT_SHOT),
+    };
+    let compat = match crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) {
+        Some(ptr) => unsafe { &mut *ptr },
+        None => return Err(TC_ACT_SHOT),
+    };
+    let link_h_len = compat.link_h_len;
+    let flags = compat.flags;
+    let short_lived_udp = compat.short_lived_udp != 0;
+    let expired_native_direct_reuse = compat.expired_native_direct_reuse != 0;
+
+    let (mut decision, routing_generation) = match crate::route::finish_compat_route(pkt, compat) {
+        Ok(res) => res,
+        Err(_error) => {
+            error!(ctx, target: "honk", "lan_ingress route fail: {}", _error);
+            if !short_lived_udp && !expired_native_direct_reuse {
+                crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
+            }
+            return Err(TC_ACT_SHOT);
+        }
+    };
+    decision.apply_mode_flags(flags, pkt.tuples.five.dst_port);
+
+    let outbound = decision.outbound as u8;
+    let mark = decision.mark;
+    let must = decision.must as u8;
+    let domain_final = decision.domain_final != 0;
+
+    let offload_direct = pkt.tuples.five.dst_port != 53
+        && must == 0
+        && outbound != OUTBOUND_BLOCK
+        && ((flags & honk_ebpf_common::DATAPATH_FLAG_OFFLOAD_ALL != 0)
+            || (flags & honk_ebpf_common::DATAPATH_FLAG_OFFLOAD_RULE_DIRECT != 0
+                && outbound == OUTBOUND_DIRECT
+                && domain_final));
+    let meta_outbound = if offload_direct {
+        OUTBOUND_DIRECT
+    } else {
+        decision.handoff_outbound()
+    };
+
+    if expired_native_direct_reuse {
+        if (outbound == OUTBOUND_DIRECT && must != 0) || offload_direct {
+            crate::stats::count_tx(ctx, meta_outbound);
+            ctx.skb.set_mark(mark | CLASSIFIED_MARK);
+            return Err(TC_ACT_OK);
+        }
+        return Err(TC_ACT_SHOT);
+    }
+
+    pkt.trace_id = 0;
+    if short_lived_udp {
+        if !offload_direct && !(outbound == OUTBOUND_DIRECT && must != 0) {
+            pkt.trace_id =
+                crate::route::capture(&mut pkt.route_witness, &pkt.tuples.five, 0, false);
+        }
+    } else {
+        let unresolved_direct = outbound == OUTBOUND_DIRECT && !offload_direct;
+        let control_plane_routing = outbound == OUTBOUND_CONTROL_PLANE_ROUTING;
+        let preliminary_proxy = outbound != OUTBOUND_DIRECT
+            && outbound != OUTBOUND_BLOCK
+            && outbound != OUTBOUND_CONTROL_PLANE_ROUTING;
+        let domain_can_change = !domain_final;
+        let stage_required = must == 0
+            && !offload_direct
+            && outbound != OUTBOUND_BLOCK
+            && (unresolved_direct
+                || control_plane_routing
+                || (preliminary_proxy
+                    && domain_can_change
+                    && udp_has_quic_long_header(ctx, link_h_len, pkt)));
+
+        if stage_required && flags & DATAPATH_FLAG_NFQ_ENABLED != 0 {
+            let current_nfq_flags = crate::maps::datapath_flags();
+            if flags & DATAPATH_FLAG_NFQ_READY == 0
+                || current_nfq_flags & (DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+                    != (DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+            {
+                crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
+                return Err(TC_ACT_SHOT);
+            }
+            let pending_meta =
+                crate::contrack::build_routing_meta(meta_outbound, mark, must, pkt.tuples.dscp);
+            compat.pending_meta_raw = unsafe { pending_meta.raw };
+            compat.routing_generation = routing_generation;
+            unsafe {
+                crate::maps::COMPAT_STAGE_PROGS.tail_call(ctx, COMPAT_STAGE_LAN_INGRESS_UDP_STAGE)
+            };
+            crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
+            return Err(TC_ACT_SHOT);
+        }
+
+        if !offload_direct && !(outbound == OUTBOUND_DIRECT && must != 0) {
+            pkt.trace_id =
+                crate::route::capture(&mut pkt.route_witness, &pkt.tuples.five, 0, false);
+        }
+        let meta = crate::contrack::build_routing_meta_with_offload(
+            meta_outbound,
+            mark,
+            must,
+            pkt.tuples.dscp,
+            offload_direct,
+        );
+        let Some(scratch_ptr) = UDP_DECISION_SCRATCH_MAP.get_ptr_mut(0) else {
+            crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
+            return Err(TC_ACT_SHOT);
+        };
+        let state = unsafe { &mut (*scratch_ptr).state };
+        crate::contrack::udp::populate_udp_conn_state(
+            state,
+            meta,
+            &pkt.ethh.src_addr,
+            UdpDecisionState::None,
+            0,
+            pkt.incarnation,
+        );
+        state.trace_id = pkt.trace_id;
+        if !crate::contrack::udp::publish_claimed_udp_state(&pkt.tuples.five, state) {
+            crate::contrack::udp::abort_udp_preparing(&pkt.tuples.five, pkt.incarnation, 0);
+            return Err(TC_ACT_SHOT);
+        }
+    }
+
+    if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
+        return Err(TC_ACT_SHOT);
+    }
+    if (outbound == OUTBOUND_DIRECT && must != 0) || offload_direct {
+        if PARAM.load().padding2 & 1 != 0 {
+            info!(ctx, target: "honk", "direct offload path");
+        }
+        crate::stats::count_tx(ctx, meta_outbound);
+        ctx.skb.set_mark(mark | CLASSIFIED_MARK);
+        return Err(TC_ACT_OK);
+    }
+    if outbound == OUTBOUND_DIRECT && PARAM.load().padding2 & 1 != 0 {
+        info!(ctx, target: "honk", "direct(no must, no offload) → control plane");
+    }
+    if outbound != OUTBOUND_DIRECT
+        && !wan_outbound_is_alive(ctx, outbound, pkt.l4proto, pkt.tuples.five.dst_port)
+    {
+        return Err(TC_ACT_SHOT);
+    }
+    let redirect_must = if outbound == OUTBOUND_BLOCK { 0 } else { must };
+    if pkt.tuples.five.dst_port == 53 && pkt.is_fragmented != 0 {
+        if link_h_len != 0 && unsafe { (*raw_skb(ctx)).pkt_type } != 0 {
+            return Err(TC_ACT_SHOT);
+        }
+        let current_nfq_flags = crate::maps::datapath_flags();
+        if current_nfq_flags & (DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+            != (DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+        {
+            return Err(TC_ACT_SHOT);
+        }
+    }
+    redirect_lan_packet_to_control_plane(
+        ctx,
+        link_h_len,
+        pkt,
+        unsafe {
+            crate::contrack::build_routing_meta(meta_outbound, mark, redirect_must, pkt.tuples.dscp)
+                .raw
+        },
+        AuxPrep::Refresh,
+        0,
+        routing_generation,
+        pkt.trace_id,
+        pkt.incarnation,
+    )
+}
+
+#[cfg(feature = "compat-5x")]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
+pub fn honk_compat_lan_ingress_udp_stage(ctx: *mut __sk_buff) -> i32 {
+    let tc_ctx = tc_context(ctx);
+    let verdict = (|| -> Verdict {
+        let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
+            Some(ptr) => unsafe { &mut *ptr },
+            None => return Err(TC_ACT_SHOT),
+        };
+        let compat = match crate::maps::COMPAT_ROUTE_STATE.get_ptr_mut(0) {
+            Some(ptr) => unsafe { &mut *ptr },
+            None => return Err(TC_ACT_SHOT),
+        };
+        stage_udp_decision_body(&tc_ctx, pkt, compat.pending_meta_raw, compat.routing_generation)
+    })();
+    crate::fragment::record(flatten(verdict))
 }
 
 // #[inline(never)]: shared by wan_ingress_l2/l3. Shallow call chain
@@ -1267,6 +1925,9 @@ fn wan_ingress_udp_is_honk_socket(ctx: &TcContext, pkt: &crate::transport::Parse
     if sk.is_null() {
         return false;
     }
+    #[cfg(feature = "compat-5x")]
+    let is_honk = crate::socket_identity::is_control_plane_sock(sk as *const _);
+    #[cfg(not(feature = "compat-5x"))]
     let is_honk = crate::routing::bpf_sock_is_honk_bypass(sk as *const _);
     unsafe { aya_ebpf_bindings::helpers::bpf_sk_release(sk as *mut core::ffi::c_void) };
     is_honk
@@ -1311,6 +1972,7 @@ fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
     }
     // Redirected frames may still carry the original destination MAC.
     let _ = ctx.change_type(0);
+    #[cfg(not(feature = "compat-5x"))]
     if listener_l4proto == IPPROTO_UDP {
         // Without the redirect site's marker the packet reaches sk_lookup unassigned.
         let marker = unsafe { (*raw_skb(ctx)).cb[4] };
@@ -1330,11 +1992,15 @@ fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
     Ok(TC_ACT_OK)
 }
 
+#[cfg(feature = "compat-5x")]
+use crate::sk_lookup::udp_listener_marker;
+#[cfg(not(feature = "compat-5x"))]
 use crate::sk_lookup::{
     KEY_UDP4_BASE, KEY_UDP6_BASE, UDP_LISTENER_COUNT, UDP_LISTENER_MARKER, udp_listener_marker,
 };
 
 /// Listener map key named by a redirect site's `cb[4]` marker.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 fn udp_assign_key(ctx: &TcContext, marker: u32) -> Option<u32> {
     let index = marker.wrapping_sub(UDP_LISTENER_MARKER);

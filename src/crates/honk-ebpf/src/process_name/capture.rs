@@ -1,18 +1,26 @@
+#[cfg(not(feature = "compat-5x"))]
 use aya_ebpf_bindings::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task, bpf_loop,
     bpf_probe_read_kernel, bpf_probe_read_user_str,
 };
+#[cfg(feature = "compat-5x")]
+use aya_ebpf_bindings::helpers::{bpf_get_current_comm, bpf_get_current_pid_tgid};
+#[cfg(not(feature = "compat-5x"))]
 use aya_ebpf_cty::c_void;
+#[cfg(not(feature = "compat-5x"))]
 use core::mem;
 use honk_ebpf_common::{TASK_COMM_LEN, redirect_need::SocketIdentity};
 
+#[cfg(not(feature = "compat-5x"))]
 const MAX_ARG_LEN: usize = 128;
+#[cfg(not(feature = "compat-5x"))]
 #[repr(C)]
 struct BasenameScan {
     argv0: [u8; MAX_ARG_LEN],
     start: u32,
 }
 
+#[cfg(not(feature = "compat-5x"))]
 extern "C" fn find_basename(index: u32, data: *mut c_void) -> i32 {
     if index >= MAX_ARG_LEN as u32 {
         return 1;
@@ -35,17 +43,25 @@ pub(crate) fn capture(
     task_mm_offset: u32,
     mm_arg_start_offset: u32,
 ) -> Option<SocketIdentity> {
+    #[cfg(feature = "compat-5x")]
+    let _ = (argv0, has_bpf_get_current_task, task_mm_offset, mm_arg_start_offset);
+
     let mut identity = SocketIdentity {
         pid: (unsafe { bpf_get_current_pid_tgid() } >> 32) as u32,
         pname: [0; TASK_COMM_LEN],
     };
-    if (!argv0
+    #[cfg(not(feature = "compat-5x"))]
+    let need_comm = !argv0
         || !read_argv0_basename(
             &mut identity.pname,
             has_bpf_get_current_task,
             task_mm_offset,
             mm_arg_start_offset,
-        ))
+        );
+    #[cfg(feature = "compat-5x")]
+    let need_comm = true;
+
+    if need_comm
         && unsafe {
             bpf_get_current_comm(
                 identity.pname.as_mut_ptr().cast(),
@@ -58,6 +74,7 @@ pub(crate) fn capture(
     Some(identity)
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 fn read_argv0_basename(
     pname: &mut [u8; TASK_COMM_LEN],

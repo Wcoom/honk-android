@@ -429,3 +429,79 @@ fn assembler_accepts_signed_jump_range_endpoints() {
     too_far_backward.ja(target).unwrap();
     assert!(too_far_backward.finish().is_err());
 }
+
+#[test]
+fn tailcall_routing_program_emits_valid_prologue_epilogue_and_zero_subcalls() {
+    let fds = RoutingMapFds {
+        destination_v4: 11,
+        destination_v6: 12,
+        source_v4: 13,
+        source_v6: 14,
+        mac: 15,
+        domain: 16,
+    };
+    let tc = TailCallRoutingFds {
+        pkt_scratch_map: 21,
+        stage_prog_array: 22,
+        input_offset: 160,
+        output_offset: 288,
+        status_offset: 632,
+        cont_offset: 636,
+    };
+    let ids = std::collections::HashMap::from([("direct".to_string(), 0u8), ("proxy".into(), 2)]);
+    let empty_router = Router::new(&[], "direct").unwrap();
+    let empty_plan = RoutingPushPlan::compile(&empty_router, &ids, DialMode::Ip).unwrap();
+    let cond_router = Router::new(
+        &[rule(
+            json!({"port": ["443"], "domain_suffix": ["example.com"]}),
+            "proxy",
+        )],
+        "direct",
+    )
+    .unwrap();
+    let cond_plan = RoutingPushPlan::compile(&cond_router, &ids, DialMode::Ip).unwrap();
+    let mut unconditional_plan = empty_plan.clone();
+    unconditional_plan.rules.push(super::super::KernelRule {
+        id: 0,
+        source: "always -> direct".to_string(),
+        conditions: vec![],
+        action: KernelAction {
+            outbound: 0,
+            mark: None,
+            must: true,
+            direct_mark_index: None,
+        },
+    });
+
+    for plan in [&empty_plan, &cond_plan, &unconditional_plan] {
+        let bytecode = emit_tailcall_routing_program(plan, fds, tc).unwrap();
+        let mut saw_lookup = false;
+        let mut saw_tail_call = false;
+        let mut min_fp_off = 0i16;
+        for insn in &bytecode.insns {
+            if insn.code == (BPF_JMP | BPF_CALL) as u8 {
+                assert_ne!(
+                    insn.src_reg(),
+                    1,
+                    "tail-call routing program must never emit BPF_PSEUDO_CALL"
+                );
+                if insn.imm == MAP_LOOKUP_ELEM {
+                    saw_lookup = true;
+                }
+                if insn.imm == TAIL_CALL_HELPER {
+                    saw_tail_call = true;
+                }
+            }
+            if (insn.dst_reg() == R10 || insn.src_reg() == R10) && insn.off < min_fp_off {
+                min_fp_off = insn.off;
+            }
+        }
+        assert!(saw_lookup, "prologue must look up PKT_SCRATCH_KEY[0]");
+        assert!(saw_tail_call, "epilogue must tail-call COMPAT_STAGE_PROGS");
+        assert!(
+            -min_fp_off <= 512,
+            "stack depth {} exceeds 512 bytes",
+            -min_fp_off
+        );
+    }
+}

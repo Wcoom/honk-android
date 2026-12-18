@@ -36,6 +36,7 @@ pub(super) struct ProgramLoader {
     _maps: KernelMaps,
     trace: Mutex<TraceState>,
     trace_available: bool,
+    compat_5x: bool,
 }
 
 #[derive(Default)]
@@ -47,12 +48,18 @@ struct TraceState {
 /// Consumers must not own the FD numbers already embedded in unloaded bytecode.
 pub(super) fn retain_consumer_maps(bpf: &mut Ebpf) -> anyhow::Result<KernelMaps> {
     let mut originals = KernelMaps::new();
-    for name in ["AYA_LOGS", "EVENT_RINGBUF", "TCP_LIVE_PINS"] {
+    for name in [
+        "AYA_LOGS",
+        "EVENT_RINGBUF",
+        "EVENT_COMPAT_HEAD",
+        "EVENT_COMPAT_SLOTS",
+        "TCP_LIVE_PINS",
+    ] {
         let Some(map) = bpf.map_mut(name) else {
             continue;
         };
         let data = match map {
-            Map::RingBuf(data) | Map::HashMap(data) => data,
+            Map::RingBuf(data) | Map::HashMap(data) | Map::Array(data) => data,
             _ => anyhow::bail!("consumer map '{name}' has an incompatible type"),
         };
         let duplicate = MapData::from_fd(data.fd().as_fd().try_clone_to_owned()?)?;
@@ -63,10 +70,20 @@ pub(super) fn retain_consumer_maps(bpf: &mut Ebpf) -> anyhow::Result<KernelMaps>
 }
 
 impl ProgramLoader {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(
+        object: Ebpf,
+        maps: KernelMaps,
+        trace_available: bool,
+    ) -> anyhow::Result<(Arc<Self>, KernelMaps)> {
+        Self::new_with_mode(object, maps, trace_available, false)
+    }
+
+    pub(super) fn new_with_mode(
         mut object: Ebpf,
         mut maps: KernelMaps,
         trace_available: bool,
+        compat_5x: bool,
     ) -> anyhow::Result<(Arc<Self>, KernelMaps)> {
         let names: Vec<_> = object.maps().map(|(name, _)| name.to_owned()).collect();
         for name in names {
@@ -87,6 +104,7 @@ impl ProgramLoader {
             _maps: maps,
             trace: Mutex::new(TraceState::default()),
             trace_available,
+            compat_5x,
         });
         Ok((loader, backend_maps))
     }
@@ -115,7 +133,12 @@ impl ProgramLoader {
             let mut object = loader.object.lock();
             programs
                 .into_iter()
-                .map(|program| (program, PreparedTcProgram::load(&mut object, program)))
+                .map(|program| {
+                    (
+                        program,
+                        PreparedTcProgram::load_with_mode(&mut object, program, loader.compat_5x),
+                    )
+                })
                 .collect()
         })
     }

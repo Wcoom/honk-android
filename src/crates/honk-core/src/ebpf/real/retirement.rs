@@ -4,7 +4,7 @@ use crate::ebpf::retirement::{
     Owners, RedirectEffect, account_retirement, plan_retirement, plan_udp_commit, retire_staged_udp,
 };
 use crate::ebpf::udp_state_is_staged;
-use aya::maps::ArrayOfMaps;
+use aya::maps::{ArrayOfMaps, IterableMap};
 use honk_ebpf_common::conn::RetirementFence;
 use std::collections::HashSet;
 
@@ -34,11 +34,31 @@ pub(super) fn inject_indexed_fault(index: &mut Option<usize>, kind: &str) -> any
 }
 
 pub(super) fn init_retirement_grace(bpf: &mut Ebpf) -> anyhow::Result<AyaArray<AyaMapData, u32>> {
-    let inner = AyaArray::create(1, 0)?;
+    let inner = AyaArray::create(1, 0).map_err(|err| {
+        tracing::error!(
+            error = %format_args!("{err:#}"),
+            "[K5X-DIAG] init_retirement_grace: failed to create inner u32 array(1)"
+        );
+        err
+    })?;
+    let inner_id = inner.map().info().ok().map(|i| i.id());
     let root = bpf
         .map_mut("RETIRE_GRACE_ROOT")
         .ok_or_else(|| anyhow::anyhow!("RETIRE_GRACE_ROOT unavailable"))?;
-    ArrayOfMaps::<_, AyaArray<AyaMapData, u32>>::try_from(root)?.set(0, &inner, 0)?;
+    ArrayOfMaps::<_, AyaArray<AyaMapData, u32>>::try_from(root)?
+        .set(0, &inner, 0)
+        .map_err(|err| {
+            tracing::error!(
+                inner_id = ?inner_id,
+                error = %format_args!("{err:#}"),
+                "[K5X-DIAG] init_retirement_grace: RETIRE_GRACE_ROOT.set(0, inner) failed"
+            );
+            err
+        })?;
+    tracing::info!(
+        inner_id = ?inner_id,
+        "[K5X-DIAG] init_retirement_grace: RETIRE_GRACE_ROOT initialized"
+    );
     Ok(inner)
 }
 
@@ -69,11 +89,15 @@ impl RealEbpfBackend {
         // Linux map-in-map replacement synchronously waits for pre-update BPF
         // readers even when reinstalling the same inner FD. Never route through
         // policy publication: this private map is owned for this backend lifetime.
-        ArrayOfMaps::<_, AyaArray<AyaMapData, u32>>::try_from(root)?.set(
-            0,
-            &self.retirement_grace_inner,
-            0,
-        )?;
+        ArrayOfMaps::<_, AyaArray<AyaMapData, u32>>::try_from(root)?
+            .set(0, &self.retirement_grace_inner, 0)
+            .map_err(|err| {
+                tracing::error!(
+                    error = %format_args!("{err:#}"),
+                    "[K5X-DIAG] grace_barrier: RETIRE_GRACE_ROOT.set(0) failed"
+                );
+                err
+            })?;
         Ok(())
     }
 

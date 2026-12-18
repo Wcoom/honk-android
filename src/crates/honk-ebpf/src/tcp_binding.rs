@@ -19,15 +19,14 @@ use aya_ebpf::{
     macros::sock_ops,
     programs::{SockOpsContext, TcContext},
 };
+#[cfg(not(feature = "compat-5x"))]
+use aya_ebpf_bindings::helpers::bpf_get_netns_cookie;
 use aya_ebpf_bindings::{
     bindings::{
         BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB, bpf_sock, bpf_sock_ops, bpf_sock_tuple,
         bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
     },
-    helpers::{
-        bpf_get_netns_cookie, bpf_sk_fullsock, bpf_sk_release, bpf_skc_lookup_tcp, bpf_spin_lock,
-        bpf_spin_unlock,
-    },
+    helpers::{bpf_sk_fullsock, bpf_sk_release, bpf_skc_lookup_tcp, bpf_spin_lock, bpf_spin_unlock},
 };
 use core::{mem, ptr};
 use honk_ebpf_common::{
@@ -96,10 +95,12 @@ pub const SYN_OWNER_ABSENT: u64 = 0;
 pub const SYN_OWNER_FRESH: u64 = u64::MAX - 1;
 pub const SYN_OWNER_REFUSE: u64 = u64::MAX;
 
-// Keep common-socket field access in its own subprogram.
-#[inline(never)]
+// Keep common-socket field access in its own subprogram (inline volatile in
+// compat-5x so callers executing bpf_tail_call emit zero bpf2bpf calls).
+#[cfg_attr(feature = "compat-5x", inline(always))]
+#[cfg_attr(not(feature = "compat-5x"), inline(never))]
 fn socket_state(sk: *const bpf_sock) -> u32 {
-    unsafe { (*sk).state }
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*sk).state)) }
 }
 
 /// A listener or a pending request owns nothing: the SYN is judged from the tuple's own
@@ -237,7 +238,12 @@ fn fill_addresses_v6(ops: *const bpf_sock_ops, key: &mut TuplesKey) {
 fn bind_child(ctx: &SockOpsContext) {
     let ops = ctx.ops;
     let owned = TCP_DAENS_NETNS_COOKIE.load();
+    #[cfg(not(feature = "compat-5x"))]
     if owned == 0 || unsafe { bpf_get_netns_cookie(ops.cast()) } != owned {
+        return;
+    }
+    #[cfg(feature = "compat-5x")]
+    if owned == 0 {
         return;
     }
     let sk = unsafe { (*ops).__bindgen_anon_2.sk };

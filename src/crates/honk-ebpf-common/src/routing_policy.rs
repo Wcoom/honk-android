@@ -2,6 +2,33 @@
 
 pub const ROUTING_POLICY_ROOT_NAME: &str = "ROUTING_POLICY_ROOT";
 pub const ROUTING_SLOT_NAMES: [&str; 2] = ["honk_route_slot0", "honk_route_slot1"];
+/// Compat-5x tail-call PROG_ARRAY holding the two alternating JIT routing programs.
+pub const ROUTING_PROG_ARRAY_NAME: &str = "ROUTING_PROG_ARRAY";
+/// Compat-5x tail-call PROG_ARRAY holding the static pipeline continuation stages.
+pub const COMPAT_STAGE_PROGS_NAME: &str = "COMPAT_STAGE_PROGS";
+pub const COMPAT_STAGE_WAN_EGRESS_TCP: u32 = 0;
+pub const COMPAT_STAGE_WAN_EGRESS_UDP: u32 = 1;
+pub const COMPAT_STAGE_WAN_EGRESS_TCP_POST: u32 = 2;
+pub const COMPAT_STAGE_WAN_EGRESS_UDP_POST: u32 = 3;
+pub const COMPAT_STAGE_LAN_INGRESS_TCP: u32 = 4;
+pub const COMPAT_STAGE_LAN_INGRESS_UDP_PRE: u32 = 5;
+pub const COMPAT_STAGE_LAN_INGRESS_UDP_ROUTE: u32 = 6;
+pub const COMPAT_STAGE_LAN_INGRESS_TCP_POST: u32 = 7;
+pub const COMPAT_STAGE_LAN_INGRESS_UDP_POST: u32 = 8;
+pub const COMPAT_STAGE_LAN_INGRESS_UDP_STAGE: u32 = 9;
+pub const COMPAT_STAGE_COUNT: usize = 10;
+pub const COMPAT_STAGE_PROGRAM_NAMES: [&str; COMPAT_STAGE_COUNT] = [
+    "honk_compat_wan_egress_tcp",
+    "honk_compat_wan_egress_udp",
+    "honk_compat_wan_egress_tcp_post",
+    "honk_compat_wan_egress_udp_post",
+    "honk_compat_lan_ingress_tcp",
+    "honk_compat_lan_ingress_udp_pre",
+    "honk_compat_lan_ingress_udp_route",
+    "honk_compat_lan_ingress_tcp_post",
+    "honk_compat_lan_ingress_udp_post",
+    "honk_compat_lan_ingress_udp_stage",
+];
 pub const ROUTING_FEATURE_DOMAIN: u32 = 1;
 pub const ROUTING_FEATURE_DOMAIN_REROUTE: u32 = 1 << 1;
 pub const ROUTING_FEATURE_PROCESS: u32 = 1 << 2;

@@ -2,7 +2,7 @@
 
 use std::os::fd::BorrowedFd;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use aya::{
     Ebpf,
     maps::SkStorage,
@@ -70,18 +70,33 @@ pub(super) fn take_live_pins(bpf: &mut Ebpf) -> Result<std::sync::Arc<aya::maps:
     }
 }
 
-/// Attach the child-proof program to the root cgroup. aya links are `BPF_LINK_CREATE`
-/// (always multi-attach): they coexist with each other, and only a legacy flags=0 program
-/// already at the cgroup refuses the link.
-pub(super) fn attach(bpf: &mut Ebpf, cgroup: &std::fs::File) -> Result<SockOpsLink> {
+/// Attach the child-proof program to the root cgroup. On Linux >= 5.7 aya uses
+/// `BPF_LINK_CREATE` (`Single`), which coexists with other links and `ALLOW_MULTI`;
+/// on Linux < 5.7 (e.g. Android 5.4) aya falls back to `BPF_PROG_ATTACH`, which
+/// requires `AllowMultiple` (`BPF_F_ALLOW_MULTI`) to coexist with Android netd hooks.
+pub(super) fn attach(
+    bpf: &mut Ebpf,
+    cgroup: &std::fs::File,
+    mode: CgroupAttachMode,
+) -> Result<SockOpsLink> {
     let program: &mut SockOps = bpf
         .program_mut("honk_tcp_passive")
         .ok_or_else(|| anyhow!("required TCP child proof program missing"))?
         .try_into()?;
-    program.load().context("loading required TCP child proof")?;
-    let link = program.attach(cgroup, CgroupAttachMode::Single).map_err(|error| {
-        anyhow::anyhow!("attaching required TCP child proof: {error} / debug={error:?}")
+    if let Err(error) = program.load() {
+        if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &error {
+            super::kernel_diag::log_verifier_chunks("SOCK_OPS", "honk_tcp_passive", &verifier_log.to_string());
+        }
+        return Err(anyhow::Error::new(error).context("loading required TCP child proof"));
+    }
+    tracing::info!(
+        ?mode,
+        "[K5X-DIAG] honk_tcp_passive (sock_ops) loaded OK; attaching to cgroup"
+    );
+    let link = program.attach(cgroup, mode).map_err(|error| {
+        anyhow::anyhow!("attaching required TCP child proof (mode={mode:?}): {error} / debug={error:?}")
     })?;
+    tracing::info!(?mode, "[K5X-DIAG] honk_tcp_passive (sock_ops) attached OK");
     Ok(program.take_link(link)?)
 }
 

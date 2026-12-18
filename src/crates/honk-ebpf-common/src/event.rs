@@ -45,3 +45,41 @@ const _DAE_EVENT_DIP_OFFSET: () = assert!(core::mem::offset_of!(DaeEvent, dip) =
 const _DAE_EVENT_SPORT_OFFSET: () = assert!(core::mem::offset_of!(DaeEvent, sport) == 68);
 const _DAE_EVENT_DPORT_OFFSET: () = assert!(core::mem::offset_of!(DaeEvent, dport) == 70);
 const _: () = assert!(core::mem::offset_of!(DaeEvent, incarnation) == 72);
+
+/// Power-of-two ring capacity for the Linux 5.4/5.10 compat event array
+/// (replaces `BPF_MAP_TYPE_RINGBUF`, which requires Linux 5.8+).
+pub const COMPAT_EVENT_RING_SIZE: u32 = 256;
+pub const COMPAT_EVENT_RING_MASK: u32 = COMPAT_EVENT_RING_SIZE - 1;
+pub const EVENT_COMPAT_HEAD_NAME: &str = "EVENT_COMPAT_HEAD";
+pub const EVENT_COMPAT_SLOTS_NAME: &str = "EVENT_COMPAT_SLOTS";
+
+/// Spin-locked monotonic sequence allocator for `EVENT_COMPAT_HEAD`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompatEventHead {
+    pub lock: aya_ebpf_bindings::bindings::bpf_spin_lock,
+    pub write_seq: u32,
+}
+
+/// Spin-locked event slot for `EVENT_COMPAT_SLOTS` (88 bytes, zero padding).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompatEventSlot {
+    pub lock: aya_ebpf_bindings::bindings::bpf_spin_lock,
+    pub seq: u32,
+    pub event: DaeEvent,
+}
+
+const _: () = assert!(core::mem::size_of::<CompatEventHead>() == 8);
+const _: () = assert!(core::mem::offset_of!(CompatEventHead, lock) == 0);
+const _: () = assert!(core::mem::offset_of!(CompatEventHead, write_seq) == 4);
+const _: () = assert!(core::mem::size_of::<CompatEventSlot>() == 88);
+const _: () = assert!(core::mem::align_of::<CompatEventSlot>() == 8);
+const _: () = assert!(core::mem::offset_of!(CompatEventSlot, lock) == 0);
+const _: () = assert!(core::mem::offset_of!(CompatEventSlot, seq) == 4);
+const _: () = assert!(core::mem::offset_of!(CompatEventSlot, event) == 8);
+
+#[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
+unsafe impl aya::Pod for CompatEventHead {}
+#[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
+unsafe impl aya::Pod for CompatEventSlot {}

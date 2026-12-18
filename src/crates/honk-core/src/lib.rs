@@ -261,6 +261,11 @@ fn detect_default_interface() -> Option<String> {
 #[cfg(feature = "legacy-tc")]
 const DEFAULT_BPF_OBJECT: &[u8] = include_bytes!(env!("HONK_EBPF_OBJECT"));
 
+/// Linux 5.4 / 5.10 / 5.15+ compatibility eBPF object (tail-call routing,
+/// spin-locked compat event ring, zero SOCKMAP/RINGBUF/freplace/kernel-BTF).
+#[cfg(feature = "legacy-tc")]
+const DEFAULT_COMPAT_BPF_OBJECT: &[u8] = include_bytes!(env!("HONK_EBPF_COMPAT_OBJECT"));
+
 #[derive(clap::Subcommand, Debug)]
 pub enum ClashCommand {
     /// Set clash mode (rule / global / direct)

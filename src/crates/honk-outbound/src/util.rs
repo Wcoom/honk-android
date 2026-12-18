@@ -70,9 +70,133 @@ pub fn bypass_mark() -> u32 {
         .map_or(honk_ebpf_common::DAE_BYPASS_MARK, |&(mark, _)| mark)
 }
 
+#[cfg(target_os = "linux")]
+static SOCKET_IDENTITY_TGID_FD: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+#[cfg(target_os = "linux")]
+static SOCKET_IDENTITY_TGID_OWNER: std::sync::Mutex<Option<std::os::fd::OwnedFd>> =
+    std::sync::Mutex::new(None);
+#[cfg(target_os = "linux")]
+static TGID_BYPASS_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enable TGID-only control-plane bypass for `compat-5x` (Linux 5.4 / 5.10+):
+/// every outbound / listener socket is tagged directly in the kernel
+/// `SOCKET_IDENTITY` (`BPF_MAP_TYPE_SK_STORAGE`) map with this process's TGID,
+/// and `SO_MARK` bypass is skipped.
+#[cfg(target_os = "linux")]
+pub fn enable_tgid_socket_bypass(socket_identity_map_fd: std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd as _;
+    use std::sync::atomic::Ordering;
+
+    let raw = socket_identity_map_fd.as_raw_fd();
+    let mut guard = SOCKET_IDENTITY_TGID_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    SOCKET_IDENTITY_TGID_FD.store(raw, Ordering::Release);
+    TGID_BYPASS_ONLY.store(true, Ordering::Release);
+    *guard = Some(socket_identity_map_fd);
+}
+
+/// Disable TGID-only socket bypass and release the retained `SOCKET_IDENTITY` map FD.
+#[cfg(target_os = "linux")]
+pub fn disable_tgid_socket_bypass() {
+    use std::sync::atomic::Ordering;
+
+    let mut guard = SOCKET_IDENTITY_TGID_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    TGID_BYPASS_ONLY.store(false, Ordering::Release);
+    SOCKET_IDENTITY_TGID_FD.store(-1, Ordering::Release);
+    *guard = None;
+}
+
+/// Whether TGID-only control-plane bypass is active (`SO_MARK / sk_mark` bypass disabled).
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn is_tgid_bypass_only() -> bool {
+    TGID_BYPASS_ONLY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+fn self_comm_bytes() -> [u8; honk_ebpf_common::TASK_COMM_LEN] {
+    static COMM: OnceLock<[u8; honk_ebpf_common::TASK_COMM_LEN]> = OnceLock::new();
+    *COMM.get_or_init(|| {
+        let mut buf = [0u8; honk_ebpf_common::TASK_COMM_LEN];
+        let raw = std::fs::read("/proc/self/comm").unwrap_or_else(|_| b"honk-core".to_vec());
+        let trimmed = raw
+            .iter()
+            .copied()
+            .take_while(|&b| b != 0 && b != b'\n' && b != b'\r')
+            .take(honk_ebpf_common::TASK_COMM_LEN - 1);
+        for (i, b) in trimmed.enumerate() {
+            buf[i] = b;
+        }
+        buf
+    })
+}
+
+/// Tag `sock_fd` in `SOCKET_IDENTITY` (`BPF_MAP_TYPE_SK_STORAGE`) with this
+/// process's TGID (`std::process::id()`) so TC eBPF hooks bypass it in O(1)
+/// without relying on `SO_MARK / sk_mark` or Linux 5.7+ cgroup helpers.
+#[cfg(target_os = "linux")]
+pub fn tag_socket_tgid(sock_fd: std::os::fd::RawFd) -> io::Result<()> {
+    #[repr(C)]
+    struct BpfMapUpdateAttr {
+        map_fd: u32,
+        _pad: u32,
+        key: u64,
+        value: u64,
+        flags: u64,
+    }
+    const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+
+    let map_fd = SOCKET_IDENTITY_TGID_FD.load(std::sync::atomic::Ordering::Acquire);
+    if map_fd < 0 {
+        return Ok(());
+    }
+    let key: i32 = sock_fd;
+    let value = honk_ebpf_common::SocketIdentity {
+        pid: std::process::id(),
+        pname: self_comm_bytes(),
+    };
+    let attr = BpfMapUpdateAttr {
+        map_fd: map_fd as u32,
+        _pad: 0,
+        key: (&key as *const i32) as u64,
+        value: (&value as *const honk_ebpf_common::SocketIdentity) as u64,
+        flags: 0,
+    };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_UPDATE_ELEM,
+            &attr as *const BpfMapUpdateAttr,
+            std::mem::size_of::<BpfMapUpdateAttr>(),
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Set `SO_MARK`, tolerating permission denial only when the process mark is optional.
+///
+/// When TGID-only bypass mode is active (`compat-5x`), tags the socket's
+/// `SOCKET_IDENTITY` with our TGID and skips setting `SO_MARK` for the control-plane
+/// bypass mark (explicit rule direct marks with `CLASSIFIED_MARK` still pass through).
 #[cfg(target_os = "linux")]
 pub fn set_mark_best_effort(socket: &socket2::Socket, mark: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    if is_tgid_bypass_only() {
+        tag_socket_tgid(socket.as_raw_fd())?;
+        if mark == bypass_mark() {
+            return Ok(());
+        }
+    }
     if BYPASS_MARK.get().is_some_and(|&(_, required)| required) {
         return set_mark_verified(socket, mark);
     }

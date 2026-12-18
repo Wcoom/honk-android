@@ -76,6 +76,17 @@ pub(crate) fn lookup(ctx: &TcContext) -> Option<&SocketIdentity> {
     if socket.is_null() {
         return None;
     }
+    // Linux 5.4 types `skb->sk` as `PTR_TO_SOCK_COMMON`, whereas
+    // `bpf_sk_storage_get` requires `PTR_TO_SOCKET` (`sock`). Narrow via
+    // `bpf_sk_fullsock` (available since Linux 5.1, non-refcounted).
+    #[cfg(feature = "compat-5x")]
+    let socket = {
+        let full = unsafe { aya_ebpf_bindings::helpers::bpf_sk_fullsock(socket.cast()) };
+        if full.is_null() {
+            return None;
+        }
+        full
+    };
     let identity = unsafe {
         bpf_sk_storage_get(
             (&raw const SOCKET_IDENTITY).cast_mut().cast(),
@@ -91,4 +102,27 @@ pub(crate) fn lookup(ctx: &TcContext) -> Option<&SocketIdentity> {
         // capture never mutates it and production has no explicit delete path.
         Some(unsafe { &*identity.cast::<SocketIdentity>() })
     }
+}
+
+/// Check whether a full socket (`PTR_TO_SOCKET`, e.g. from `bpf_sk_lookup_udp`)
+/// belongs to honk's control plane by matching its `SOCKET_IDENTITY` TGID.
+#[cfg(feature = "compat-5x")]
+#[inline(always)]
+pub(crate) fn is_control_plane_sock(sk: *const aya_ebpf_bindings::bindings::bpf_sock) -> bool {
+    let control_plane_pid = PARAM.load().control_plane_pid;
+    if control_plane_pid == 0 || sk.is_null() {
+        return false;
+    }
+    let identity = unsafe {
+        bpf_sk_storage_get(
+            (&raw const SOCKET_IDENTITY).cast_mut().cast(),
+            sk.cast_mut().cast(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if identity.is_null() {
+        return false;
+    }
+    unsafe { (*identity.cast::<SocketIdentity>()).pid == control_plane_pid }
 }

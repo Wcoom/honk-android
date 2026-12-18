@@ -60,16 +60,35 @@ pub(crate) fn require_off(key: &str, optional: bool) -> anyhow::Result<()> {
     use anyhow::Context as _;
 
     let path = proc_path(key);
-    if optional
-        && !std::path::Path::new(&path)
-            .try_exists()
-            .with_context(|| format!("inspect {key} in daens"))?
-    {
-        return Ok(());
+    let exists = std::path::Path::new(&path)
+        .try_exists()
+        .with_context(|| format!("inspect {key} in daens"))?;
+    if !exists {
+        if optional {
+            tracing::info!(
+                key,
+                path,
+                optional,
+                "[K5X-DIAG] sysctl require_off: optional key absent, skipping"
+            );
+            return Ok(());
+        }
+        tracing::error!(
+            key,
+            path,
+            optional,
+            "[K5X-DIAG] sysctl require_off: REQUIRED key does not exist on this kernel (e.g. tcp_migrate_req added in Linux 5.14)"
+        );
     }
     set_sysctl_at(key, "0", &path).with_context(|| format!("disable {key} in daens"))?;
     let actual =
         std::fs::read_to_string(&path).with_context(|| format!("verify {key} in daens"))?;
+    tracing::debug!(
+        key,
+        path,
+        actual = actual.trim(),
+        "[K5X-DIAG] sysctl require_off verified"
+    );
     anyhow::ensure!(actual.trim() == "0", "{key} remains enabled in daens");
     Ok(())
 }

@@ -30,14 +30,6 @@ pub(crate) async fn start_backend(
     );
     #[cfg(feature = "legacy-tc")]
     if !packet && !cli.mock_ebpf {
-        // The object uses the real ifindex; attach host ingress before moving its peer.
-        let (guard, dae0) = crate::daens::create_dae0_link_with_forwarding(
-            !config.global.lan_interface.is_empty(),
-        )?;
-        info!(
-            "dae0 link created before eBPF load (ifindex={})",
-            dae0.ifindex()
-        );
         let object = match &cli.bpf_object {
             Some(path) => {
                 info!("Loading real eBPF backend from {}", path.display());
@@ -50,8 +42,53 @@ pub(crate) async fn start_backend(
                 None
             }
         };
+        let bpf_bytes = match object.as_deref() {
+            Some(custom) => custom,
+            None => {
+                let (use_compat, reason) = super::real::kernel_diag::probe_should_use_compat_5x();
+                if use_compat {
+                    info!(
+                        reason = %reason,
+                        compat_bytes = crate::DEFAULT_COMPAT_BPF_OBJECT.len(),
+                        "[K5X-DIAG] selecting built-in compat-5x eBPF object (Linux 5.4/5.10/5.15+ path)"
+                    );
+                    crate::DEFAULT_COMPAT_BPF_OBJECT
+                } else {
+                    info!(
+                        reason = %reason,
+                        modern_bytes = crate::DEFAULT_BPF_OBJECT.len(),
+                        "[K5X-DIAG] selecting built-in modern eBPF object (Linux 6.1+ freplace/SOCKMAP path)"
+                    );
+                    crate::DEFAULT_BPF_OBJECT
+                }
+            }
+        };
+
+        // Run the full non-destructive 5.x capability & per-program verifier
+        // audit only when explicitly requested via `HONK_KERNEL_5X_DIAG=1`.
+        if std::env::var_os("HONK_KERNEL_5X_DIAG").is_some() {
+            super::real::kernel_diag::run_full_kernel_5x_report(bpf_bytes, &cli.bpf_pin_root);
+        }
+
+        // The object uses the real ifindex; attach host ingress before moving its peer.
+        info!(
+            lan_interfaces = ?config.global.lan_interface,
+            wan_interfaces = ?config.global.wan_interface,
+            "[K5X-DIAG] step 1/5: create_dae0_link_with_forwarding"
+        );
+        let (guard, dae0) = crate::daens::create_dae0_link_with_forwarding(
+            !config.global.lan_interface.is_empty(),
+        )?;
+        info!(
+            ifindex = dae0.ifindex(),
+            peer_ifindex = dae0.peer_ifindex(),
+            peer_mac = ?dae0.peer_mac(),
+            "dae0 link created before eBPF load (ifindex={})",
+            dae0.ifindex()
+        );
+        info!("[K5X-DIAG] step 2/5: start_interfaces (topology + RealEbpfBackend::load + bind_interfaces)");
         let (mut policy, handoff) = super::real::start_interfaces(
-            object.as_deref().unwrap_or(crate::DEFAULT_BPF_OBJECT),
+            bpf_bytes,
             &cli.bpf_pin_root,
             config.global.tproxy_port,
             &dae0,
@@ -62,10 +99,26 @@ pub(crate) async fn start_backend(
         )
         .await?;
         use super::EbpfBackend;
+        let use_xt_tproxy = policy.is_compat_5x();
+        info!("[K5X-DIAG] step 3/5: attach_dae0_programs");
         policy.attach_dae0_programs()?;
         info!("dae0 programs attached");
-        crate::daens::setup_daens_namespace(config.global.tproxy_mark, config.global.tproxy_port)?;
+        info!(
+            tproxy_mark = format_args!("{:#x}", config.global.tproxy_mark),
+            tproxy_port = config.global.tproxy_port,
+            use_xt_tproxy,
+            "[K5X-DIAG] step 4/5: setup_daens_namespace"
+        );
+        crate::daens::setup_daens_namespace_with_tproxy(
+            config.global.tproxy_mark,
+            config.global.tproxy_port,
+            use_xt_tproxy,
+        )?;
         info!("dae0peer moved to daens netns");
+        info!(
+            use_xt_tproxy,
+            "[K5X-DIAG] step 5/5: attach_daens_programs (sk_lookup + dae0peer_ingress)"
+        );
         attach_daens_programs(&mut policy)?;
         info!(
             "Using eBPF TC redirect datapath (tproxy_mark=0x{:x})",

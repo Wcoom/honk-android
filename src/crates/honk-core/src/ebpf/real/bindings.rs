@@ -47,17 +47,41 @@ pub struct PreparedTcProgram {
 }
 
 impl PreparedTcProgram {
+    #[allow(dead_code)]
     pub(super) fn load(bpf: &mut Ebpf, program: TcProgram) -> anyhow::Result<Self> {
+        Self::load_with_mode(bpf, program, false)
+    }
+
+    pub(super) fn load_with_mode(
+        bpf: &mut Ebpf,
+        program: TcProgram,
+        compat_5x: bool,
+    ) -> anyhow::Result<Self> {
+        let started = std::time::Instant::now();
         let fd = load(bpf, program)?;
-        let routing = if program.routes() {
+        let routing = if program.routes() && !compat_5x {
             let classifier: &SchedClassifier = bpf
                 .program(program.name())
                 .expect("loaded TC program")
                 .try_into()?;
-            Some(super::routing::prepare_targets(classifier)?)
+            Some(super::routing::prepare_targets(classifier).map_err(|error| {
+                tracing::error!(
+                    program = program.name(),
+                    error = %format_args!("{error:#}"),
+                    "[K5X-DIAG] prepare_targets failed for TC program"
+                );
+                error
+            })?)
         } else {
             None
         };
+        tracing::info!(
+            program = program.name(),
+            routes = program.routes(),
+            compat_5x,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "[K5X-DIAG] PreparedTcProgram::load succeeded"
+        );
         Ok(Self {
             program,
             fd,
@@ -75,10 +99,19 @@ pub(crate) struct InterfaceBindings {
 impl InterfaceBindings {
     /// Load `programs` and keep a dup of each program FD, so `apply` itself
     /// never runs the verifier. A variant needed later is added by [`Self::add`].
+    #[allow(dead_code)]
     pub(super) fn preload(bpf: &mut Ebpf, programs: &[TcProgram]) -> anyhow::Result<Self> {
+        Self::preload_with_mode(bpf, programs, false)
+    }
+
+    pub(super) fn preload_with_mode(
+        bpf: &mut Ebpf,
+        programs: &[TcProgram],
+        compat_5x: bool,
+    ) -> anyhow::Result<Self> {
         let mut bindings = Self::default();
         for program in programs {
-            bindings.add(PreparedTcProgram::load(bpf, *program)?);
+            bindings.add(PreparedTcProgram::load_with_mode(bpf, *program, compat_5x)?);
         }
         Ok(bindings)
     }
@@ -293,8 +326,29 @@ pub(crate) fn apply(
                         report.commit.remove.push(binding.key());
                     }
                     match confirmation {
-                        Ok(false) => report.topology_changed = true,
-                        Err(error) => report.failed.push((binding, error)),
+                        Ok(false) => {
+                            tracing::warn!(
+                                prog = binding.program.name(),
+                                iface = binding.interface,
+                                ifindex = binding.ifindex.get(),
+                                direction = ?binding.direction,
+                                link_id,
+                                "[K5X-DIAG] newly attached TC binding failed post-attach confirm (topology_changed or missing on chain)"
+                            );
+                            report.topology_changed = true;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                prog = binding.program.name(),
+                                iface = binding.interface,
+                                ifindex = binding.ifindex.get(),
+                                direction = ?binding.direction,
+                                link_id,
+                                error = %format_args!("{error:#}"),
+                                "[K5X-DIAG] newly attached TC binding confirm error"
+                            );
+                            report.failed.push((binding, error));
+                        }
                         Ok(true) => unreachable!(),
                     }
                 }
@@ -341,14 +395,50 @@ pub(crate) fn apply(
 
 /// `BPF_PROG_LOAD` (the verifier run) of one TC variant; returns a dup of its FD.
 pub(super) fn load(bpf: &mut Ebpf, program: TcProgram) -> anyhow::Result<OwnedFd> {
+    let started = std::time::Instant::now();
     let name = program.name();
     let classifier: &mut SchedClassifier = bpf
         .program_mut(name)
         .ok_or_else(|| anyhow::anyhow!("TC program '{name}' not found"))?
         .try_into()?;
     match classifier.load() {
-        Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
-        Err(error) => anyhow::bail!("load TC program '{name}': {error}"),
+        Ok(()) => {
+            let info = classifier.info().ok();
+            tracing::info!(
+                program = name,
+                prog_id = info.as_ref().map(|i| i.id()),
+                btf_id = ?info.as_ref().and_then(|i| i.btf_id()),
+                xlated_bytes = info.as_ref().map(|i| i.size_translated()),
+                jited_bytes = info.as_ref().map(|i| i.size_jitted()),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "[K5X-DIAG] loaded TC SchedClassifier program"
+            );
+        }
+        Err(ProgramError::AlreadyLoaded) => {
+            tracing::debug!(program = name, "[K5X-DIAG] TC program already loaded");
+        }
+        Err(error) => {
+            tracing::error!(
+                program = name,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %error,
+                "[K5X-DIAG] failed to load TC SchedClassifier program"
+            );
+            if let ProgramError::LoadError {
+                io_error,
+                verifier_log,
+            } = &error
+            {
+                tracing::error!(
+                    program = name,
+                    raw_os_error = ?io_error.raw_os_error(),
+                    io_error = %io_error,
+                    "[K5X-DIAG] TC LoadError syscall detail"
+                );
+                super::kernel_diag::log_verifier_chunks("TC-LOAD", name, &verifier_log.to_string());
+            }
+            anyhow::bail!("load TC program '{name}': {error}");
+        }
     }
     classifier
         .fd()?
@@ -440,16 +530,26 @@ fn create(
     match link_create(program, binding.ifindex.get(), binding.direction) {
         Ok(fd) => {
             let info = link_info(fd.as_raw_fd()).context("read the new TCX link")?;
-            Ok((info.id, BindingHandle::Tcx(fd)))
-        }
-        Err(err) if tcx_unsupported(&err) => {
-            tracing::debug!(
+            tracing::info!(
                 prog = binding.program.name(),
                 iface = binding.interface,
                 ifindex = binding.ifindex.get(),
                 direction = ?binding.direction,
+                link_id = info.id,
+                prog_id = info.program_id,
+                "[K5X-DIAG] attached TC program via TCX link"
+            );
+            Ok((info.id, BindingHandle::Tcx(fd)))
+        }
+        Err(err) if tcx_unsupported(&err) => {
+            tracing::info!(
+                prog = binding.program.name(),
+                iface = binding.interface,
+                ifindex = binding.ifindex.get(),
+                direction = ?binding.direction,
+                raw_os_error = ?err.raw_os_error(),
                 error = %err,
-                "TCX unsupported; falling back to Netlink clsact BPF filter"
+                "[K5X-DIAG] TCX unsupported; falling back to Netlink clsact BPF filter"
             );
             let prog_id = prog_id_from_fd(program.as_raw_fd()).unwrap_or(0);
             let mut nl = crate::netlink::NlSock::new().context("open netlink for clsact attach")?;
@@ -473,6 +573,17 @@ fn create(
                     )
                 })?;
             let link_id = netlink_link_id(priority, handle);
+            tracing::info!(
+                prog = binding.program.name(),
+                iface = binding.interface,
+                ifindex = binding.ifindex.get(),
+                direction = ?binding.direction,
+                priority,
+                handle = format_args!("{handle:#x}"),
+                link_id,
+                prog_id,
+                "[K5X-DIAG] attached TC program via Netlink clsact cls_bpf"
+            );
             let guard = std::sync::Arc::new(NetlinkTcGuard {
                 ifindex: binding.ifindex.get(),
                 direction: binding.direction,
@@ -482,13 +593,24 @@ fn create(
             });
             Ok((link_id, BindingHandle::Netlink(guard)))
         }
-        Err(err) => Err(anyhow::Error::new(err).context(format!(
-            "attach {} to {} (ifindex {}, {:?})",
-            binding.program.name(),
-            binding.interface,
-            binding.ifindex,
-            binding.direction
-        ))),
+        Err(err) => {
+            tracing::error!(
+                prog = binding.program.name(),
+                iface = binding.interface,
+                ifindex = binding.ifindex.get(),
+                direction = ?binding.direction,
+                raw_os_error = ?err.raw_os_error(),
+                error = %err,
+                "[K5X-DIAG] TCX link_create failed with unexpected error"
+            );
+            Err(anyhow::Error::new(err).context(format!(
+                "attach {} to {} (ifindex {}, {:?})",
+                binding.program.name(),
+                binding.interface,
+                binding.ifindex,
+                binding.direction
+            )))
+        }
     }
 }
 

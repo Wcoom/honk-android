@@ -23,6 +23,7 @@ pub mod new_flow_limit;
 #[cfg(feature = "routing-test")]
 mod preparing_claim_test;
 pub mod process_name;
+#[cfg(not(feature = "compat-5x"))]
 mod receive_trace;
 pub mod route;
 pub mod routing;

@@ -4,15 +4,22 @@
 //! socket reference, which the verifier requires.
 
 use crate::ctx::raw_skb;
-use core::ffi::{c_long, c_void};
+#[cfg(not(feature = "compat-5x"))]
+use core::ffi::c_long;
+use core::ffi::c_void;
 
 use aya_ebpf::{Global, programs::TcContext};
+#[cfg(not(feature = "compat-5x"))]
+use aya_ebpf_bindings::helpers::{bpf_map_lookup_elem, bpf_sk_assign};
 use aya_ebpf_bindings::{
     bindings::{bpf_sock, bpf_sock_tuple},
-    helpers::{bpf_map_lookup_elem, bpf_sk_assign, bpf_sk_lookup_udp, bpf_sk_release},
+    helpers::{bpf_sk_lookup_udp, bpf_sk_release},
 };
 
-use crate::{errno::ENOENT, routing::bpf_sock_is_dae_socket};
+#[cfg(not(feature = "compat-5x"))]
+use crate::errno::ENOENT;
+#[cfg(not(feature = "compat-5x"))]
+use crate::routing::bpf_sock_is_dae_socket;
 
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 10;
@@ -26,6 +33,7 @@ pub static IPV6_SOCKETS_AVAILABLE: Global<u8> = Global::new(1);
 /// `map` is the raw map-definition pointer (a `&static` BTF map's address).
 /// `Ok(())` when the assign succeeded; `Err(-ENOENT)` when the index holds
 /// no socket; `Err(errno)` propagated from `bpf_sk_assign` otherwise.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 pub(crate) fn sk_assign_by_index(
     ctx: &TcContext,
@@ -43,6 +51,7 @@ pub(crate) fn sk_assign_by_index(
 
 /// Assign `sk` to the TC skb, then release the lookup's implicit reference.
 /// `Ok(())` when `bpf_sk_assign` returned 0, `Err(errno)` otherwise.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 pub(crate) fn sk_assign_released(
     ctx: &TcContext,
@@ -84,8 +93,12 @@ pub(crate) fn probe_udp_socket(
     } else {
         true
     };
+    #[cfg(feature = "compat-5x")]
+    let is_dae_socket = crate::socket_identity::is_control_plane_sock(sk as *const _);
+    #[cfg(not(feature = "compat-5x"))]
+    let is_dae_socket = bpf_sock_is_dae_socket(sk as *const _);
     let probe = SkProbe {
-        is_dae_socket: bpf_sock_is_dae_socket(sk as *const _),
+        is_dae_socket,
         is_wildcard,
     };
     unsafe { bpf_sk_release(sk as *mut c_void) };
@@ -94,15 +107,39 @@ pub(crate) fn probe_udp_socket(
 
 // Family-specific subprograms keep LLVM from folding these field reads into
 // pointer arithmetic on `bpf_sock`, which the verifier rejects at opt-level 2.
-#[inline(never)]
+// Under `compat-5x`, callers use `bpf_tail_call` (which forbids bpf2bpf calls
+// on ARM64 < 6.0), so `black_box(sk)` + volatile reads keep constant-offset
+// accesses inline without LLVM hoisting a select(24, 28) + `r0 += r1`.
+#[cfg_attr(feature = "compat-5x", inline(always))]
+#[cfg_attr(not(feature = "compat-5x"), inline(never))]
 fn socket_is_v4_wildcard(sk: *const bpf_sock) -> bool {
-    unsafe { (*sk).src_ip4 == 0 }
+    #[cfg(feature = "compat-5x")]
+    let sk = core::hint::black_box(sk);
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip4)) == 0 }
 }
 
 // Linux 6.12's CONFIG_IPV6=n converter cannot size src_ip6 reads. The loader
 // excludes this path only when AF_INET6 socket creation proves the family absent.
-#[inline(never)]
+#[cfg_attr(feature = "compat-5x", inline(always))]
+#[cfg_attr(not(feature = "compat-5x"), inline(never))]
 fn socket_is_v6_wildcard(sk: *const bpf_sock) -> bool {
-    let address = unsafe { (*sk).src_ip6 };
-    address[0] == 0 && address[1] == 0 && address[2] == 0 && address[3] == 0
+    #[cfg(feature = "compat-5x")]
+    let sk = core::hint::black_box(sk);
+    unsafe {
+        #[cfg(feature = "compat-5x")]
+        {
+            (core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip6[0]))
+                | core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip6[1]))
+                | core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip6[2]))
+                | core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip6[3])))
+                == 0
+        }
+        #[cfg(not(feature = "compat-5x"))]
+        {
+            core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip6[0])) == 0
+                && core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip6[1])) == 0
+                && core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip6[2])) == 0
+                && core::ptr::read_volatile(core::ptr::addr_of!((*sk).src_ip6[3])) == 0
+        }
+    }
 }

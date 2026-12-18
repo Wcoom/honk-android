@@ -25,6 +25,16 @@ type RoutingLpm = AyaLpmTrie<AyaMapData, [u32; 4], DomainRouting>;
 type RoutingDomain = AyaHashMap<AyaMapData, [u32; 4], DomainRouting>;
 type RoutingDescriptor = AyaArray<AyaMapData, RoutingPolicyDescriptor>;
 
+pub(super) struct TailCallRoutingTarget {
+    pub(super) prog_array_fd: OwnedFd,
+    pub(super) stage_prog_array_fd: OwnedFd,
+    pub(super) pkt_scratch_fd: OwnedFd,
+    pub(super) input_offset: i16,
+    pub(super) output_offset: i16,
+    pub(super) status_offset: i16,
+    pub(super) cont_offset: i16,
+}
+
 pub(super) struct RoutingGeneration {
     pub(super) domain: RoutingDomain,
     _destination_v4: RoutingLpm,
@@ -35,7 +45,7 @@ pub(super) struct RoutingGeneration {
     descriptor: RoutingDescriptor,
     pub(super) trace_policy: u32,
     pub(super) fingerprint: [u8; 32],
-    _btf: OwnedFd,
+    _btf: Option<OwnedFd>,
     program: OwnedFd,
     links: Vec<OwnedFd>,
 }
@@ -63,6 +73,14 @@ impl Target {
             btf: self.btf.clone(),
         })
     }
+
+    pub(super) fn function_id(&self) -> u32 {
+        self.function_id
+    }
+
+    pub(super) fn btf_bytes(&self) -> Vec<u8> {
+        self.btf.to_bytes()
+    }
 }
 
 pub(super) fn prepare_targets(program: &SchedClassifier) -> anyhow::Result<[Target; 2]> {
@@ -75,16 +93,24 @@ pub(super) fn prepare_targets(program: &SchedClassifier) -> anyhow::Result<[Targ
     let btf = Btf::parse(&bytes, Default::default())?;
     let target = |slot_name: &str| -> anyhow::Result<Target> {
         validate_routing_decision_abi(&bytes, slot_name)?;
+        let function_id = btf.id_by_type_name_kind(slot_name, BtfKind::Func)?;
         Ok(Target {
             fd: program.fd()?.try_clone()?,
-            function_id: btf.id_by_type_name_kind(slot_name, BtfKind::Func)?,
+            function_id,
             btf: btf.clone(),
         })
     };
-    Ok([
-        target(ROUTING_SLOT_NAMES[0])?,
-        target(ROUTING_SLOT_NAMES[1])?,
-    ])
+    let slot0 = target(ROUTING_SLOT_NAMES[0])?;
+    let slot1 = target(ROUTING_SLOT_NAMES[1])?;
+    tracing::debug!(
+        prog_id = info.id(),
+        btf_id,
+        btf_bytes = bytes.len(),
+        slot0_fn_id = slot0.function_id,
+        slot1_fn_id = slot1.function_id,
+        "[K5X-DIAG] prepared routing freplace targets"
+    );
+    Ok([slot0, slot1])
 }
 
 #[cfg(test)]
@@ -309,10 +335,15 @@ fn load_btf(bytes: &[u8]) -> anyhow::Result<OwnedFd> {
     attr.__bindgen_anon_7.btf_log_size = log.len() as u32;
     attr.__bindgen_anon_7.btf_log_level = 1;
     bpf_fd(bpf_cmd::BPF_BTF_LOAD, &mut attr).map_err(|error| {
-        anyhow::anyhow!(
-            "BPF_BTF_LOAD: {first_error}; diagnostic retry: {error}\n{}",
-            verifier_text(&log)
-        )
+        let log_text = verifier_text(&log);
+        tracing::warn!(
+            btf_bytes = bytes.len(),
+            first_error = %first_error,
+            retry_error = %error,
+            "[K5X-DIAG] routing BPF_BTF_LOAD failed"
+        );
+        super::kernel_diag::log_verifier_chunks("ROUTING-BTF", "routing_btf", &log_text);
+        anyhow::anyhow!("BPF_BTF_LOAD: {first_error}; diagnostic retry: {error}\n{log_text}")
     })
 }
 
@@ -351,6 +382,85 @@ fn line_info(
     Ok(records)
 }
 
+pub(super) fn update_prog_array_slot(
+    prog_array_fd: RawFd,
+    slot: u32,
+    prog_fd: RawFd,
+) -> anyhow::Result<()> {
+    let key = slot;
+    let value = prog_fd as u32;
+    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
+    attr.__bindgen_anon_2.map_fd = prog_array_fd as u32;
+    attr.__bindgen_anon_2.key = (&key as *const u32) as u64;
+    attr.__bindgen_anon_2.__bindgen_anon_1.value = (&value as *const u32) as u64;
+    attr.__bindgen_anon_2.flags = 0;
+    bpf_syscall(bpf_cmd::BPF_MAP_UPDATE_ELEM, &mut attr).map_err(|error| {
+        anyhow::anyhow!(
+            "BPF_MAP_UPDATE_ELEM(PROG_ARRAY fd={prog_array_fd}, slot={slot}, prog_fd={prog_fd}): {error}"
+        )
+    })?;
+    Ok(())
+}
+
+pub(super) fn load_tailcall_routing_program(
+    slot_name: &str,
+    bytecode: &crate::control::routing_matcher::codegen::RoutingBytecode,
+) -> anyhow::Result<OwnedFd> {
+    let started = std::time::Instant::now();
+    anyhow::ensure!(
+        !bytecode.insns.is_empty(),
+        "generated tail-call routing program is empty"
+    );
+    let license = b"GPL\0";
+    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
+    attr.__bindgen_anon_3.prog_type = bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS as u32;
+    attr.__bindgen_anon_3.insn_cnt = bytecode.insns.len() as u32;
+    attr.__bindgen_anon_3.insns = bytecode.insns.as_ptr() as u64;
+    attr.__bindgen_anon_3.license = license.as_ptr() as u64;
+    attr.__bindgen_anon_3.prog_name = b"honk_route_tc\0\0\0".map(|byte| byte as libc::c_char);
+    match bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
+        Ok(program) => {
+            tracing::info!(
+                slot = slot_name,
+                insns = bytecode.insns.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "[K5X-DIAG] BPF_PROG_LOAD(SCHED_CLS tail-call routing) succeeded"
+            );
+            Ok(program)
+        }
+        Err(first_error) => {
+            let mut log = vec![0u8; VERIFIER_LOG_SIZE];
+            attr.__bindgen_anon_3.log_level = 2;
+            attr.__bindgen_anon_3.log_size = log.len() as u32;
+            attr.__bindgen_anon_3.log_buf = log.as_mut_ptr() as u64;
+            let retry = match bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
+                Ok(program) => Ok(program),
+                Err(retry_err) if verifier_text(&log).is_empty() => {
+                    log.fill(0);
+                    attr.__bindgen_anon_3.log_level = 1;
+                    bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr).map_err(|_| retry_err)
+                }
+                Err(retry_err) => Err(retry_err),
+            };
+            retry.map_err(|error| {
+                let log_text = verifier_text(&log);
+                tracing::error!(
+                    slot = slot_name,
+                    insns = bytecode.insns.len(),
+                    first_error = %first_error,
+                    retry_error = %error,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "[K5X-DIAG] BPF_PROG_LOAD(SCHED_CLS tail-call routing) failed"
+                );
+                super::kernel_diag::log_verifier_chunks("ROUTING-TC", slot_name, &log_text);
+                anyhow::anyhow!(
+                    "BPF_PROG_LOAD SCHED_CLS routing for {slot_name}: {first_error}; retry: {error}\n{log_text}"
+                )
+            })
+        }
+    }
+}
+
 fn load_routing_candidate(
     targets: &[Target],
     slot_name: &str,
@@ -372,6 +482,7 @@ fn load_extension(
     slot_name: &str,
     bytecode: &crate::control::routing_matcher::codegen::RoutingBytecode,
 ) -> anyhow::Result<(OwnedFd, OwnedFd)> {
+    let started = std::time::Instant::now();
     anyhow::ensure!(
         !bytecode.insns.is_empty(),
         "generated routing program is empty"
@@ -379,7 +490,8 @@ fn load_extension(
     let mut btf = target.btf.clone();
     let function_id = btf.id_by_type_name_kind(slot_name, BtfKind::Func)?;
     let lines = line_info(&mut btf, bytecode)?;
-    let btf_fd = load_btf(&btf.to_bytes())?;
+    let btf_bytes = btf.to_bytes();
+    let btf_fd = load_btf(&btf_bytes)?;
     let functions = [bpf_func_info {
         insn_off: 0,
         type_id: function_id,
@@ -401,17 +513,50 @@ fn load_extension(
     attr.__bindgen_anon_3.attach_btf_id = target.function_id;
     attr.__bindgen_anon_3.__bindgen_anon_1.attach_prog_fd = target.fd.as_fd().as_raw_fd() as u32;
     let program = match bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
-        Ok(program) => program,
+        Ok(program) => {
+            tracing::info!(
+                slot = slot_name,
+                insns = bytecode.insns.len(),
+                lines = lines.len(),
+                btf_bytes = btf_bytes.len(),
+                attach_btf_id = target.function_id,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "[K5X-DIAG] BPF_PROG_LOAD(BPF_PROG_TYPE_EXT) succeeded"
+            );
+            program
+        }
         Err(first_error) => {
             let mut log = vec![0u8; VERIFIER_LOG_SIZE];
-            attr.__bindgen_anon_3.log_level = 1;
+            attr.__bindgen_anon_3.log_level = 2;
             attr.__bindgen_anon_3.log_size = log.len() as u32;
             attr.__bindgen_anon_3.log_buf = log.as_mut_ptr() as u64;
-            bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr).map_err(|error| {
+            let retry = match bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
+                Ok(program) => Ok(program),
+                Err(retry_err) if verifier_text(&log).is_empty() => {
+                    // Fallback to log_level=1 in case older 5.x kernels reject level=2
+                    log.fill(0);
+                    attr.__bindgen_anon_3.log_level = 1;
+                    bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr).map_err(|_| retry_err)
+                }
+                Err(retry_err) => Err(retry_err),
+            };
+            retry.map_err(|error| {
+                let log_text = verifier_text(&log);
+                let true_size = unsafe { attr.__bindgen_anon_3.log_true_size };
+                tracing::error!(
+                    slot = slot_name,
+                    insns = bytecode.insns.len(),
+                    lines = lines.len(),
+                    attach_btf_id = target.function_id,
+                    first_error = %first_error,
+                    retry_error = %error,
+                    log_true_size = true_size,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "[K5X-DIAG] BPF_PROG_LOAD(BPF_PROG_TYPE_EXT) failed"
+                );
+                super::kernel_diag::log_verifier_chunks("ROUTING-EXT", slot_name, &log_text);
                 anyhow::anyhow!(
-                    "BPF_PROG_LOAD EXT for {slot_name}: {first_error}; diagnostic retry: {error}; log bytes={}\n{}",
-                    unsafe { attr.__bindgen_anon_3.log_true_size },
-                    verifier_text(&log)
+                    "BPF_PROG_LOAD EXT for {slot_name}: {first_error}; diagnostic retry: {error}; log bytes={true_size}\n{log_text}"
                 )
             })?
         }
@@ -425,12 +570,27 @@ fn attach_extension(program: &OwnedFd, target: &Target) -> anyhow::Result<OwnedF
     attr.link_create.__bindgen_anon_2.target_fd = target.fd.as_fd().as_raw_fd() as u32;
     attr.link_create.__bindgen_anon_3.target_btf_id = target.function_id;
     attr.link_create.attach_type = 0;
-    bpf_fd(bpf_cmd::BPF_LINK_CREATE, &mut attr).map_err(|error| {
-        anyhow::anyhow!(
-            "BPF_LINK_CREATE EXT target btf {}: {error}",
-            target.function_id
-        )
-    })
+    match bpf_fd(bpf_cmd::BPF_LINK_CREATE, &mut attr) {
+        Ok(fd) => {
+            tracing::debug!(
+                target_btf_id = target.function_id,
+                "[K5X-DIAG] BPF_LINK_CREATE(EXT) succeeded"
+            );
+            Ok(fd)
+        }
+        Err(error) => {
+            tracing::error!(
+                target_btf_id = target.function_id,
+                raw_os_error = ?error.raw_os_error(),
+                error = %error,
+                "[K5X-DIAG] BPF_LINK_CREATE(EXT) failed"
+            );
+            Err(anyhow::anyhow!(
+                "BPF_LINK_CREATE EXT target btf {}: {error}",
+                target.function_id
+            ))
+        }
+    }
 }
 
 fn create_lpm(entries: &[(LpmKey, DomainRouting)]) -> anyhow::Result<RoutingLpm> {
@@ -643,9 +803,9 @@ impl RealEbpfBackend {
         let (mut descriptor, used_btf) = match create_routing_descriptor_with_btf() {
             Ok(descriptor) => (descriptor, true),
             Err(err) => {
-                tracing::debug!(
+                tracing::warn!(
                     error = %format_args!("{err:#}"),
-                    "BTF-typed routing descriptor creation failed; falling back to untyped array"
+                    "[K5X-DIAG] BTF-typed routing descriptor creation failed; falling back to untyped array"
                 );
                 (RoutingDescriptor::create(1, 0)?, false)
             }
@@ -664,11 +824,22 @@ impl RealEbpfBackend {
             )
         };
         match root.set(0, &descriptor, 0) {
-            Ok(()) => Ok(descriptor),
+            Ok(()) => {
+                tracing::info!(
+                    used_btf,
+                    generation = value.generation,
+                    slot = value.slot,
+                    domain_map_id = value.domain_map_id,
+                    features = format_args!("{:#x}", value.features),
+                    trace_policy = value.trace_policy,
+                    "[K5X-DIAG] published routing policy descriptor"
+                );
+                Ok(descriptor)
+            }
             Err(first_err) if used_btf && is_einval(&first_err) => {
-                tracing::debug!(
+                tracing::warn!(
                     error = %format_args!("{first_err:#}"),
-                    "BTF-typed routing descriptor publication returned EINVAL; retrying with untyped array"
+                    "[K5X-DIAG] BTF-typed routing descriptor publication returned EINVAL; retrying with untyped array"
                 );
                 let mut fallback = RoutingDescriptor::create(1, 0)?;
                 fallback.set(0, &value, 0)?;
@@ -677,9 +848,23 @@ impl RealEbpfBackend {
                         "routing descriptor publication failed after BTF error: {first_err}"
                     ))
                 })?;
+                tracing::info!(
+                    used_btf = false,
+                    generation = value.generation,
+                    slot = value.slot,
+                    domain_map_id = value.domain_map_id,
+                    "[K5X-DIAG] published routing policy descriptor via untyped array fallback"
+                );
                 Ok(fallback)
             }
-            Err(err) => Err(err.into()),
+            Err(err) => {
+                tracing::error!(
+                    used_btf,
+                    error = %format_args!("{err:#}"),
+                    "[K5X-DIAG] ROUTING_POLICY_ROOT.set(0) failed"
+                );
+                Err(err.into())
+            }
         }
     }
 
@@ -711,6 +896,9 @@ impl RealEbpfBackend {
         &mut self,
         prepared: &super::bindings::PreparedTcProgram,
     ) -> anyhow::Result<()> {
+        if self.tail_call_routing.is_some() {
+            return Ok(());
+        }
         let Some(targets) = prepared.routing.as_ref() else {
             return Ok(());
         };
@@ -750,15 +938,57 @@ impl RealEbpfBackend {
             active < ROUTING_SLOT_NAMES.len() as u32,
             "invalid active routing slot {active}"
         );
+        let started = std::time::Instant::now();
         let slot = active ^ 1;
         let slot_name = ROUTING_SLOT_NAMES[slot as usize];
-        let targets = self.routing_targets(slot as usize)?;
-        let (maps, btf, program) =
-            load_routing_candidate(&targets, slot_name, plan, learned_domains)?;
-        let mut links = Vec::with_capacity(targets.len());
-        for target in &targets {
-            links.push(attach_extension(&program, target)?);
-        }
+        let (maps, btf, program, links) = if let Some(tc) = self.tail_call_routing.as_ref() {
+            tracing::info!(
+                generation,
+                slot,
+                slot_name,
+                mode = "compat-5x-tailcall",
+                rules = plan.rules.len(),
+                learned_domains = learned_domains.len(),
+                "[K5X-DIAG] publishing compiled routing generation (tail-call SCHED_CLS)"
+            );
+            let maps = create_maps(&plan.facts, learned_domains)?;
+            let tc_fds = crate::control::routing_matcher::codegen::TailCallRoutingFds {
+                pkt_scratch_map: tc.pkt_scratch_fd.as_raw_fd(),
+                stage_prog_array: tc.stage_prog_array_fd.as_raw_fd(),
+                input_offset: tc.input_offset,
+                output_offset: tc.output_offset,
+                status_offset: tc.status_offset,
+                cont_offset: tc.cont_offset,
+            };
+            let bytecode =
+                crate::control::routing_matcher::codegen::emit_tailcall_routing_program(
+                    plan,
+                    maps.fds(),
+                    tc_fds,
+                )?;
+            let program = load_tailcall_routing_program(slot_name, &bytecode)?;
+            update_prog_array_slot(tc.prog_array_fd.as_raw_fd(), slot, program.as_raw_fd())?;
+            (maps, None, program, Vec::new())
+        } else {
+            let targets = self.routing_targets(slot as usize)?;
+            tracing::info!(
+                generation,
+                slot,
+                slot_name,
+                mode = "modern-freplace",
+                targets = targets.len(),
+                rules = plan.rules.len(),
+                learned_domains = learned_domains.len(),
+                "[K5X-DIAG] publishing compiled routing generation"
+            );
+            let (maps, btf, program) =
+                load_routing_candidate(&targets, slot_name, plan, learned_domains)?;
+            let mut links = Vec::with_capacity(targets.len());
+            for target in &targets {
+                links.push(attach_extension(&program, target)?);
+            }
+            (maps, Some(btf), program, links)
+        };
 
         let domain_map_id = maps.domain.map().info()?.id();
         let descriptor_value = RoutingPolicyDescriptor {
@@ -789,6 +1019,13 @@ impl RealEbpfBackend {
         self.routing_generation_counter = generation;
         // Successful map-in-map replacement already waited out old non-sleepable TC readers.
         drop(previous);
+        tracing::info!(
+            generation,
+            slot,
+            slot_name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "[K5X-DIAG] published compiled routing generation cleanly"
+        );
         Ok(())
     }
 
@@ -873,6 +1110,8 @@ impl RealEbpfBackend {
             trace_dictionaries: Default::default(),
             udp_staging_quiesce_incomplete: false,
             aux_deletes: Default::default(),
+            compat_5x: false,
+            tail_call_routing: None,
         })
     }
 

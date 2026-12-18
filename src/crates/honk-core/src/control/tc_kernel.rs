@@ -207,6 +207,13 @@ impl UdpAdmission<'_> {
         self.0.udp_flow_owner(0, self.0.conn_state_lookup(key)?)
     }
 
+    pub(super) fn handoff(
+        &self,
+        key: &TuplesKey,
+    ) -> anyhow::Result<Option<honk_ebpf_common::RoutingHandoffEntry>> {
+        self.0.routing_handoff_lookup(key)
+    }
+
     pub(super) fn capture_route(
         &self,
         key: &TuplesKey,

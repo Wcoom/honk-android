@@ -18,9 +18,37 @@ pub(crate) fn probe_socket_marks(mark: u32) -> anyhow::Result<u64> {
         honk_outbound::util::set_mark_verified(&socket, mark).with_context(|| {
             format!("capture requires SO_MARK {mark:#x} on {label} sockets (CAP_NET_ADMIN)")
         })?;
-        cookie = honk_xsk::rtnl::netns_cookie(socket.as_fd())
-            .context("read SO_NETNS_COOKIE (Linux 5.14 or newer)")?;
+        cookie = match honk_xsk::rtnl::netns_cookie(socket.as_fd()) {
+            Ok(c) => c,
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+                use std::os::unix::fs::MetadataExt as _;
+                let ino = std::fs::metadata("/proc/thread-self/ns/net")
+                    .with_context(|| format!("stat netns inode fallback for {label}"))?
+                    .ino();
+                tracing::warn!(
+                    label,
+                    netns_ino = format_args!("{ino:#x}"),
+                    "[K5X-DIAG] probe_socket_marks: SO_NETNS_COOKIE unavailable (ENOPROTOOPT); using netns inode fallback"
+                );
+                ino
+            }
+            Err(error) => {
+                tracing::error!(
+                    label,
+                    error = %error,
+                    "[K5X-DIAG] probe_socket_marks: SO_NETNS_COOKIE failed"
+                );
+                return Err(
+                    anyhow::Error::new(error).context("read SO_NETNS_COOKIE (Linux 5.14 or newer)")
+                );
+            }
+        };
     }
+    tracing::info!(
+        mark = format_args!("{mark:#x}"),
+        cookie = format_args!("{cookie:#x}"),
+        "[K5X-DIAG] probe_socket_marks verified TCP/UDP SO_MARK and SO_NETNS_COOKIE"
+    );
     Ok(cookie)
 }
 
@@ -114,8 +142,12 @@ fn build_tproxy_tcp(addr: SocketAddr, transparent: bool) -> io::Result<std::net:
     #[cfg(target_os = "linux")]
     if transparent {
         set_ip_transparent(&socket, addr.is_ipv6())?;
-        // Accepted sockets inherit the listener mark; the accept loop clears it.
-        set_so_mark(&socket, honk_outbound::util::bypass_mark())?;
+        if honk_outbound::util::is_tgid_bypass_only() {
+            honk_outbound::util::tag_socket_tgid(socket.as_raw_fd())?;
+        } else {
+            // Accepted sockets inherit the listener mark; the accept loop clears it.
+            set_so_mark(&socket, honk_outbound::util::bypass_mark())?;
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = transparent;
@@ -146,7 +178,7 @@ fn set_client_keepalive(socket: &Socket) -> io::Result<()> {
 /// Clear the inherited bypass mark on an accepted transparent socket.
 pub(super) fn set_so_mark_zero(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if !daens_netns_exists() {
+    if !daens_netns_exists() || honk_outbound::util::is_tgid_bypass_only() {
         return Ok(());
     }
     set_so_mark(fd, 0)
@@ -197,6 +229,22 @@ pub(super) fn new_udp_listener_socket(domain: Domain, _reuse_port: bool) -> io::
     Ok(socket)
 }
 #[cfg(target_os = "linux")]
+static SO_RCVMARK_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the running kernel supports `SO_RCVMARK` (Linux 5.18+).
+/// Defaults to `true` until a TPROXY UDP socket observes `ENOPROTOOPT`.
+#[cfg(target_os = "linux")]
+pub(super) fn so_recvmark_available() -> bool {
+    SO_RCVMARK_AVAILABLE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn so_recvmark_available() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn set_so_recvmark(socket: &Socket) -> io::Result<()> {
     let enabled: libc::c_int = 1;
     // SAFETY: the option payload points to a live native integer for this call.
@@ -239,7 +287,22 @@ fn build_tproxy_udp(
     {
         if transparent {
             set_ip_transparent(&socket, addr.is_ipv6())?;
-            set_so_recvmark(&socket)?;
+            match set_so_recvmark(&socket) {
+                Ok(()) => {
+                    SO_RCVMARK_AVAILABLE.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+                    SO_RCVMARK_AVAILABLE.store(false, std::sync::atomic::Ordering::Release);
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        warn!(
+                            error = %err,
+                            "[K5X-DIAG] SO_RCVMARK unavailable (ENOPROTOOPT, Linux < 5.18); using compat UDP/53 handoff/control-plane path"
+                        );
+                    });
+                }
+                Err(err) => return Err(err),
+            }
             if addr.is_ipv4() {
                 nix::sys::socket::setsockopt(
                     &socket,
@@ -255,7 +318,11 @@ fn build_tproxy_udp(
                 )
                 .map_err(io::Error::from)?;
             }
-            set_so_mark(&socket, honk_outbound::util::bypass_mark())?;
+            if honk_outbound::util::is_tgid_bypass_only() {
+                honk_outbound::util::tag_socket_tgid(socket.as_raw_fd())?;
+            } else {
+                set_so_mark(&socket, honk_outbound::util::bypass_mark())?;
+            }
         }
         if addr.is_ipv4() {
             nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv4PacketInfo, &true)
@@ -663,8 +730,23 @@ impl UdpRecvBatch {
         socket: &UdpSocket,
         trace: Option<Arc<crate::ebpf::real::receive_trace::ReceiveTrace>>,
     ) -> io::Result<()> {
-        if set_so_recvpriority(socket).is_ok() {
-            return Ok(());
+        match set_so_recvpriority(socket) {
+            Ok(()) => {
+                tracing::debug!(
+                    fd = socket.as_raw_fd(),
+                    "[K5X-DIAG] UDP listener using SO_RCVPRIORITY(82)"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::info!(
+                    fd = socket.as_raw_fd(),
+                    raw_os_error = ?err.raw_os_error(),
+                    error = %err,
+                    has_bpf_trace = trace.is_some(),
+                    "[K5X-DIAG] SO_RCVPRIORITY(82) unavailable; falling back to eBPF ReceiveTrace"
+                );
+            }
         }
         let trace = trace.ok_or_else(|| io::Error::other("UDP receive trace unavailable"))?;
         self.register_trace(socket, &trace)

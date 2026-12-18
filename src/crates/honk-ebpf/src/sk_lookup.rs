@@ -12,24 +12,34 @@
 //! same socket while different flows spread across the per-socket receive
 //! loops in userspace.
 
+#[cfg(not(feature = "compat-5x"))]
 use crate::{
     maps::LISTEN_SOCKET_MAP,
     transport::{IPPROTO_TCP, IPPROTO_UDP},
 };
+#[cfg(not(feature = "compat-5x"))]
 use aya_ebpf::{bindings::bpf_sk_lookup, programs::SkLookupContext};
 use honk_ebpf_common::redirect_need::TuplesKey;
 
+#[cfg(not(feature = "compat-5x"))]
 const AF_INET: u32 = 2;
+#[cfg(not(feature = "compat-5x"))]
 const AF_INET6: u32 = 10;
+#[cfg(not(feature = "compat-5x"))]
 const SK_DROP: u32 = 0;
+#[cfg(not(feature = "compat-5x"))]
 const SK_PASS: u32 = 1;
 
 /// Listener map keys shared with TC UDP assignment and userspace publication.
+#[cfg(not(feature = "compat-5x"))]
 pub(crate) const KEY_TCP4: u32 = 0;
+#[cfg(not(feature = "compat-5x"))]
 pub(crate) const KEY_TCP6: u32 = 1;
+#[cfg(not(feature = "compat-5x"))]
 pub(crate) const KEY_UDP4_BASE: u32 = 2;
 /// Parallel UDP listeners per family.
 pub(crate) const UDP_LISTENER_COUNT: u32 = 4;
+#[cfg(not(feature = "compat-5x"))]
 pub(crate) const KEY_UDP6_BASE: u32 = KEY_UDP4_BASE + UDP_LISTENER_COUNT;
 
 /// Marker bit in `cb[4]` that carries the listener index chosen at the
@@ -62,6 +72,7 @@ pub(crate) fn udp_listener_marker(five: &TuplesKey) -> u32 {
         )
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = "sk_lookup")]
 pub fn tproxy_sk_lookup(ctx: *mut aya_ebpf::bindings::bpf_sk_lookup) -> u32 {
@@ -69,6 +80,7 @@ pub fn tproxy_sk_lookup(ctx: *mut aya_ebpf::bindings::bpf_sk_lookup) -> u32 {
     do_tproxy_sk_lookup(&ctx)
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 fn do_tproxy_sk_lookup(ctx: &SkLookupContext) -> u32 {
     let lookup = unsafe { &*ctx.lookup };
@@ -105,6 +117,7 @@ fn do_tproxy_sk_lookup(ctx: &SkLookupContext) -> u32 {
 // if-converts the family branch into one load through a computed ctx offset
 // (`r2 = r1; r2 += select(...)`), which the verifier rejects ("dereference of
 // modified ctx ptr") — volatile reads do not stop the fold.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(never)]
 fn udp_listener_key_v4(lookup: *const bpf_sk_lookup) -> u32 {
     let lookup = unsafe { &*lookup };
@@ -118,6 +131,7 @@ fn udp_listener_key_v4(lookup: *const bpf_sk_lookup) -> u32 {
 }
 
 /// IPv6 variant of [`udp_listener_key_v4`]; see its `#[inline(never)]` note.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(never)]
 fn udp_listener_key_v6(lookup: *const bpf_sk_lookup) -> u32 {
     let lookup = unsafe { &*lookup };

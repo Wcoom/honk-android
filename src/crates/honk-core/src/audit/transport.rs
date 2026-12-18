@@ -41,7 +41,7 @@ impl Connector for TcpConnector {
         fd.set_nonblocking(true)?;
         #[cfg(target_os = "linux")]
         if !admission.uses_protector() {
-            fd.set_mark(self.mark)?;
+            honk_outbound::util::set_mark_best_effort(&fd, self.mark)?;
         }
         let stream = tokio::net::TcpSocket::from_std_stream(fd.into())
             .connect(self.target)

@@ -38,6 +38,11 @@ fn probe_pair(
     let task_mm_offset = offsets.map(|value| value.task_mm).unwrap_or_default();
     let mm_arg_start_offset = offsets.map(|value| value.mm_arg_start).unwrap_or_default();
     let mut loader = EbpfLoader::new();
+    if std::env::var_os("HONK_KERNEL_5X_DIAG").is_some() {
+        loader.verifier_log_level(
+            aya::VerifierLogLevel::DEBUG | aya::VerifierLogLevel::STATS,
+        );
+    }
     loader
         .btf(kernel_btf)
         .override_global("PARAM", &param, true)
@@ -45,7 +50,16 @@ fn probe_pair(
         .override_global("MM_ARG_START_OFFSET", &mm_arg_start_offset, true);
     let mut bpf = match loader.load(obj) {
         Ok(bpf) => bpf,
-        Err(_) => return false,
+        Err(err) => {
+            tracing::warn!(
+                sock_name,
+                sock_addr_name,
+                error = %err,
+                error_debug = ?err,
+                "[K5X-DIAG] process_name probe EbpfLoader::load failed (falling back to Comm)"
+            );
+            return false;
+        }
     };
     load_pair(&mut bpf, sock_name, sock_addr_name)
 }

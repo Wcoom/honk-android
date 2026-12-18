@@ -1,7 +1,11 @@
+#[cfg(not(feature = "compat-5x"))]
 use aya_ebpf::bindings::bpf_sock;
+#[cfg(not(feature = "compat-5x"))]
 use aya_ebpf::helpers::bpf_sk_fullsock;
+#[cfg(not(feature = "compat-5x"))]
 use honk_ebpf_common::{CLASSIFIED_MARK, SKB_MARK_RESERVED_MASK};
 
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 pub fn bpf_sock_is_dae_socket(sock: *const bpf_sock) -> bool {
     let dae_mark = crate::maps::PARAM.load().dae_socket_mark;
@@ -19,6 +23,7 @@ pub fn bpf_sock_is_dae_socket(sock: *const bpf_sock) -> bool {
 /// bypass mark or CLASSIFIED_MARK. Unlike `skb->mark`, `sk->sk_mark` is not
 /// overwritten by Qualcomm's `qcom_qos_reset_POSTROUTING` mangle rule on
 /// `rmnet_data+`.
+#[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 pub fn bpf_sock_is_honk_bypass(sock: *const bpf_sock) -> bool {
     if sock.is_null() {

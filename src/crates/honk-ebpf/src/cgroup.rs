@@ -11,6 +11,7 @@ use crate::socket_identity::{capture_addr, capture_connect_addr, capture_sock};
 /// matching, so capture failure never denies a host socket operation.
 const CGROUP_ALLOW: i32 = 1;
 
+#[cfg(not(feature = "compat-5x"))]
 #[cgroup_sock(sock_create)]
 pub fn tproxy_wan_cg_sock_create(ctx: SockContext) -> i32 {
     capture_sock(&ctx, true);
@@ -23,6 +24,7 @@ pub fn tproxy_wan_cg_sock_create_comm(ctx: SockContext) -> i32 {
     CGROUP_ALLOW
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[cgroup_sock_addr(connect4)]
 pub fn tproxy_wan_cg_connect4(ctx: SockAddrContext) -> i32 {
     capture_connect_addr(&ctx, true)
@@ -33,6 +35,7 @@ pub fn tproxy_wan_cg_connect4_comm(ctx: SockAddrContext) -> i32 {
     capture_connect_addr(&ctx, false)
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[cgroup_sock_addr(connect6)]
 pub fn tproxy_wan_cg_connect6(ctx: SockAddrContext) -> i32 {
     capture_connect_addr(&ctx, true)
@@ -43,6 +46,7 @@ pub fn tproxy_wan_cg_connect6_comm(ctx: SockAddrContext) -> i32 {
     capture_connect_addr(&ctx, false)
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[cgroup_sock_addr(sendmsg4)]
 pub fn tproxy_wan_cg_sendmsg4(ctx: SockAddrContext) -> i32 {
     capture_addr(&ctx, true);
@@ -55,6 +59,7 @@ pub fn tproxy_wan_cg_sendmsg4_comm(ctx: SockAddrContext) -> i32 {
     CGROUP_ALLOW
 }
 
+#[cfg(not(feature = "compat-5x"))]
 #[cgroup_sock_addr(sendmsg6)]
 pub fn tproxy_wan_cg_sendmsg6(ctx: SockAddrContext) -> i32 {
     capture_addr(&ctx, true);

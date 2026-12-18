@@ -73,6 +73,10 @@ pub struct ParsedPacket {
     pub trace_id: u32,
     pub frag_id: u32,
     pub incarnation: u64,
+    #[cfg(feature = "compat-5x")]
+    pub route_status: i32,
+    #[cfg(feature = "compat-5x")]
+    pub route_cont_id: u32,
 }
 
 /// Malformed packet: invalid header, bad length, too many extension headers.
@@ -121,7 +125,8 @@ pub fn l3_link_h_len(ctx: &TcContext) -> u32 {
 // succeeds iff the network header is at most 14 bytes in and a 2-byte read
 // fails iff it is at least 14 bytes in.
 // #[inline(never)]: keeps the probe buffer out of the classifiers' combined stack.
-#[inline(never)]
+#[cfg_attr(feature = "compat-5x", inline(always))]
+#[cfg_attr(not(feature = "compat-5x"), inline(never))]
 fn network_header_at_eth_hlen(ctx: &TcContext, head: u32) -> u32 {
     let skb = raw_skb(ctx) as *const _;
     let offset = head - ETH_HLEN - 1;

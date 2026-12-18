@@ -35,16 +35,48 @@ impl ReceiveTraceOffsets {
 }
 
 pub(super) fn detect(data: &[u8]) -> Option<ReceiveTraceOffsets> {
-    let btf = OffsetBtf::parse(data)?;
-    let common = btf.member_offset("sock", "__sk_common")?;
-    let cookie = common.checked_add(btf.sized_member_offset("sock_common", "skc_cookie", 8)?)?;
-    Some(ReceiveTraceOffsets {
+    let Some(btf) = OffsetBtf::parse(data) else {
+        tracing::warn!(
+            btf_bytes = data.len(),
+            "[K5X-DIAG] receive_trace::detect: failed to parse kernel BTF"
+        );
+        return None;
+    };
+    let Some(common) = btf.member_offset("sock", "__sk_common") else {
+        tracing::warn!("[K5X-DIAG] receive_trace::detect: missing BTF sock.__sk_common");
+        return None;
+    };
+    let Some(skc_cookie) = btf.sized_member_offset("sock_common", "skc_cookie", 8) else {
+        tracing::warn!("[K5X-DIAG] receive_trace::detect: missing BTF sock_common.skc_cookie(8)");
+        return None;
+    };
+    let Some(cookie) = common.checked_add(skc_cookie) else {
+        tracing::warn!("[K5X-DIAG] receive_trace::detect: sock cookie offset overflow");
+        return None;
+    };
+    let Some(priority) = btf.sized_member_offset("sk_buff", "priority", 4) else {
+        tracing::warn!("[K5X-DIAG] receive_trace::detect: missing BTF sk_buff.priority(4)");
+        return None;
+    };
+    let Some(mark) = btf.sized_member_offset("sk_buff", "mark", 4) else {
+        tracing::warn!("[K5X-DIAG] receive_trace::detect: missing BTF sk_buff.mark(4)");
+        return None;
+    };
+    let offsets = ReceiveTraceOffsets {
         cookie,
-        priority: btf.sized_member_offset("sk_buff", "priority", 4)?,
-        mark: btf.sized_member_offset("sk_buff", "mark", 4)?,
+        priority,
+        mark,
         // The hooks see host TGIDs; like `control_plane_pid`, this assumes the host PID namespace.
         owner: std::process::id(),
-    })
+    };
+    tracing::debug!(
+        cookie = offsets.cookie,
+        priority = offsets.priority,
+        mark = offsets.mark,
+        owner = offsets.owner,
+        "[K5X-DIAG] receive_trace::detect resolved BTF offsets"
+    );
+    Some(offsets)
 }
 
 #[allow(dead_code)]
@@ -74,17 +106,44 @@ fn handle(map: &MapData) -> io::Result<HashMap<MapData, u64, ReceiveTraceBatch>>
     HashMap::try_from(Map::HashMap(map)).map_err(io::Error::other)
 }
 
+fn log_program_load_error(kind: &str, name: &str, target: &str, err: &aya::programs::ProgramError) {
+    tracing::warn!(
+        kind,
+        program = name,
+        target,
+        error = %err,
+        "[K5X-DIAG] receive_trace program load failed"
+    );
+    if let aya::programs::ProgramError::LoadError {
+        io_error,
+        verifier_log,
+    } = err
+    {
+        tracing::warn!(
+            kind,
+            program = name,
+            target,
+            raw_os_error = ?io_error.raw_os_error(),
+            io_error = %io_error,
+            "[K5X-DIAG] receive_trace LoadError syscall detail"
+        );
+        super::kernel_diag::log_verifier_chunks(kind, name, &verifier_log.to_string());
+    }
+}
+
 fn attach_exit(bpf: &mut Ebpf, btf: &Btf, name: &str, target: &str) -> anyhow::Result<FExitLink> {
     let program: &mut FExit = bpf
         .program_mut(name)
         .ok_or_else(|| anyhow::anyhow!("missing receive program {name}"))?
         .try_into()?;
-    program
-        .load(target, btf)
-        .with_context(|| format!("load {name} on {target}"))?;
+    if let Err(err) = program.load(target, btf) {
+        log_program_load_error("FEXIT", name, target, &err);
+        return Err(anyhow::Error::new(err).context(format!("load {name} on {target}")));
+    }
     let link = program
         .attach()
         .with_context(|| format!("attach {name} on {target}"))?;
+    tracing::info!(program = name, target, "[K5X-DIAG] attached fexit receive_trace hook");
     Ok(program.take_link(link)?)
 }
 
@@ -99,12 +158,14 @@ fn attach_family(
         .program_mut(enter)
         .ok_or_else(|| anyhow::anyhow!("missing receive program {enter}"))?
         .try_into()?;
-    program
-        .load(target, btf)
-        .with_context(|| format!("load {enter} on {target}"))?;
+    if let Err(err) = program.load(target, btf) {
+        log_program_load_error("FENTRY", enter, target, &err);
+        return Err(anyhow::Error::new(err).context(format!("load {enter} on {target}")));
+    }
     let link = program
         .attach()
         .with_context(|| format!("attach {enter} on {target}"))?;
+    tracing::info!(program = enter, target, "[K5X-DIAG] attached fentry receive_trace hook");
     let entry = program.take_link(link)?;
     // A failed exit must detach the entry too; an incomplete pair cannot produce evidence.
     let exit = attach_exit(bpf, btf, exit, target)?;
@@ -117,12 +178,14 @@ fn attach_kprobe_single(bpf: &mut Ebpf, name: &str, target: &str) -> anyhow::Res
         .program_mut(name)
         .ok_or_else(|| anyhow::anyhow!("missing receive kprobe program {name}"))?
         .try_into()?;
-    program
-        .load()
-        .with_context(|| format!("load kprobe {name} on {target}"))?;
+    if let Err(err) = program.load() {
+        log_program_load_error("KPROBE", name, target, &err);
+        return Err(anyhow::Error::new(err).context(format!("load kprobe {name} on {target}")));
+    }
     let link = program
         .attach(target, 0)
         .with_context(|| format!("attach kprobe {name} on {target}"))?;
+    tracing::info!(program = name, target, "[K5X-DIAG] attached kprobe/kretprobe receive_trace hook");
     Ok(program.take_link(link)?)
 }
 
@@ -189,6 +252,10 @@ impl ReceiveTrace {
                 ),
                 #[cfg(target_arch = "aarch64")]
                 Err(fexit_err) => {
+                    tracing::warn!(
+                        error = %format_args!("{fexit_err:#}"),
+                        "[K5X-DIAG] receive_trace fexit(__skb_recv_udp) failed; trying ARM64 kprobe/kretprobe fallback"
+                    );
                     let candidate = attach_kprobe_single(
                         bpf,
                         "honk_udp_receive_candidate_krp",
@@ -210,7 +277,9 @@ impl ReceiveTrace {
                         "udpv6_recvmsg",
                     );
                     tracing::info!(
-                        "kernel UDP receive trace attached via ARM64 kprobe/kretprobe fallback"
+                        ipv4_ok = ipv4.is_ok(),
+                        ipv6_ok = ipv6.is_ok(),
+                        "[K5X-DIAG] kernel UDP receive trace attached via ARM64 kprobe/kretprobe fallback"
                     );
                     (CandidateLink::KRetProbe(candidate), ipv4, ipv6)
                 }

@@ -79,6 +79,7 @@ impl Drop for Dae0Guard {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn create_dae0_link() -> anyhow::Result<(Dae0Guard, Dae0Setup)> {
     create_dae0_link_with_forwarding(true)
 }
@@ -111,6 +112,20 @@ pub(crate) fn create_dae0_link_with_forwarding(
 
     let setup = Dae0Setup::read(&mut nl)?;
     let (dae0_idx, peer_idx) = (setup.ifindex(), setup.peer_ifindex());
+    info!(
+        dae0_ifindex = dae0_idx,
+        dae0peer_ifindex = peer_idx,
+        peer_mac = %format_args!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            setup.peer_mac()[0],
+            setup.peer_mac()[1],
+            setup.peer_mac()[2],
+            setup.peer_mac()[3],
+            setup.peer_mac()[4],
+            setup.peer_mac()[5],
+        ),
+        "[K5X-DIAG] read dae0/dae0peer link identities"
+    );
 
     // These are datapath-critical: a "successful" startup without them is
     // worse than a loud failure.
@@ -130,8 +145,14 @@ pub(crate) fn create_dae0_link_with_forwarding(
     }
 
     // Enable IPv6 on dae0 for the daens IPv6 reply path.
-    let _ = set_sysctl("net.ipv6.conf.dae0.disable_ipv6", "0");
-    let _ = set_sysctl("net.ipv6.conf.dae0.forwarding", "1");
+    for (key, val) in [
+        ("net.ipv6.conf.dae0.disable_ipv6", "0"),
+        ("net.ipv6.conf.dae0.forwarding", "1"),
+    ] {
+        if let Err(e) = set_sysctl(key, val) {
+            warn!(key, val, error = %e, "[K5X-DIAG] optional host dae0 IPv6 sysctl failed");
+        }
+    }
 
     guard.ifindex = dae0_idx;
 
@@ -148,21 +169,33 @@ pub(crate) fn create_dae0_link_with_forwarding(
     // namespace can route IPv6 replies back through this link.
     let host_v6: std::net::Ipv6Addr = DAENS_HOST_IPV6.parse().unwrap();
     let _ = nl.addr_op(false, dae0_idx, netlink::FAM_V6, &host_v6.octets(), 64);
-    let _ = nl.addr_op(true, dae0_idx, netlink::FAM_V6, &host_v6.octets(), 64);
+    if let Err(e) = nl.addr_op(true, dae0_idx, netlink::FAM_V6, &host_v6.octets(), 64) {
+        warn!(error = %e, "[K5X-DIAG] optional host dae0 IPv6 address failed");
+    }
 
     // Only enable global IPv6 forwarding when LAN forwarding is configured;
     // on WAN-only phones, net.ipv6.conf.all.forwarding=1 disables SLAAC RA
     // acceptance on background cellular interfaces (rmnet_data*) whose
     // accept_ra stays at 1.
-    if enable_global_ipv6_forwarding {
-        let _ = set_sysctl("net.ipv6.conf.all.forwarding", "1");
+    if enable_global_ipv6_forwarding
+        && let Err(e) = set_sysctl("net.ipv6.conf.all.forwarding", "1")
+    {
+        warn!(error = %e, "[K5X-DIAG] optional net.ipv6.conf.all.forwarding=1 failed");
     }
 
     Ok((guard, setup))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyhow::Result<()> {
-    let _ = tproxy_port;
+    setup_daens_namespace_with_tproxy(tproxy_mark, tproxy_port, false)
+}
+
+pub(crate) fn setup_daens_namespace_with_tproxy(
+    tproxy_mark: u32,
+    tproxy_port: u16,
+    use_xt_tproxy: bool,
+) -> anyhow::Result<()> {
     use crate::netlink::{FAM_V4, FAM_V6, NlSock};
 
     // Host-side dae0 MAC: the L2 next-hop for the daens default route.
@@ -291,17 +324,25 @@ pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyho
             ("net.ipv6.conf.dae0peer.forwarding", "1"),
             ("net.ipv6.conf.dae0peer.accept_ra", "0"),
         ] {
-            let _ = set_sysctl(key, val);
+            match set_sysctl(key, val) {
+                Ok(()) => tracing::debug!(key, val, "[K5X-DIAG] daens sysctl set"),
+                Err(e) => warn!(key, val, error = %e, "[K5X-DIAG] daens sysctl failed"),
+            }
         }
 
         // The child proof derives its ISN from `rcv_nxt` at the passive callback, which is only
         // established for ordinary handshakes; keep the other child-creation paths off.
+        // `net.ipv4.tcp_migrate_req` was introduced in Linux 5.14; on older kernels the
+        // feature does not exist at all, so ENOENT satisfies "off".
         for (key, optional) in [
             ("net.ipv4.tcp_syncookies", true),
-            ("net.ipv4.tcp_migrate_req", false),
+            ("net.ipv4.tcp_migrate_req", true),
             ("net.ipv4.tcp_fastopen", false),
         ] {
             require_off(key, optional)?;
+        }
+        if use_xt_tproxy {
+            install_daens_xt_tproxy_rules(tproxy_mark, tproxy_port, ipv6)?;
         }
         Ok(peer_mac)
     })?;
@@ -464,21 +505,223 @@ pub(crate) fn daens_fd() -> anyhow::Result<&'static std::os::unix::io::OwnedFd> 
 pub(crate) fn daens_netns_id() -> anyhow::Result<i32> {
     use std::os::fd::AsFd as _;
 
-    Ok(netlink::NlSock::new()?.ensure_netns_id(daens_fd()?.as_fd())?)
+    let id = netlink::NlSock::new()?.ensure_netns_id(daens_fd()?.as_fd())?;
+    tracing::info!(daens_netns_id = id, "[K5X-DIAG] resolved daens netns id");
+    Ok(id)
 }
 
 /// `SO_NETNS_COOKIE` of the owned daens: the id `bpf_get_netns_cookie` reports for sockets
 /// living there, which is how sock_ops tells honk's listeners from every other host socket.
+///
+/// On Linux < 5.14 where `SO_NETNS_COOKIE` returns `ENOPROTOOPT`, falls back to the
+/// netns inode from `/proc/thread-self/ns/net` (always non-zero, sufficient as the
+/// non-zero sentinel consumed by `compat-5x` `honk_tcp_passive`).
 pub(crate) fn daens_netns_cookie() -> anyhow::Result<u64> {
     use anyhow::Context as _;
     use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
 
-    with_daens_netns("read daens netns cookie", || {
+    let result = with_daens_netns("read daens netns cookie", || {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
             .context("create daens cookie probe socket")?;
-        honk_xsk::rtnl::netns_cookie(socket.as_fd())
-            .context("SO_NETNS_COOKIE (Linux 5.14 or newer required)")
-    })
+        match honk_xsk::rtnl::netns_cookie(socket.as_fd()) {
+            Ok(cookie) => Ok((cookie, false)),
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+                let ino = std::fs::metadata("/proc/thread-self/ns/net")
+                    .context("stat /proc/thread-self/ns/net for netns fallback id")?
+                    .ino();
+                anyhow::ensure!(ino != 0, "daens netns inode is zero");
+                Ok((ino, true))
+            }
+            Err(error) => Err(anyhow::Error::new(error)
+                .context("SO_NETNS_COOKIE (Linux 5.14 or newer required)")),
+        }
+    });
+    match &result {
+        Ok((cookie, false)) => {
+            tracing::info!(
+                cookie = format_args!("{cookie:#x}"),
+                "[K5X-DIAG] resolved daens SO_NETNS_COOKIE"
+            );
+        }
+        Ok((cookie, true)) => {
+            tracing::warn!(
+                netns_ino = format_args!("{cookie:#x}"),
+                "[K5X-DIAG] SO_NETNS_COOKIE unavailable (ENOPROTOOPT, Linux < 5.14); using daens netns inode fallback"
+            );
+        }
+        Err(error) => {
+            tracing::error!(
+                error = %format_args!("{error:#}"),
+                "[K5X-DIAG] daens netns cookie resolution failed"
+            );
+        }
+    }
+    result.map(|(cookie, _)| cookie)
+}
+
+/// Install Netfilter `mangle PREROUTING` `xt_TPROXY` rules inside `daens` for
+/// `compat-5x` mode (Linux 5.4 / 5.10 without `BPF_MAP_TYPE_SOCKMAP` / `sk_lookup`).
+///
+/// Crucially, `--tproxy-mark` is omitted so `skb->mark` set by `dae0peer_ingress`
+/// (carrying `TPROXY_MARK` + `UdpDnsRoute` generation/outbound bits) arrives untouched
+/// at `SO_RCVMARK` in userspace and matches `daens` policy routing rule table 100.
+fn install_daens_xt_tproxy_rules(
+    tproxy_mark: u32,
+    tproxy_port: u16,
+    ipv6: bool,
+) -> anyhow::Result<()> {
+    let mark_mask = !honk_ebpf_common::DNS_ROUTE_MARK_MASK;
+    let mark_arg = format!("{tproxy_mark:#x}/{mark_mask:#x}");
+    let port_arg = tproxy_port.to_string();
+
+    let v4_bin = find_iptables_binary(&[
+        "/system/bin/iptables",
+        "/system/bin/iptables-legacy",
+        "/sbin/iptables",
+        "/usr/sbin/iptables",
+        "iptables",
+    ])
+    .ok_or_else(|| anyhow::anyhow!("compat-5x requires iptables in daens (xt_TPROXY), none found"))?;
+
+    for proto in ["tcp", "udp"] {
+        run_iptables_rule(
+            &v4_bin,
+            &[
+                "-t",
+                "mangle",
+                "-A",
+                "PREROUTING",
+                "-i",
+                "dae0peer",
+                "-p",
+                proto,
+                "-m",
+                "mark",
+                "--mark",
+                &mark_arg,
+                "-j",
+                "TPROXY",
+                "--on-port",
+                &port_arg,
+                "--on-ip",
+                "127.0.0.1",
+            ],
+        )?;
+    }
+    info!(
+        bin = %v4_bin,
+        mark = %mark_arg,
+        tproxy_port,
+        "[K5X-DIAG] installed daens IPv4 xt_TPROXY rules (TCP+UDP)"
+    );
+
+    if ipv6 {
+        match find_iptables_binary(&[
+            "/system/bin/ip6tables",
+            "/system/bin/ip6tables-legacy",
+            "/sbin/ip6tables",
+            "/usr/sbin/ip6tables",
+            "ip6tables",
+        ]) {
+            Some(v6_bin) => {
+                let mut ok = true;
+                for proto in ["tcp", "udp"] {
+                    if let Err(err) = run_iptables_rule(
+                        &v6_bin,
+                        &[
+                            "-t",
+                            "mangle",
+                            "-A",
+                            "PREROUTING",
+                            "-i",
+                            "dae0peer",
+                            "-p",
+                            proto,
+                            "-m",
+                            "mark",
+                            "--mark",
+                            &mark_arg,
+                            "-j",
+                            "TPROXY",
+                            "--on-port",
+                            &port_arg,
+                            "--on-ip",
+                            "::1",
+                        ],
+                    ) {
+                        warn!(
+                            bin = %v6_bin,
+                            proto,
+                            error = %format_args!("{err:#}"),
+                            "[K5X-DIAG] optional daens IPv6 xt_TPROXY rule failed (IPv6 TPROXY degraded)"
+                        );
+                        ok = false;
+                    }
+                }
+                if ok {
+                    info!(
+                        bin = %v6_bin,
+                        mark = %mark_arg,
+                        tproxy_port,
+                        "[K5X-DIAG] installed daens IPv6 xt_TPROXY rules (TCP+UDP)"
+                    );
+                }
+            }
+            None => {
+                warn!("[K5X-DIAG] ip6tables not found; daens IPv6 xt_TPROXY disabled");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_iptables_binary(candidates: &[&str]) -> Option<String> {
+    for &cand in candidates {
+        if cand.starts_with('/') {
+            if std::path::Path::new(cand).is_file() {
+                return Some(cand.to_string());
+            }
+        } else if std::process::Command::new(cand)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn run_iptables_rule(bin: &str, args: &[&str]) -> anyhow::Result<()> {
+    // Try with `-w 2` first (avoids xtables lock races on Android); fall back without
+    // `-w` if an older iptables build rejects the wait flag.
+    let mut with_wait = Vec::with_capacity(args.len() + 2);
+    with_wait.push("-w");
+    with_wait.push("2");
+    with_wait.extend_from_slice(args);
+    let out = std::process::Command::new(bin)
+        .args(&with_wait)
+        .output()
+        .map_err(|e| anyhow::anyhow!("spawn {bin}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr_wait = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let out2 = std::process::Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| anyhow::anyhow!("spawn {bin} (no -w): {e}"))?;
+    if out2.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out2.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out2.stdout).trim().to_string();
+    anyhow::bail!(
+        "{bin} {:?} failed (status={:?}, stderr={stderr:?}, stdout={stdout:?}, with_wait_stderr={stderr_wait:?})",
+        args,
+        out2.status.code()
+    )
 }
 
 /// Run `f` with the calling thread temporarily switched into the `daens`

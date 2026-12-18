@@ -168,13 +168,24 @@ pub async fn open_outbound_socket(
             .map_err(|error| protection_error(io::Error::other(error)))??,
         };
         epoch.check()?;
+        #[cfg(target_os = "linux")]
+        if crate::util::is_tgid_bypass_only() {
+            use std::os::fd::AsRawFd as _;
+            crate::util::tag_socket_tgid(socket.as_raw_fd())?;
+        }
         Ok((socket, SocketAdmission { epoch, protected }))
     }
     #[cfg(not(feature = "socket-protect"))]
     {
         let _ = peer;
+        let socket = Socket::new(domain, kind, protocol)?;
+        #[cfg(target_os = "linux")]
+        if crate::util::is_tgid_bypass_only() {
+            use std::os::fd::AsRawFd as _;
+            crate::util::tag_socket_tgid(socket.as_raw_fd())?;
+        }
         Ok((
-            Socket::new(domain, kind, protocol)?,
+            socket,
             SocketAdmission {
                 epoch: current_network_epoch(),
             },

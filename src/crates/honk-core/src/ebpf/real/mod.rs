@@ -97,6 +97,11 @@ pub struct RealEbpfBackend {
     trace_dictionaries: crate::observe::flows::kernel::KernelTraceDictionaries,
     udp_staging_quiesce_incomplete: bool,
     aux_deletes: AuxDeleteTally,
+    /// True when running the Linux 5.4 / 5.10 / 5.15+ compat datapath
+    /// (tail-call routing + daens xt_TPROXY + spin-locked compat event ring).
+    compat_5x: bool,
+    /// Present only in `compat_5x` mode; drives standalone `SCHED_CLS` routing loads.
+    tail_call_routing: Option<routing::TailCallRoutingTarget>,
 }
 
 /// Find cgroup2 in the calling thread's mount namespace, not its thread-group leader's.
@@ -112,6 +117,10 @@ fn detect_cgroup_path() -> anyhow::Result<String> {
 }
 
 impl RealEbpfBackend {
+    pub(crate) fn is_compat_5x(&self) -> bool {
+        self.compat_5x
+    }
+
     fn publish_listener_socket_maps(
         &mut self,
         tcp4_fd: RawFd,
@@ -120,6 +129,17 @@ impl RealEbpfBackend {
         udp6_fds: &[RawFd],
     ) -> anyhow::Result<()> {
         self.listeners_published = false;
+        if self.compat_5x {
+            info!(
+                tcp4_fd,
+                has_tcp6 = tcp6_fd.is_some(),
+                udp4_count = udp4_fds.len(),
+                udp6_count = udp6_fds.len(),
+                "[K5X-DIAG] compat-5x mode: daens xt_TPROXY delivers to bound listeners directly (skipping LISTEN_SOCKET_MAP)"
+            );
+            self.listeners_published = true;
+            return Ok(());
+        }
         let entries = std::iter::once((0u32, tcp4_fd)).chain(tcp6_fd.map(|fd| (1u32, fd)));
         let entries = entries.chain(
             udp4_fds
@@ -197,6 +217,7 @@ mod events;
 mod iface_watch;
 mod interface_startup;
 mod interface_state;
+pub(crate) mod kernel_diag;
 mod layout;
 mod observation;
 mod process_name;
@@ -665,7 +686,7 @@ impl PolicyBackend for RealEbpfBackend {
     /// Without the cgroup hooks `pname()` never matches and `!pname()`
     /// always does; without argv capture they see the thread name.
     fn pname_support(&self) -> super::PnameSupport {
-        if self.cgroup_sock_links.is_empty() {
+        if self.cgroup_sock_links.is_empty() && self.cgroup_sock_addr_links.is_empty() {
             super::PnameSupport::Unavailable
         } else if self.pname_mode == PnameCaptureMode::Comm {
             super::PnameSupport::ThreadName
@@ -1083,6 +1104,12 @@ impl EbpfBackend for RealEbpfBackend {
     }
 
     fn attach_sk_lookup(&mut self) -> anyhow::Result<()> {
+        if self.compat_5x {
+            info!(
+                "[K5X-DIAG] compat-5x mode: skipping tproxy_sk_lookup (daens xt_TPROXY handles socket dispatch)"
+            );
+            return Ok(());
+        }
         // The sk_lookup program attaches to the daens namespace; run the
         // whole attach inside a scoped `with_daens_netns` switch (the process
         // otherwise stays in the host netns).  The TPROXY listener sockets
@@ -1091,19 +1118,27 @@ impl EbpfBackend for RealEbpfBackend {
         // namespace.  The link handle persists after switching back.
         crate::daens::with_daens_netns("attach tproxy_sk_lookup", move || {
             let netns = crate::daens::daens_fd()?;
+            info!(
+                daens_fd = netns.as_raw_fd(),
+                "[K5X-DIAG] loading & attaching tproxy_sk_lookup to daens netns"
+            );
             let p: &mut aya::programs::SkLookup = self
                 .startup_object_mut()?
                 .program_mut("tproxy_sk_lookup")
                 .ok_or_else(|| anyhow::anyhow!("tproxy_sk_lookup program not found"))?
                 .try_into()?;
-            p.load()
-                .map_err(|e| anyhow::anyhow!("load tproxy_sk_lookup: {}", e))?;
+            if let Err(e) = p.load() {
+                if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &e {
+                    kernel_diag::log_verifier_chunks("SK_LOOKUP", "tproxy_sk_lookup", &verifier_log.to_string());
+                }
+                return Err(anyhow::anyhow!("load tproxy_sk_lookup: {e} (debug={e:?})"));
+            }
             let id = p
                 .attach(netns)
-                .map_err(|e| anyhow::anyhow!("attach tproxy_sk_lookup: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("attach tproxy_sk_lookup: {e} (debug={e:?})"))?;
             self.sk_lookup_link = Some(
                 p.take_link(id)
-                    .map_err(|e| anyhow::anyhow!("take tproxy_sk_lookup link: {}", e))?,
+                    .map_err(|e| anyhow::anyhow!("take tproxy_sk_lookup link: {e}"))?,
             );
             info!("tproxy_sk_lookup attached to daens namespace");
             Ok(())
@@ -1132,6 +1167,9 @@ impl EbpfBackend for RealEbpfBackend {
         );
         // Invalidation precedes removal: a partial failure must not permit READY.
         self.listeners_published = false;
+        if self.compat_5x {
+            return Ok(());
+        }
         let map = self
             .maps_mut()?
             .get_mut("LISTEN_SOCKET_MAP")
@@ -1150,6 +1188,9 @@ impl EbpfBackend for RealEbpfBackend {
 
 impl Drop for RealEbpfBackend {
     fn drop(&mut self) {
+        if self.compat_5x {
+            honk_outbound::util::disable_tgid_socket_bypass();
+        }
         let _ = self.detach_hooks();
         // Normal cleanup joins these nonblocking consumers. Drop must still
         // cancel them instead of detaching a ring/map/channel owner forever.
