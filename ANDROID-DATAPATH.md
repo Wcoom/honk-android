@@ -93,3 +93,25 @@ stack depth 0+2+64+0+40+16+312+0+80+24+88+0+0+288+56+56
 | `lan_egress_l2` | 10,479 | **9,073** | -13.4% | 514 → **463** |
 
 可见优化后 `wan_egress_l3` 与 `wan_egress_l2` 仅相差 **82 条验证指令**（`0.06%`），L3 链路头长度分叉已不再对下游状态产生任何乘法放大效应。
+
+## 5. `v1.0.17` Linux 5.4 / 5.10 `compat-5x` 双对象架构与 ARM64 `ENOTSUPP (524)` 根因解法
+
+### 背景：Linux 5.4 / 5.10 与 6.1+ 的内核能力鸿沟
+相比 GKI 6.1+，大量存量 Android 10–12 设备运行在 **Linux 5.4 / 5.10** 内核上，同时缺失多项现代 eBPF 特性：无 `/sys/kernel/btf/vmlinux`、`SOCKMAP`、`freplace` 跳板、`BPF_MAP_TYPE_RINGBUF`（5.8+）、`BPF_PROG_TYPE_SK_LOOKUP`（5.9+）、`bpf_redirect_peer`（5.10+）、`SO_NETNS_COOKIE`（5.14+）、`SO_RCVMARK`（5.18+），且 Linux 5.4 缺乏 `cgroup` 内 `bpf_get_current_comm`/`pid_tgid` 与 `BPF_LINK_CREATE`（5.7+）。
+
+为此，`v1.0.17` 引入 **双内置 eBPF 对象（`honk-ebpf` 现代路径 + `honk-ebpf-compat` `compat-5x` 路径）**，启动时自动探测内核能力切换，6.1+ / 6.6+ / 6.18+ 零改动：
+1. **10 阶段尾调用管线 + 独立 `SCHED_CLS` 编译型路由**：用 `COMPAT_STAGE_PROGS` + `ROUTING_PROG_ARRAY` 替代 `freplace` 与 `BTF_FUNC_GLOBAL`（全程零 bpf2bpf 子程序调用，兼容 ARM64 5.4/5.10 尾调用限制）。
+2. **`daens` 内 IPv4/IPv6 `xt_TPROXY` 分发**：替代 `tproxy_sk_lookup` 与 `LISTEN_SOCKET_MAP`；同步实现 `COMPAT_EVENT_RING` 兼容事件环、`SO_NETNS_COOKIE` netns inode 回退、`SO_RCVMARK` compat UDP/53 路径与 Netlink `clsact` 挂载。
+3. **纯 TGID 绕过与 cgroup 自适配**：控制面 socket 在用户态写入 `SOCKET_IDENTITY`（`BPF_MAP_TYPE_SK_STORAGE`）标记本进程 TGID，eBPF 侧按 `control_plane_pid` O(1) 放行（无需 `SO_MARK` / `sk_mark`）；Linux `< 5.7` 自动使用 `CgroupAttachMode::AllowMultiple` 与 `netd` 共存并在 5.4 上优雅降级 `pname` 捕获，5.10 上 5 个 `*_comm` 钩子全部生效。
+
+### Linux 5.10 ARM64 编译型路由 `ENOTSUPP (524)` 根因与分片尾调用解法
+在真机 `5.10.136-android12` ARM64 上，静态 TC/cgroup 程序均加载成功，唯独 66 条规则编译生成的 `honk_route_slot1`（`11,151` 条指令）在 `BPF_PROG_LOAD(SCHED_CLS)` 返回 **`ENOTSUPP (524)`**，且旧版诊断重试因 `log_level=2` 溢出返回 `ENOSPC (28)` 掩盖了内核日志。
+
+对照 AOSP `android12-5.10` 内核源码定位唯一可达路径：
+- `arch/arm64/net/bpf_jit_comp.c` 在 Linux 6.1 合并上游 commit `19f68ed6dc`（`kvcalloc`）之前，使用 `kcalloc(prog->len + 1, sizeof(int), GFP_KERNEL)` 分配 JIT 偏移表；
+- 当 `prog->len >= 8,192`（`> 32 KiB`，超过 `PAGE_ALLOC_COSTLY_ORDER = 3`）时，`kcalloc` 需要连续 **`order:4`（64 KiB）** 物理页，在内存碎片化的 Android 设备上直接分配失败，随后 `CONFIG_BPF_JIT_ALWAYS_ON=y` 在 `kernel/bpf/core.c` `bpf_prog_select_runtime()` 返回 **`-ENOTSUPP (-524)`**。
+
+**双管齐下修复（零 ABI 变更）：**
+1. **收紧 `compat-5x` 进程名展开上限至 `TASK_COMM_LEN`（16 字节）**：与 `normalize_process_name_compat` 对齐，66 条规则总指令直接从 `11,151` 降至 **`4,550`**（超 16 字节规则保留 offset-0 不可匹配守卫防止假阳性）。
+2. **多片 `SCHED_CLS` 尾调用路由链（`1..=24` 片）**：超过单片预算（默认 **`3,500`** 条指令，`order <= 2` ≤ 16 KiB）时自动拆片，经每代私有 `PROG_ARRAY` + 136 字节 `PERCPU_ARRAY` 接力传递位图与 `READY` 掩码；若任意分片仍遇 `ENOTSUPP (524)` 自动回退至 **`960`** 条指令/片（`<= 4 KiB`、`order:0` 单页），同时修复 `log_level=2` `ENOSPC(28)` 降级至 `log_level=1`。
+3. **真机实测**：`5.10.136` 上 66 条规则拆为 2 片（`3,490 + 1,060 = 4,550` insns），未触发 `960` 兜底，**30–32ms** 一次过 verifier + JIT；`5.4.254` 与 `5.10.136` 两端均已实机验证通过。

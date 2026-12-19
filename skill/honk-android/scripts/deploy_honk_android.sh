@@ -67,6 +67,19 @@ if [ "\$ARCH" != "aarch64" ]; then
   echo "ERROR: Expected aarch64 device, got \$ARCH" >&2
   exit 1
 fi
+KMAJ=\$(printf '%s' "\$KVER" | cut -d. -f1)
+KMIN=\$(printf '%s' "\$KVER" | cut -d. -f2 | sed 's/[^0-9].*//')
+if [ -n "\$KMAJ" ] && [ -n "\$KMIN" ]; then
+  if [ "\$KMAJ" -lt 5 ] || { [ "\$KMAJ" -eq 5 ] && [ "\$KMIN" -lt 4 ]; }; then
+    echo "ERROR: Kernel \$KVER is below minimum supported Linux 5.4" >&2
+    exit 1
+  elif [ "\$KMAJ" -eq 5 ]; then
+    echo "  Kernel 5.x detected (\$KVER): compat-5x dual-object eBPF mode will be selected automatically"
+    if [ ! -x /system/bin/iptables ] && ! command -v iptables >/dev/null 2>&1; then
+      echo "WARN: iptables not found; daens xt_TPROXY on Linux 5.x requires iptables/ip6tables" >&2
+    fi
+  fi
+fi
 if [ ! -d "$BOX" ]; then
   echo "ERROR: $BOX not found. Install official BoxProxy ($PKG, e.g. BoxProxy-26.12.14.dfd5404-arm64-v8a.apk from https://t.me/zero_o0/341) and open it once first." >&2
   exit 1

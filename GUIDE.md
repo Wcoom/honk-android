@@ -9,7 +9,10 @@
 满足以下 3 个条件即可使用：
 
 1. **架构**：ARM64（绝大多数近几年的安卓手机均为 `aarch64`）。
-2. **内核版本**：Android GKI **Linux 6.1 及以上**（可在手机终端或电脑执行 `adb shell uname -r` 查看，例如 `6.1.x-android14-...` / `6.6.x-android15-...`）。
+2. **内核版本**：Android **Linux 5.4 及以上**（可在手机终端或电脑执行 `adb shell uname -r` 查看，如 `5.4.x` / `5.10.x-android12-...` / `6.1.x-android14-...` / `6.6.x-android15-...` / `6.18.x-android17-...`）：
+   - **6.6+ / 6.18+**：现代 eBPF + 原生 TCX；
+   - **6.1–6.5**：现代 eBPF + 自动 Netlink `clsact` 回退；
+   - **5.4 / 5.10 / 5.15+**：自动切换内置 `compat-5x` 兼容对象（尾调用分片路由 + 纯 TGID 绕过 + `daens` `xt_TPROXY`，需系统具备 `/system/bin/iptables` 与 `ip6tables` 及内核 `xt_TPROXY` 支持）。
 3. **Root 权限**：已安装 KernelSU / Magisk / APatch，且可正常授予 Root 权限。
 
 > 电脑端仅需安装 `adb` 并打开手机「开发者选项 → USB 调试」即可（如果完全在手机端操作，也可直接用官方 BoxProxy 内置更新器拉取 `honk-android-arm64` 核心）。
@@ -171,13 +174,13 @@ EOF
 常见原因：
 - `geoip.dat` 或 `geosite.dat` 缺失或路径不对（须位于 `$BOX/honk/data/`）。
 - `config.dae` 语法错误（注意：`group { ... }` 中的**策略组名不要加单引号**，如 `Proxy { ... }` 而非 `'Proxy' { ... }`，否则 `routing` 会报 `routing target is not a declared group or builtin`；`node { ... }` 中含空格或特殊字符的节点名才加单引号）。
-- 手机内核低于 Linux 6.1 或未开启 eBPF。
+- 手机内核低于 Linux 5.4 或未开启 eBPF（Linux 5.x 设备同时需系统提供 `iptables`/`ip6tables` 与内核 `xt_TPROXY` 支持）。
 
 ### 2. 在 Doona 面板里修改了节点或规则后，为什么直接改 `config.dae` 没变化？
-启用全功能模式后，`honk` 默认使用 SQLite 配置库（`$BOX/honk/data/honk.db`）以支持在线编辑与修订历史回滚。首次启动时会自动导入 `config.dae`；之后既可直接在 Doona 面板中可视化编辑或点击「导入」重新导入配置文件，也可在停止服务后删除 `honk.db` 让下次启动重新从 `config.dae` 导入。
+启用全功能模式后，`honk` 默认使用 SQLite 配置库（`$BOX/honk/data/honk.db`）以支持在线编辑与修订历史回滚（`v1.0.15+` 已自动识别官方 BoxProxy 的 `startup-config.dae` 包装层，只要你的源配置开启 `config_write: true` 即可自动恢复 `--store db` 全功能模式）。首次启动时会自动导入 `config.dae`；之后既可直接在 Doona 面板中可视化编辑或点击「导入」重新导入配置文件，也可在停止服务后删除 `honk.db` 让下次启动重新从 `config.dae` 导入。
 
 ### 3. 为什么应用分流规则里的 `pname(...)` 对长包名不生效？
-Linux 内核任务名 / `argv[0]` basename 截取上限为 **15 字节**。写 `pname(...)` 规则时，若包名超过 15 个字符，请只取前 15 个字符（例如 `com.instagram.android` 写成 `pname('com.instagram.a')`）。
+Linux 内核任务名 / `argv[0]` basename 截取上限为 **15 字节**（Linux 6.1+ 捕获 `argv[0]` basename，Linux 5.10 `compat-5x` 捕获线程 `comm`）。写 `pname(...)` 规则时，若包名超过 15 个字符，请只取前 15 个字符（例如 `com.instagram.android` 写成 `pname('com.instagram.a')`）。此外，**Linux 5.4** 内核缺少 cgroup `bpf_get_current_comm`/`pid_tgid` helper，`pname` 捕获会自动降级关闭而不阻断代理启动，5.4 设备请改用域名 / IP / 端口规则分流。
 
 ### 4. 开启 USB 共享网络给电脑后，电脑会被代理吗？
 **不会**。`honk` 仅挂接广域网接口（如 `rmnet_data*` / `wlan0`），内核 eBPF 自动放行所有来自 `rndis0`/`ncm0`/`usb0` 的转发流量，且配置模板默认放行了 `dnsmasq`，确保电脑端网络完全独立不受劫持。

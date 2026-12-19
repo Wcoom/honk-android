@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.0.17 (2026-12-19)
+
+### 新增 Linux 5.4 / 5.10 `compat-5x` 双对象 eBPF 适配（全系支持扩展至 Linux 5.4+）与修复 `#9` 连接归属丢失
+- **Linux 5.4 / 5.10 / 5.15+ `compat-5x` 双对象 eBPF 架构（`0801789`）**：
+  - 在内置现代 `honk-ebpf`（Linux 6.1+ / 6.6+ / 6.18+，零回归）基础上新增 `honk-ebpf-compat` 兼容对象，运行时按内核能力（`kernel_btf`、`SOCKMAP`、`SO_NETNS_COOKIE`、`freplace`、`RINGBUF` 等）自动切换，将 Android 支持下限由 GKI 6.1 拓展至 **Linux 5.4+**；
+  - 数据面采用 10 阶段 `COMPAT_STAGE_PROGS` 尾调用管线 + 独立 `SCHED_CLS` 编译型尾调用路由（`ROUTING_PROG_ARRAY`）、`daens` 内 IPv4/IPv6 `xt_TPROXY`（TCP+UDP）分发、无 `RINGBUF` 的 `COMPAT_EVENT_RING` 事件环、`SO_NETNS_COOKIE` netns inode 回退、`SO_RCVMARK` compat UDP/53 路径与 Netlink `clsact` 挂载；
+  - `compat-5x` 启用纯 **TGID 绕过**（控制面套接字在用户态写入 `SOCKET_IDENTITY` `BPF_MAP_TYPE_SK_STORAGE`，eBPF 侧按 `control_plane_pid` O(1) 放行，暂不依赖 `SO_MARK` / `sk_mark`）；Linux `< 5.7` 自动以 `CgroupAttachMode::AllowMultiple` 与 Android `netd` 共存并在 5.4 上优雅降级进程名捕获（保留 `honk_tcp_passive`），5.10+ 上 5 个 `tproxy_wan_cg_*_comm` 进程名钩子全量生效。
+- **修复 Linux 5.10 ARM64 编译型路由 `BPF_PROG_LOAD` 返回 `ENOTSUPP (524)`（`45652c7`）**：
+  - 针对 Linux `< 6.1` ARM64 JIT（缺少上游 `19f68ed6dc` `kvcalloc` 修复）在指令数 `>= 8,192` 时 `kcalloc` 申请 `order:4`（64 KiB）连续物理页失败并触发 `CONFIG_BPF_JIT_ALWAYS_ON` 返回 `-ENOTSUPP (-524)` 的根因：
+    - 将 `compat-5x` 进程名规则展开上限收紧至 `TASK_COMM_LEN`（16 字节，与 `normalize_process_name_compat` 对齐），66 条规则总指令由 `11,151` 降至 `4,550`；
+    - 在 `routing_matcher/codegen.rs` 与 `ebpf/real/routing.rs` 实现 `1..=24` 片尾调用路由链（每代独立私有 `PROG_ARRAY` + 136 字节 `PERCPU_ARRAY` 传递位图与 `READY` 掩码，默认每片上限 `3,500` 条指令，遇 `ENOTSUPP(524)` 自动退避至 `960` 条指令 / `order:0` 单页），并对 `log_level=2` `ENOSPC(28)` 自动降级为 `log_level=1` 保留 verifier 诊断结论。
+- **修复 `/api/v1/connections` 与 Clash API `/connections` 部分连接 `chain=[]`、`rule_expression=null`、`chain_source`/`rule_source=unknown`（Closes #9，`fef705d`）**：
+  - 在连接准入阶段于 `ConnectionOwner` 冻结 `NativeAttribution`（覆盖 TCP、UDP 与 DNS 控制面连接），并为内核直通/路由连接补充无锁 `cached_domain_bitmap` 规则归属补算，避免已确定 `outbound` 的连接在 Doona / zashboard 面板丢失规则与链路列。
+- **实机与自动化验证**：
+  - **Linux 5.4.254（Android）**：`compat-5x` 全流程启动、TGID 绕行、TPROXY TCP/UDP、DNS、Native/Clash API 实机验证通过；
+  - **Linux 5.10.136（Android 12 ARM64）**：实机两轮启停全绿，66 条规则编译为 2 片尾调用路由（`3,490 + 1,060 = 4,550` insns，30–32ms 一次加载），5 个 `*_comm` cgroup 钩子、`honk_tcp_passive`、`daens` IPv4/IPv6 `xt_TPROXY`、UDP/53 透明链路与优雅卸载/重启恢复全部验证通过；
+  - 补齐 `compat-5x` 多分片迷你 eBPF VM 等价性测试与 `#9` TCP/UDP 归属冻结回归测试，同步更新 [`patches/honk-android.patch`](./patches/honk-android.patch) 并通过双向校验。
+
 ## v1.0.16 (2026-12-18)
 
 ### Android 切网稳定性修复与待机功耗深度治理（待机 CPU -83.6%）

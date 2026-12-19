@@ -1,6 +1,6 @@
 # Honk for Android (`honk-android`)
 
-将基于 Linux eBPF 的新一代透明代理核心 **[daeuniverse/honk](https://github.com/daeuniverse/honk)** 完整移植至 **Android ARM64（GKI Linux 6.1+ / 6.6+）** 平台，深度集成官方原版 **BoxProxy**（`com.boxproxy.box`，已原生支持 `honk` 核心与本仓库更新源，发布贴：<https://t.me/zero_o0/341>）与内嵌 **[Zakkaus/doona](https://github.com/Zakkaus/doona)** 原生面板。
+将基于 Linux eBPF 的新一代透明代理核心 **[daeuniverse/honk](https://github.com/daeuniverse/honk)** 完整移植至 **Android ARM64（Linux 5.4+ / 5.10+ / GKI 6.1+ / 6.6+ / 6.18+）** 平台，深度集成官方原版 **BoxProxy**（`com.boxproxy.box`，已原生支持 `honk` 核心与本仓库更新源，发布贴：<https://t.me/zero_o0/341>）与内嵌 **[Zakkaus/doona](https://github.com/Zakkaus/doona)** 原生面板。
 
 > **免刷机、零环境变量、单二进制开箱即用**：全程仅在 `/data` 用户空间与内核 eBPF 子系统运行，无需刷写任何系统/boot 分区镜像。
 
@@ -10,12 +10,12 @@
 
 | 模块 | 状态与说明 |
 | --- | --- |
-| **Android GKI 6.1+ / 6.6+ eBPF 数据面** | 全部 8 个 L2/L3 TC 分类器 + 6 个根 cgroup 程序 + `daens` `sk_lookup` + `freplace` 路由扩展通过 GKI 6.1+ / 6.6+ Verifier；6.6+ 保持原生 TCX，6.1–6.5 自动回退 Netlink `clsact`/`cls_bpf` 并支持 BTF map-in-map 路由描述符（详见 [`ANDROID-DATAPATH.md`](./ANDROID-DATAPATH.md)） |
-| **Android 网络栈自适配** | 启动时自动将根 cgroup legacy BPF 钩子无损升级为 `BPF_F_ALLOW_MULTI`；`DAE_BYPASS_MARK=0x10000000` 叠加 `sk->sk_mark` 旁路与 `TC_ACT_UNSPEC` 直连放行，免疫高通蜂窝 `qcom_qos_reset_POSTROUTING` 抹标并保留 QoS 标记；`wan_interface: auto` 优先经 UDP `connect()` 求值 Android `ip rule` 并监听 `RTMGRP_IPV4/IPV6_RULE` 动态跟踪 5G 蜂窝 / Wi-Fi 切换 |
+| **全系 Linux 5.4+ / 5.10+ / GKI 6.1+ / 6.6+ / 6.18+ eBPF 数据面** | 内置现代与 `compat-5x` 双 eBPF 对象并按内核能力自动选择：GKI 6.1+ / 6.6+ / 6.18+ 走 `BTF_FUNC_GLOBAL` + `freplace` + `sk_lookup`（6.6+ 原生 TCX，6.1–6.5 Netlink `clsact`）；Linux 5.4 / 5.10 / 5.15+ 自动切至 `compat-5x`（10 阶段尾调用 + 分片编译型尾调用路由规避 ARM64 `kcalloc` `ENOTSUPP` + 纯 TGID 绕行 + `daens` `xt_TPROXY`，详见 [`ANDROID-DATAPATH.md`](./ANDROID-DATAPATH.md)） |
+| **Android 网络栈自适配与低功耗待机** | 启动时自动将根 cgroup legacy BPF 钩子无损升级为 `BPF_F_ALLOW_MULTI`（`< 5.7` 以 `AllowMultiple` 共存）；6.1+ 采用 `DAE_BYPASS_MARK=0x10000000` + `sk->sk_mark` 免疫高通 `qcom_qos_reset_POSTROUTING` 抹标，`compat-5x` 采用 `SOCKET_IDENTITY` 纯 TGID 绕过；`wan_interface: auto` + `NetworkEpoch` 动态跟踪 Wi-Fi ↔ 5G 切换并清理失效会话，`UdpPool` 自动恢复 `netd` `SOCK_DESTROY` (`ECONNRESET`)；息屏待机 CPU 治理降幅 **-83.6%** |
 | **完整 UDP / QUIC 透明代理 & 内核追踪** | 支持完整 UDP / HTTP3 (QUIC) 透明转发、节点评分 QUIC 探测，并新增 ARM64 `kprobe`/`kretprobe` 内核 UDP 接收跟踪回退（解决 GKI 6.1+ / 6.6+ `fentry` `ENOTSUPP` 问题） |
 | **数据路径实时健康校验** | 通过 `BPF_PROG_QUERY` 与 Netlink `cls_bpf` 实时核查 cgroup、`daens` `sk_lookup` 与 TC 链，Doona 面板数据路径完整显示 **`活动 / 已附加 / 健康`** |
 | **官方原版 BoxProxy 原生支持** | 已正式**取消自维护的 Rust 重构版 BoxProxy / `boxctl`（同步解决 `#6`、`#7`）**，全面回归官方原版 **BoxProxy（`com.boxproxy.box`，`>= 26.12.14.dfd5404` / `v386`，官方链接：<https://t.me/zero_o0/341>）**；官方客户端内置的 `boxctl` 与核心更新器已原生支持 `honk` 核心、`ebpf` 模式、Doona 面板及 `Wcoom/honk-android` 在线更新 |
-| **双面板无缝协同** | 同时启用本机 `Clash API`（`127.0.0.1:9090`，驱动 BoxProxy 原生「面板」页）与内嵌 **Doona 原生面板**（同步上游 `Zakkaus/doona` `6e4aef1`，`http://127.0.0.1:9527/ui/`，BoxProxy 首页点击「WebUI」免密直连；原生接入 `/api/v1/x-honk/runtime/mode` 运行时出站模式切换、配置读写、`--store db` 修订历史、代理链与组出口节点编辑、独立 cgroup 内存遥测、地理数据更新及 **核心在线检测更新与热重启**） |
+| **双面板无缝协同** | 同时启用本机 `Clash API`（`127.0.0.1:9090`，驱动 BoxProxy 原生「面板」页）与内嵌 **Doona 原生面板**（同步上游 `Zakkaus/doona` `6e4aef1`，`http://127.0.0.1:9527/ui/`，BoxProxy 首页点击「WebUI」免密直连；兼容官方 BoxProxy `startup-config.dae` 自动恢复 `--store db` 全功能编辑；连接准入冻结链路与规则归属修复 `#9`；原生接入 `/api/v1/x-honk/runtime/mode` 出站模式切换、修订历史、独立 cgroup 内存遥测、地理数据更新及 **核心在线检测更新与热重启**） |
 | **双端核心在线更新** | 内核 Native API `/api/v1/x-honk/core/update`（Doona **设置 → 核心更新**）与官方 BoxProxy **工具 → 更新核心** 均原生对接 `Wcoom/honk-android` GitHub Releases，支持 SHA-256 与 ELF64 校验后原子替换并分离自重启 |
 | **DNS 韧性与上游问题修复** | 同步上游 `daeuniverse/honk` 主线至 `7b124ba0`，并前瞻修复多个上游未决 Bug：直连 UDP DNS `UdpPool` 切网/换 IP 遇 `ENETUNREACH` 自动重建（`#583` / `#606`）、热重载后保留 `HealthHistory` 观测纪元（`#569`）、`nfqueue_enable: true` 武装流超时竞态不崩溃（`#596`）、多订阅重复节点离线地理数据校验去重（`#605`）、单节点非法 TLS 配置隔离降级为告警（`#617`）与 DoH H2 PING 保活 / 完整根因日志（`#611`）；完整保留 RFC 1035/4343 大小写不敏感校验、`asis` 缓存/兜底核验与 `400ms`/`1200ms` 阶梯 UDP 重传 |
 | **USB 共享网络免劫持** | 内核 `wan_egress_l3` 自动放行 `rndis0`/`ncm0`/`usb0` 转发包，默认配置放行 `dnsmasq`，开启 USB 热点不劫持宿主电脑流量 |
@@ -33,7 +33,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `honk-android-arm64` | 静态链接 `aarch64-unknown-linux-musl` 的 `honk-core`（支持 GKI 6.1+ / 6.6+，基于上游 `7b124ba0` + 内嵌 Doona `6e4aef1`，含完整 Android 数据面适配、独立 cgroup 内存遥测、核心在线更新及上游 `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617` 修复） |
+| `honk-android-arm64` | 静态链接 `aarch64-unknown-linux-musl` 的 `honk-core`（支持 Linux 5.4+ / 5.10+ / GKI 6.1+ / 6.6+ / 6.18+，基于上游 `7b124ba0` + 内嵌 Doona `6e4aef1`，含双对象 eBPF 适配、独立 cgroup 内存遥测、核心在线更新、连接归属修复 `#9` 及上游 `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617` 修复） |
 | `config.example.dae` | 脱敏后的 Android 全功能 7 源融合分流配置模板（默认路径 `/data/user/0/com.boxproxy.box/files/box/honk/data`，国内域名/App/IP 全面采用 `direct(must) && !dport(53)` 内核原生直连，前置 `dport(853)` 防私人 DNS 穿透，含去广告、WebRTC 防泄漏、抖音 CDN UDP DNS 优化及 `Wcoom/honk-rules-dat` 云端自动拉取） |
 | `SHA256SUMS.txt` | 所有发布产物的 SHA-256 校验值 |
 
@@ -85,7 +85,7 @@ honk-android/
 ├── stackmap.py           静态分析 eBPF 调用链栈深与指令数工具
 ├── setup-cgroup.sh       手工升级根 cgroup legacy BPF 钩子备用脚本（已内置进 honk-core）
 ├── GUIDE.md              人类使用与部署完全指南
-├── ANDROID-DATAPATH.md   Android GKI 6.1/6.6 eBPF Verifier 卡点根因与解法分析
+├── ANDROID-DATAPATH.md   Android Linux 5.4+/5.10+ compat-5x 与 GKI 6.1/6.6 eBPF 数据面根因与解法分析
 ├── PATCHES.md            对上游 honk 的改动技术清单
 ├── PROGRESS.md           完整研发、压测与验证记录
 └── CHANGELOG.md          版本发布日志
@@ -105,7 +105,7 @@ honk-android/
 
 ### 仓库维护与核心移植
 
-- **[@Wcoom](https://github.com/Wcoom)**：项目创建与维护、Android GKI 6.1+ / 6.6+ eBPF 数据面移植、上游主线合并与全链路真机适配。
+- **[@Wcoom](https://github.com/Wcoom)**：项目创建与维护、Android Linux 5.4+ / 5.10+ / GKI 6.1+ / 6.6+ / 6.18+ eBPF 数据面移植、上游主线合并与全链路真机适配。
 
 ### 下游优化引入
 
@@ -120,6 +120,7 @@ honk-android/
 - **[@acker91](https://github.com/acker91)**（[#3](https://github.com/Wcoom/honk-android/issues/3)）：提出开箱即用安装与集成体验建议。
 - **[@yu06816](https://github.com/yu06816)**（[#4](https://github.com/Wcoom/honk-android/issues/4)、[#7](https://github.com/Wcoom/honk-android/issues/7)、[#8](https://github.com/Wcoom/honk-android/issues/8)）：系统性反馈 LAN UDP `direct(must)` 过期丢包、非 Android cgroup 兼容、冻结根表错误链、UB/单测/CI/CRLF 规范、旧版自研 `boxbpf` 配置问题及安全披露渠道建议。
 - **[@jingde-air](https://github.com/jingde-air)**（[#6](https://github.com/Wcoom/honk-android/issues/6)）：反馈旧版自研 `boxctl` 停止核心误报问题。
+- **[@WanKing208](https://github.com/WanKing208)**（[#9](https://github.com/Wcoom/honk-android/issues/9)）：详细复现并反馈 `/api/v1/connections` 与 Clash API `/connections` 部分连接 `chain=[]`、`rule_expression=null`、`chain_source`/`rule_source=unknown` 归属丢失问题。
 
 ---
 

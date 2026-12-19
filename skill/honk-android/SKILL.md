@@ -1,6 +1,6 @@
 ---
 name: honk-android
-description: Deploy, configure, verify, troubleshoot, and migrate existing Clash/Mihomo configs to honk-core (ARM64 eBPF transparent proxy) with official BoxProxy (com.boxproxy.box) and embedded full-feature native Doona WebUI on rooted Android (Linux 6.1+ / 6.6+ GKI) devices via ADB. Use when the user asks to install, configure, update, migrate to, or debug honk on Android.
+description: Deploy, configure, verify, troubleshoot, and migrate existing Clash/Mihomo configs to honk-core (ARM64 eBPF transparent proxy) with official BoxProxy (com.boxproxy.box) and embedded full-feature native Doona WebUI on rooted Android (Linux 5.4+ / 5.10+ / 6.1+ / 6.6+ / 6.18+ GKI) devices via ADB. Use when the user asks to install, configure, update, migrate to, or debug honk on Android.
 ---
 
 # Honk for Android Automated Deployment & Operations Skill
@@ -18,11 +18,11 @@ This skill enables an AI agent to end-to-end deploy, configure, migrate, verify,
 
 ## Bundle Layout (Relative to Repo / Release Root)
 
-- `bin/honk-android-arm64` — Static `aarch64-unknown-linux-musl` `honk-core` binary built with `ebpf,rprx,clash-api,native-ui,jemalloc` (synced with upstream `daeuniverse/honk` `7b124ba0` and embedded Doona UI `Zakkaus/doona` `6e4aef1`, including dedicated leaf cgroup `/sys/fs/cgroup/honk` memory telemetry, `/api/v1/x-honk/core/update` self-updater, native `/api/v1/x-honk/runtime/mode`, ARM64 `kprobe`/`kretprobe` UDP receive trace, full `BPF_PROG_QUERY` datapath hook verification, RFC 1035 case-insensitive DNS validation, Android UDP bootstrap retry + fallback resolver, and upstream issue fixes `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617`).
+- `bin/honk-android-arm64` — Static `aarch64-unknown-linux-musl` `honk-core` binary built with `ebpf,rprx,clash-api,native-ui,jemalloc,socket-protect` (synced with upstream `daeuniverse/honk` `7b124ba0` and embedded Doona UI `Zakkaus/doona` `6e4aef1`). Includes built-in dual-object eBPF (`honk-ebpf` for Linux 6.1+ / 6.6+ / 6.18+ and `honk-ebpf-compat` `compat-5x` for Linux 5.4 / 5.10 / 5.15+ with chunked `SCHED_CLS` tail-call routing, TGID-only `SOCKET_IDENTITY` bypass, and `daens` `xt_TPROXY`), dedicated leaf cgroup `/sys/fs/cgroup/honk` memory telemetry, official BoxProxy `startup-config.dae` `--store db` auto-promotion, Wi-Fi↔5G handoff session invalidation & idle power optimization, `/api/v1/connections` admission-time attribution freezing (`#9`), `/api/v1/x-honk/core/update` self-updater, native `/api/v1/x-honk/runtime/mode`, ARM64 `kprobe`/`kretprobe` UDP receive trace, full `BPF_PROG_QUERY` datapath hook verification, RFC 1035 case-insensitive DNS validation, Android UDP bootstrap retry + fallback resolver, and upstream issue fixes `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617`.
 - **Official BoxProxy APK (`com.boxproxy.box`)** — Obtain official BoxProxy (`>= 26.12.14.dfd5404`, `v386`, `arm64-v8a`) from <https://t.me/zero_o0/341>. It natively bundles `boxctl` with `honk` + `ebpf` support and points its built-in Honk updater directly to `Wcoom/honk-android`.
 - `config/config.example.dae` — Sanitized Android-ready configuration template targeting `/data/user/0/com.boxproxy.box/files/box/honk/data`.
 - `skill/honk-android/scripts/deploy_honk_android.sh` — Idempotent deployment helper script (defaults to `--pkg com.boxproxy.box`).
-- `skill/honk-android/references/troubleshooting.md` — Diagnostic cookbook and Android GKI 6.1/6.6 runtime reference.
+- `skill/honk-android/references/troubleshooting.md` — Diagnostic cookbook and Android Linux 5.4+ / 5.10+ / GKI 6.1+ / 6.6+ / 6.18+ runtime reference.
 
 ---
 
@@ -46,7 +46,10 @@ EOF
 
 **Gate checks:**
 - `arch` MUST be `aarch64`.
-- `kernel` MUST be Linux `6.1` or newer (`6.6+` uses native TCX; `6.1–6.5` automatically falls back to Netlink `clsact`/`cls_bpf`; warn and stop if `< 6.1`).
+- `kernel` MUST be Linux **`5.4` or newer** (warn and stop if `< 5.4`):
+  - `6.6+` (including `6.18+`): modern eBPF (`BTF_FUNC_GLOBAL` + `freplace` + `sk_lookup` + native TCX).
+  - `6.1–6.5`: modern eBPF with automatic Netlink `clsact`/`cls_bpf` fallback.
+  - `5.4–5.15` (or kernels lacking `/sys/kernel/btf/vmlinux`, `SOCKMAP`, or `freplace`): automatically selects built-in `compat-5x` eBPF (10-stage tail-call pipeline + chunked `SCHED_CLS` tail-call routing avoiding ARM64 `< 6.1` `kcalloc` `ENOTSUPP(524)` + TGID-only `SOCKET_IDENTITY` bypass + `daens` IPv4/IPv6 `xt_TPROXY`). Ensure `/system/bin/iptables` and `/system/bin/ip6tables` are present for `xt_TPROXY`.
 - `uid` MUST be `0` (`su` root works).
 
 ### Phase 2: Install Official BoxProxy (`com.boxproxy.box`)
@@ -71,7 +74,7 @@ EOF
      - `routing`:
        - Keep `pname('dnsmasq') -> direct(must)` and `sip(192.168.42.0/24) -> direct(must)` at the top to avoid hijacking Android USB tethering (`rndis0`/`ncm0`/`usb0`).
        - Keep `dip(geoip:private, 100.64.0.0/10, 224.0.0.0/4, 255.255.255.255/32) && !dport(53) -> direct(must)` (excluding port 53 so `honk` DNS interception remains active).
-       - Truncate all `pname(...)` process-name matchers to **15 ASCII bytes max** (eBPF `argv[0]` basename limit on Linux/Android).
+       - Truncate all `pname(...)` process-name matchers to **15 ASCII bytes max** (`TASK_COMM_LEN - 1`; `argv[0]` basename on Linux 6.1+, thread `comm` on Linux 5.10 `compat-5x`; on Linux 5.4 `pname` capture degrades gracefully to unavailable so do not rely solely on `pname(...)` for critical rules on 5.4).
        - Place `domain(...)` rules BEFORE `dip(geoip:...)` rules so `domain++` sniffing wins over shared CDN IPs.
      - `experimental`:
        - `clash_api { external_controller: '127.0.0.1:9090' secret: '' default_mode: Rule }` (powers BoxProxy's built-in Panel tab).
@@ -125,6 +128,8 @@ EOF
 **Pass Criteria:**
 - `boxctl status` reports `honk` running in `ebpf` mode.
 - `127.0.0.1:9090/version` returns `{"meta":true,"premium":true,"version":"honk ..."}`.
-- `127.0.0.1:9527/ui/` returns `HTTP/1.1 200 OK` and `/api/v1/datapath` reports `"state":"active"`, `"hooks":"attached"`, `"health":"healthy"`.
+- `127.0.0.1:9527/ui/` returns `HTTP/1.1 200 OK`; on Linux `6.1+`, `/api/v1/datapath` reports `"state":"active"`, `"hooks":"attached"`, `"health":"healthy"` (and `/api/v1/capabilities` reports `"store":"db"` + `"writable":true` when user config sets `config_write: true`).
 - `cn_direct=200` and `proxy_foreign=204`.
-- `errors=0`, `warns=0`, and BOTH `Bootstrap resolver:` and `Fallback bootstrap resolver:` appear in `honk.log`.
+- `errors=0`, and BOTH `Bootstrap resolver:` and `Fallback bootstrap resolver:` appear in `honk.log`.
+  - On Linux `6.1+`: expect `warns=0`.
+  - On Linux `5.4 / 5.10` (`compat-5x`): expect `honk-core is running.` and `installed compat-5x tail-call routing chain` (or single-chunk publish); benign compatibility warnings (`SO_NETNS_COOKIE`, `SO_RCVMARK`, `SO_RCVPRIORITY` / `UDP receive trace unavailable`, `kernel argv capture unavailable` on 5.10, or `cgroup ... unsupported` on 5.4) are expected and non-fatal.

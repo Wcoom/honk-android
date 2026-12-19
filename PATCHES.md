@@ -111,5 +111,16 @@
   - `dns/transport/doh.rs`、`control/reload/warm.rs`、`honk-outbound/src/alive/runner.rs`、`control/cache.rs`、`control/janitor{,.rs,/tick.rs}`、`ebpf/real/iface_watch.rs`、`main.rs`：DoH H2 空闲 90s 自动关闭、Selector 预热 60s 无流量降频、alive 恢复检测 60s 下限、SQLite 延迟样本脏检查、BPF janitor 自适应退避 `2s..10s`、netlink 对账 300s、Android 默认 4 个 Tokio worker 线程（支持 `HONK_WORKER_THREADS` 覆盖）。
 - **Linux 6.18 / Android 细节收敛**：
   - `daens.rs` & `ebpf/startup.rs`：仅在配置 `lan_interface` 时开启 `net.ipv6.conf.all.forwarding=1`，保护后台蜂窝 `rmnet_data*` 的 IPv6 SLAAC RA；
-  - `ebpf/real/attach.rs`：`upgrade_android_cgroup_legacy_hooks` 收窄至 `honk` 实际挂载的 6 类 hook；
+  - `ebpf/real/attach.rs`：`upgrade_android_cgroup_legacy_hooks` 收窄至实际挂载的 6 类 hook；
   - `ebpf/real/{mod,bindings}.rs`：`detach_hooks()` 增加幂等早退，消除退出阶段 3 次重复日志。
+
+## 10. Linux 5.4 / 5.10 `compat-5x` 双对象数据面适配与 `#9` 连接归属冻结
+
+- **双对象 `compat-5x` 兼容数据面（`crates/honk-ebpf`、`crates/honk-ebpf-common`、`crates/honk-core/src/{ebpf,daens,control,netlink,sysctl}.rs`、`crates/honk-outbound/src/util.rs`、`ci/ebpf-objects.sh`）**：
+  - 新增 `compat-5x` feature 与内置 `honk-ebpf-compat` 产物，在缺失 `kernel_btf`、`SOCKMAP`、`SO_NETNS_COOKIE`、`freplace`、`RINGBUF` 的 Linux 5.4 / 5.10 / 5.15+ 内核自动启用，同时保持 Linux 6.1+ / 6.6+ / 6.18+ 现代路径零改动；
+  - 实现 10 阶段 `COMPAT_STAGE_PROGS` 尾调用管线、`daens` IPv4/IPv6 `xt_TPROXY` 分发、`COMPAT_EVENT_RING` 兼容事件环、`SO_NETNS_COOKIE` inode 回退、`SO_RCVMARK` compat UDP/53 路径、Linux `< 5.7` `CgroupAttachMode::AllowMultiple` 共存与 5.4 `PnameSupport::Unavailable` 优雅降级；
+  - `compat-5x` 下启用纯 TGID 绕过（`enable_tgid_socket_bypass` / `tag_socket_tgid` 向 `SOCKET_IDENTITY` 写入当前进程 TGID，eBPF 侧按 `control_plane_pid` 放行，暂不使用 `SO_MARK` / `sk_mark`）。
+- **Linux 5.10 ARM64 编译型路由分片尾调用链（`crates/honk-core/src/control/routing_matcher/codegen.rs`、`crates/honk-core/src/ebpf/real/routing.rs`）**：
+  - 将 `compat-5x` 进程名匹配展开上限限定为 `TASK_COMM_LEN`（16 字节），新增 `plan_tailcall_routing_chunks` / `emit_tailcall_routing_chunks` 将大策略拆分为 `1..=24` 个 `SCHED_CLS` 尾调用分片（默认 `3,500` insns/片，遇 ARM64 `< 6.1` `kcalloc` 引发的 `ENOTSUPP(524)` 自动回退至 `960` insns/片），规避 `order:4` 连续页分配失败；同时修正诊断重试 `log_level=2` 触发 `ENOSPC(28)` 时降级为 `log_level=1`。
+- **修复 `#9` 连接链路与规则归属丢失（`crates/honk-core/src/{connection_tracker,control/connection,control/dns_control,control/udp_endpoint,dns/projection,native_api,observe/flows}.rs`）**：
+  - 在 `ConnectionOwner` 准入阶段冻结 `NativeAttribution`（`chain`、`chain_source`、`rule_id`、`rule_expression`、`rule_source`），并为内核路由连接增加无锁 `cached_domain_bitmap` 补算，同步覆盖 Native API `/api/v1/connections` 与 Clash API `/connections`。
