@@ -362,6 +362,8 @@ impl RetiredTransports {
             .partition(|pool| force || pool.is_stopped() || Arc::strong_count(pool) == 1);
         self.udp_pools = waiting;
         for pool in ready {
+            // The cleanup task owns a live socket even before its first poll.
+            pool.begin_close();
             self.teardowns
                 .spawn_on(async move { pool.close().await }, &runtime);
         }
@@ -417,8 +419,7 @@ struct AdmissionPause {
 }
 
 impl UpstreamPool {
-    #[cfg(any(test, feature = "native-api"))]
-    pub(crate) fn contains_upstream(&self, name: &str) -> bool {
+    pub fn contains_upstream(&self, name: &str) -> bool {
         self.entries.contains_key(name)
     }
 
@@ -556,23 +557,20 @@ impl UpstreamPool {
         let mut retired = Vec::new();
         for entry in self.entries.values() {
             let mut state = entry.udp.lock();
-            for family in state.pools.iter_mut().flatten() {
-                if family
-                    .shards
-                    .first()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|pool| pool.is_stopped())
-                {
-                    retired.extend(family.shards[0].take());
-                }
-                for shard in &mut family.shards[1..] {
+            let entries::UdpState { pools, current, .. } = &mut *state;
+            for family in pools.iter_mut().flatten() {
+                for (index, shard) in family.shards.iter_mut().enumerate() {
                     if shard.as_ref().is_some_and(|pool| {
-                        pool.is_stopped()
-                            || (Arc::strong_count(pool) == 1
+                        pool.reusable_pending().is_none()
+                            || (index > 0
+                                && Arc::strong_count(pool) == 1
                                 && pool.is_idle(now, UDP_SHARD_IDLE_TIMEOUT))
                     }) {
                         retired.extend(shard.take());
                     }
+                }
+                if *current == Some(family.address) && family.shards.iter().all(Option::is_none) {
+                    *current = None;
                 }
             }
         }

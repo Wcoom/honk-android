@@ -72,6 +72,7 @@ pub(super) async fn accept_tcp_with_admission(
     }
 }
 
+#[cfg(target_os = "linux")]
 const TCP_ADMISSION_SCALE_INTERVAL: Duration = Duration::from_secs(1);
 const TCP_ADMISSION_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -82,11 +83,7 @@ fn open_fd_count() -> Option<usize> {
     Some(count.saturating_sub(1))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn open_fd_count() -> Option<usize> {
-    None
-}
-
+#[cfg(any(target_os = "linux", test))]
 fn resize_tcp_admission(
     semaphore: &Arc<tokio::sync::Semaphore>,
     target: &mut usize,
@@ -121,6 +118,7 @@ fn resize_tcp_admission(
     );
 }
 
+#[cfg(target_os = "linux")]
 pub(super) async fn run_tcp_admission_scaler(
     semaphore: Arc<tokio::sync::Semaphore>,
     budget: ResourceBudget,
@@ -522,9 +520,7 @@ impl ControlPlane {
                 if applied {
                     self.warn_lan_self_protection().await;
                 }
-                if !retry {
-                    self.published.load().group_manager.notify_network_change();
-                }
+                self.notify_network_change_consumers(!retry);
                 drop(_reload);
                 if !applied {
                     warn!("network-triggered runtime refresh rejected");
@@ -538,11 +534,19 @@ impl ControlPlane {
                             Some(spawn_network_refresh_retry(self.command_sender()));
                     }
                 }
-                self.alive_set.notify_network_change();
             }
             ControlCommand::Shutdown => return false,
         }
         true
+    }
+
+    pub(super) fn notify_network_change_consumers(&self, reset_groups: bool) {
+        if reset_groups {
+            self.published.load().group_manager.notify_network_change();
+        }
+        if self.autonomous_plane {
+            self.alive_set.notify_network_change();
+        }
     }
 
     pub(super) fn spawn_handle(&self) -> ControlPlaneHandle {
@@ -552,8 +556,10 @@ impl ControlPlane {
             published: self.published(),
             #[cfg(test)]
             routing_pause: self.routing_pause.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             buffered_tun_scope: None,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            virtual_dns_ips: Arc::from([]),
             native: self.native.clone(),
             proxy_registry: self.proxy_registry.clone(),
             dns_resolver: self.dns_resolver.clone(),

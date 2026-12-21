@@ -54,6 +54,7 @@ pub const EVENT_COMPAT_HEAD_NAME: &str = "EVENT_COMPAT_HEAD";
 pub const EVENT_COMPAT_SLOTS_NAME: &str = "EVENT_COMPAT_SLOTS";
 
 /// Spin-locked monotonic sequence allocator for `EVENT_COMPAT_HEAD`.
+#[cfg(feature = "ebpf-types")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CompatEventHead {
@@ -62,6 +63,7 @@ pub struct CompatEventHead {
 }
 
 /// Spin-locked event slot for `EVENT_COMPAT_SLOTS` (88 bytes, zero padding).
+#[cfg(feature = "ebpf-types")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CompatEventSlot {
@@ -70,14 +72,17 @@ pub struct CompatEventSlot {
     pub event: DaeEvent,
 }
 
-const _: () = assert!(core::mem::size_of::<CompatEventHead>() == 8);
-const _: () = assert!(core::mem::offset_of!(CompatEventHead, lock) == 0);
-const _: () = assert!(core::mem::offset_of!(CompatEventHead, write_seq) == 4);
-const _: () = assert!(core::mem::size_of::<CompatEventSlot>() == 88);
-const _: () = assert!(core::mem::align_of::<CompatEventSlot>() == 8);
-const _: () = assert!(core::mem::offset_of!(CompatEventSlot, lock) == 0);
-const _: () = assert!(core::mem::offset_of!(CompatEventSlot, seq) == 4);
-const _: () = assert!(core::mem::offset_of!(CompatEventSlot, event) == 8);
+#[cfg(feature = "ebpf-types")]
+const _: () = {
+    assert!(core::mem::size_of::<CompatEventHead>() == 8);
+    assert!(core::mem::offset_of!(CompatEventHead, lock) == 0);
+    assert!(core::mem::offset_of!(CompatEventHead, write_seq) == 4);
+    assert!(core::mem::size_of::<CompatEventSlot>() == 88);
+    assert!(core::mem::align_of::<CompatEventSlot>() == 8);
+    assert!(core::mem::offset_of!(CompatEventSlot, lock) == 0);
+    assert!(core::mem::offset_of!(CompatEventSlot, seq) == 4);
+    assert!(core::mem::offset_of!(CompatEventSlot, event) == 8);
+};
 
 #[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
 unsafe impl aya::Pod for CompatEventHead {}

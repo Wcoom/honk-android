@@ -1048,26 +1048,29 @@ async fn test_put_and_patch_without_content_type() {
     assert_eq!(body["mode"], "Global");
 }
 
+fn run_in_child(name: &str) -> bool {
+    const CHILD: &str = "HONK_CLASH_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[tokio::test]
 async fn test_configs_reports_accepted_tun_device_and_address_families() {
     // Required socket-mark enforcement is fixed for the process at startup.
-    const CHILD: &str = "HONK_CLASH_TUN_CONFIG_TEST";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "test_configs_reports_accepted_tun_device_and_address_families",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if run_in_child("test_configs_reports_accepted_tun_device_and_address_families") {
         return;
     }
     for (addresses, capture, ipv6) in [
@@ -1805,23 +1808,7 @@ async fn node_delay_failures_return_503_without_advancing_real_dial_streaks() {
 
 #[tokio::test]
 async fn node_delay_resolver_refusal_does_not_demote_node() {
-    const ISOLATED: &str = "HONK_CLASH_REFUSAL_ISOLATED";
-    if std::env::var_os(ISOLATED).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "node_delay_resolver_refusal_does_not_demote_node",
-                "--nocapture",
-            ])
-            .env(ISOLATED, "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if run_in_child("node_delay_resolver_refusal_does_not_demote_node") {
         return;
     }
     let app = spawn_app("", "").await;
@@ -2593,4 +2580,63 @@ async fn stats_exposes_udp_metrics() {
     assert_eq!(warm["sessions"]["tuic"], 0);
     assert_eq!(warm["sessions"]["juicity"], 0);
     assert_eq!(warm["sessions"]["hysteria2"], 0);
+}
+
+#[tokio::test]
+async fn group_delay_uses_the_manual_width_clamped_by_generation_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // 并发启动的其他控制面会覆盖进程级测速解析器，销毁后其弱引用失效。
+    if run_in_child("group_delay_uses_the_manual_width_clamped_by_generation_budget") {
+        return;
+    }
+    for (limit, width) in [(64, 32), (3, 3)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.global.max_concurrent_dials = limit;
+        for n in 0..=width {
+            let mut node = make_node(&format!("member-{n}"));
+            node.port = listener.local_addr().unwrap().port();
+            node.id = node.derive_id();
+            cfg.nodes.push(node);
+        }
+        cfg.groups.push(Group {
+            name: "batch".into(),
+            policy: GroupPolicy::Selector,
+            nodes: cfg.nodes.iter().map(|n| n.id).collect(),
+            ..Default::default()
+        });
+        let app = spawn_app_with_config(cfg, "", "").await;
+        let request = http_client()
+            .get(app.url("/group/batch/delay?url=http://127.0.0.1:80/&timeout=5000"))
+            .send();
+        let serve = async {
+            let mut held = Vec::new();
+            for _ in 0..width {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), 5);
+                held.push(stream);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(75), listener.accept())
+                    .await
+                    .is_err()
+            );
+            // One finished measurement releases exactly one waiting member.
+            held.pop().unwrap().write_all(&[5, 0xff]).await.unwrap();
+            let (mut last, _) = listener.accept().await.unwrap();
+            assert_eq!(last.read_u8().await.unwrap(), 5);
+            drop((last, held));
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(request, serve)
+        })
+        .await
+        .unwrap();
+        let response = response.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({})
+        );
+    }
 }

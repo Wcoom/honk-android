@@ -7,6 +7,11 @@ use honk_netstack::wire::{self, tcp};
 use honk_netstack::{ExcludeSet, Mode};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+#[cfg(packet_datapath)]
+thread_local! {
+    pub(crate) static TX_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 mod driven;
 mod host;
 mod offload;
@@ -64,7 +69,7 @@ impl PacketScope {
     }
 }
 
-fn config() -> Config {
+pub(crate) fn config() -> Config {
     let mut cfg = Config::new([37; 32]);
     cfg.mode = Mode::Transparent {
         exclude: ExcludeSet::default(),
@@ -77,7 +82,7 @@ fn config() -> Config {
     cfg
 }
 
-fn limits() -> RuntimeLimits {
+pub(crate) fn limits() -> RuntimeLimits {
     RuntimeLimits {
         max_slots: 8,
         control_frames: 1,
@@ -86,10 +91,40 @@ fn limits() -> RuntimeLimits {
     }
 }
 
-fn runtime(now: Instant) -> (PacketScope, PacketOwner, Arc<MemoryBudget>) {
+pub(crate) fn runtime(now: Instant) -> (PacketScope, PacketOwner, Arc<MemoryBudget>) {
     let budget = MemoryBudget::new(32 << 20);
     let (scope, owner) = PacketScope::new(config(), Arc::clone(&budget), limits(), now).unwrap();
     (scope, owner, budget)
+}
+
+#[cfg(packet_datapath)]
+fn tso_runtime(now: Instant) -> (PacketScope, PacketOwner, Arc<MemoryBudget>) {
+    let budget = MemoryBudget::new(32 << 20);
+    let caps = TxCaps {
+        tso4: true,
+        tso6: true,
+        ..TxCaps::NONE
+    };
+    let (scope, owner) =
+        PacketScope::new_with_output(config(), budget.clone(), limits(), now, caps, 65535).unwrap();
+    scope.prepare_endpoint(None).unwrap();
+    scope.open_admission_if(|| true).unwrap();
+    (scope, owner, budget)
+}
+
+#[cfg(packet_datapath)]
+fn bulk(
+    driver: &mut PacketDriver,
+    at: Instant,
+    mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
+) -> io::Result<TunOutput> {
+    for _ in 0..BATCH {
+        match driver.write_tun(at, TxClass::Bulk, &mut emit)? {
+            TunOutput::Progress => continue,
+            out => return Ok(out),
+        }
+    }
+    panic!("exhausted the bulk maintenance budget")
 }
 
 fn assert_plain_frame_charge(inner: &Inner, budget: &MemoryBudget, expected_payload: usize) {
@@ -279,7 +314,12 @@ fn refused_tcp_outputs_target_the_wire_destination_after_slot_removal() {
     }
 }
 
-fn handshake(scope: &PacketScope, now: Instant, client: SocketAddr, seq: u32) -> (FlowIo, u32) {
+pub(crate) fn handshake(
+    scope: &PacketScope,
+    now: Instant,
+    client: SocketAddr,
+    seq: u32,
+) -> (FlowIo, u32) {
     handshake_with_class(scope, now, client, seq, TxClass::Control)
 }
 
@@ -2247,6 +2287,30 @@ fn stale_or_closing_flow_marker_does_not_admit_another_incarnation() {
     );
 }
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+#[tokio::test]
+async fn bare_tun_scales_protocol_slots_not_live_floors() {
+    for (mib, mtu, slots, live) in [
+        (12, 1280, 448, 128),
+        (24, 1500, 896, 256),
+        (32, 9000, 1193, 341),
+    ] {
+        let budget = MemoryBudget::new(mib << 20);
+        let (scope, owner) = PacketScope::bare_tun(mtu, &budget).unwrap();
+        assert_eq!(scope.0.device.configured_slots, slots);
+        assert_eq!(scope.live_tcp_limit(), live);
+        let bulk = if usize::from(mtu) > 4096 { 16 } else { 64 };
+        assert_eq!(scope.prepare_endpoint(None).unwrap(), slots + 32 + bulk);
+        owner.shutdown().await;
+        drop(scope);
+        assert_eq!(budget.used(), 0);
+    }
+    let tiny = MemoryBudget::new(128 << 10);
+    let error = PacketScope::bare_tun(1500, &tiny).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    assert_eq!(tiny.used(), 0);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mobile_budget_funds_the_configured_stack_share() {
@@ -2436,4 +2500,20 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
         assert_eq!(root.used(), 0);
     }
     Ok(())
+}
+
+#[cfg(packet_datapath)]
+impl PacketDriver {
+    pub(crate) fn write_tun(
+        &mut self,
+        now: Instant,
+        class: TxClass,
+        mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
+    ) -> io::Result<TunOutput> {
+        self.tun_writer()
+            .write_tun(now, class, |header, parts, tx| {
+                emit(header, parts, tx)?;
+                Ok(true)
+            })
+    }
 }

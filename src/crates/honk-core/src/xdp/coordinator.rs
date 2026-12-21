@@ -113,11 +113,9 @@ impl GatewayMaintenance {
         Ok(())
     }
 
-    fn revalidate_gateway_zones(&mut self) -> io::Result<()> {
+    fn revalidate_gateway_zones(&mut self) -> anyhow::Result<()> {
         let result = self.zones.revalidate(&self.polling_budget);
-        // A notification can supply evidence before a hard inventory failure.
-        self.zones.report_notrack(&self.diagnostics);
-        result
+        gateway_zone_revalidation(result, self.zones.notrack_seen(), &self.diagnostics)
     }
     fn maintain_gateway(&mut self, now: Instant) -> Result<(), MaintenanceError> {
         if now.duration_since(self.gateway_maintenance_checked) < Duration::from_secs(1) {
@@ -232,10 +230,19 @@ impl From<anyhow::Error> for MaintenanceError {
         Self::Fatal(error)
     }
 }
-impl From<io::Error> for MaintenanceError {
-    fn from(error: io::Error) -> Self {
-        Self::Fatal(error.into())
+
+pub(super) const GATEWAY_ZONE_REVALIDATION: &str = "XDP gateway conntrack-zone revalidation";
+
+pub(super) fn gateway_zone_revalidation(
+    result: io::Result<()>,
+    notrack_seen: bool,
+    diagnostics: &Diagnostics,
+) -> anyhow::Result<()> {
+    // A notification can supply evidence before a hard inventory failure.
+    if notrack_seen {
+        diagnostics.set_notrack_observed();
     }
+    result.context(GATEWAY_ZONE_REVALIDATION)
 }
 
 pub(super) fn standby_identity(result: io::Result<()>) -> Result<(), MaintenanceError> {
@@ -725,8 +732,10 @@ impl CaptureInput {
             .collect();
         let mut physical_realms = Vec::with_capacity(prepared.realms.len());
         for (realm_id, device, link, scope) in prepared.realms {
-            let members: Vec<_> = workers
-                .placements()
+            // One placement per logical realm and physical member, not per queue.
+            let placements = workers.placements();
+            let realms_on_device = placements.iter().filter(|p| p.device == device).count();
+            let members: Vec<_> = placements
                 .iter()
                 .filter(|p| p.realm.scope() == scope)
                 .map(|p| p.device)
@@ -749,7 +758,11 @@ impl CaptureInput {
                 scope,
                 device,
                 members: members.len(),
-                target: config::scope_bulk_target(&devices[device].info, members.len()),
+                target: config::scope_bulk_target(
+                    &devices[device].info,
+                    members.len(),
+                    realms_on_device,
+                ),
                 bulk_frames: realm.startup_bulk_frames(),
                 widened: false,
                 local,

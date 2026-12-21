@@ -85,41 +85,33 @@ enum Received {
 fn socket_failed(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(
-            libc::EBADF
-                | libc::ENOTSOCK
-                | libc::EINVAL
-                | libc::EIO
-                | libc::ECONNRESET
-                | libc::ENOTCONN
-                | libc::EPIPE
-        )
+        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EIO)
     )
 }
 
-/// Errors on a connected UDP `send()` that indicate the bound local address or
-/// cached route is no longer valid (e.g. PPPoE reconnect or Android Wi-Fi/5G
-/// handoff / netd SOCK_DESTROY). Excludes `EMSGSIZE` / transient errors so
-/// oversized datagrams fail only that query without tearing down a healthy
-/// socket (#606, #583).
-fn send_invalidated_socket(error: &io::Error) -> bool {
+// Android 切网时 netd 可销毁接收套接字；发送端的延迟 ICMP 不应中断其他查询。
+fn receive_socket_failed(error: &io::Error) -> bool {
     socket_failed(error)
         || matches!(
             error.raw_os_error(),
-            Some(
-                libc::ENETUNREACH
-                    | libc::EHOSTUNREACH
-                    | libc::EADDRNOTAVAIL
-                    | libc::ENETDOWN
-                    | libc::ECONNREFUSED
-                    | libc::EPERM
-            )
+            Some(libc::ECONNRESET | libc::ENOTCONN | libc::EPIPE)
+        )
+}
+
+fn send_retires_socket(error: &io::Error) -> bool {
+    socket_failed(error)
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::ENETUNREACH | libc::EADDRNOTAVAIL | libc::ENETDOWN | libc::ENODEV)
         )
 }
 
 struct State {
     closed: bool,
     stopped: Option<SharedError>,
+    retiring: Option<i32>,
+    #[cfg(test)]
+    send_error: Option<io::Error>,
     next_nonce: u64,
     pending: HashMap<u16, Pending>,
     answered: VecDeque<(Instant, u16)>,
@@ -133,6 +125,9 @@ impl State {
         Self {
             closed: false,
             stopped: None,
+            retiring: None,
+            #[cfg(test)]
+            send_error: None,
             next_nonce: 0,
             pending: HashMap::new(),
             answered: VecDeque::new(),
@@ -294,14 +289,26 @@ impl UdpPool {
         Ok(pool)
     }
 
-    /// Closed or failed sockets cannot serve a new exchange.
+    /// Soft retirement must not interrupt already submitted queries.
     pub(crate) fn is_stopped(&self) -> bool {
         let state = self.state.lock();
         state.closed || state.stopped.is_some()
     }
 
-    pub(crate) fn pending_count(&self) -> usize {
-        self.state.lock().pending.len()
+    pub(crate) fn reusable_pending(&self) -> Option<usize> {
+        let state = self.state.lock();
+        (!state.closed && state.stopped.is_none() && state.retiring.is_none())
+            .then_some(state.pending.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_send(&self, error: io::Error) {
+        self.state.lock().send_error = Some(error);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exhaust_ids(&self) {
+        self.state.lock().occupied.fill(u64::MAX);
     }
 
     pub(crate) fn is_idle(&self, now: Instant, idle_timeout: Duration) -> bool {
@@ -310,16 +317,18 @@ impl UdpPool {
             && now.saturating_duration_since(state.last_activity) >= idle_timeout
     }
 
-    pub(crate) async fn close(&self) {
-        {
-            let mut state = self.state.lock();
-            state.closed = true;
-            let pending = std::mem::take(&mut state.pending);
-            let now = Instant::now();
-            for id in pending.keys() {
-                Self::retire_id(&mut state, *id, Retirement::Abandoned, now);
-            }
+    pub(crate) fn begin_close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        let pending = std::mem::take(&mut state.pending);
+        let now = Instant::now();
+        for id in pending.keys() {
+            Self::retire_id(&mut state, *id, Retirement::Abandoned, now);
         }
+    }
+
+    pub(crate) async fn close(&self) {
+        self.begin_close();
         let mut receive_task = self.receive_task.lock().await;
         if let Some(task) = receive_task.as_ref() {
             task.shutdown(Duration::ZERO).await;
@@ -355,6 +364,9 @@ impl UdpPool {
             if let Some(failure) = &state.stopped {
                 return Err(anyhow::Error::new(failure.clone()));
             }
+            if let Some(errno) = state.retiring {
+                return Err(io::Error::from_raw_os_error(errno).into());
+            }
             Self::purge_retired(&mut state, Instant::now());
             if state.pending.len() >= MAX_PENDING {
                 return Err(UdpPoolCapacity::PENDING.into());
@@ -385,13 +397,22 @@ impl UdpPool {
         let mut wire = query.to_vec();
         wire[..2].copy_from_slice(&id.to_be_bytes());
         tokio::time::timeout(self.timeout, async {
-            if let Err(error) = self.socket.send(&wire).await {
-                if send_invalidated_socket(&error) {
-                    let code = error.raw_os_error();
-                    let stop_err = code
-                        .map(io::Error::from_raw_os_error)
-                        .unwrap_or_else(|| io::Error::new(error.kind(), error.to_string()));
-                    self.stop(stop_err);
+            let send = self.socket.send(&wire);
+            #[cfg(test)]
+            let send = async {
+                let injected = self.state.lock().send_error.take();
+                match injected {
+                    Some(error) => Err(error),
+                    None => send.await,
+                }
+            };
+            if let Err(error) = send.await {
+                // A connected socket can retain a removed source address. A send error
+                // can also be delayed ICMP, so don't fail unrelated pending queries.
+                if send_retires_socket(&error)
+                    && let Some(code) = error.raw_os_error()
+                {
+                    self.state.lock().retiring.get_or_insert(code);
                 }
                 return Err(error.into());
             }
@@ -502,7 +523,7 @@ impl UdpPool {
                     }
                     tokio::task::yield_now().await;
                 }
-                Err(error) if socket_failed(&error) => {
+                Err(error) if receive_socket_failed(&error) => {
                     pool.stop(error);
                     break;
                 }
@@ -646,7 +667,132 @@ mod tests {
                 .downcast_ref::<io::Error>()
                 .is_some_and(|error| error.raw_os_error() == Some(libc::EMSGSIZE))
         }));
+        assert_eq!(pool.reusable_pending(), Some(0));
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn send_failures_preserve_errno_and_only_retire_unusable_sockets() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let request = query(1);
+        for code in [
+            libc::EBADF,
+            libc::ENOTSOCK,
+            libc::EINVAL,
+            libc::EIO,
+            libc::ENETUNREACH,
+            libc::EADDRNOTAVAIL,
+            libc::ENETDOWN,
+            libc::ENODEV,
+        ] {
+            let pool = UdpPool::new(address, Duration::from_secs(1)).await.unwrap();
+            pool.fail_next_send(io::Error::from_raw_os_error(code));
+            let error = pool.exchange(&request, None).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(code)
+            );
+            assert_eq!(pool.reusable_pending(), None, "errno {code}");
+            assert!(!pool.is_stopped());
+            assert!(pool.state.lock().pending.is_empty());
+            assert_eq!(pool.state.lock().abandoned.len(), 1);
+            pool.close().await;
+        }
+        let pool = UdpPool::new(address, Duration::from_secs(1)).await.unwrap();
+        for error in [
+            libc::EMSGSIZE,
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::EWOULDBLOCK,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::ECONNREFUSED,
+            libc::ECONNRESET,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EHOSTUNREACH,
+            libc::ETIMEDOUT,
+        ]
+        .into_iter()
+        .map(io::Error::from_raw_os_error)
+        .chain([io::Error::from(io::ErrorKind::NetworkUnreachable)])
+        {
+            let expected = (error.raw_os_error(), error.kind());
+            pool.fail_next_send(error);
+            let error = pool.exchange(&request, None).await.unwrap_err();
+            let cause = error.downcast_ref::<io::Error>().unwrap();
+            assert_eq!((cause.raw_os_error(), cause.kind()), expected);
+            assert_eq!(pool.reusable_pending(), Some(0), "{error}");
+        }
+        assert_eq!(
+            server.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let error = pool.exchange(&request, None).await.unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert_eq!(pool.reusable_pending(), Some(0));
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn stale_borrow_refuses_registration_and_hard_termination_takes_precedence() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for close in [false, true] {
+            let pool = UdpPool::new(server.local_addr().unwrap(), Duration::from_secs(1))
+                .await
+                .unwrap();
+            let request = query(0);
+            let mut pending = std::pin::pin!(pool.exchange(&request, None));
+            if !close {
+                let mut packet = [0; 512];
+                tokio::select! {
+                    result = &mut pending => panic!("early reply: {result:?}"),
+                    packet = server.recv_from(&mut packet) => packet.unwrap(),
+                };
+            }
+            let stale = Arc::clone(&pool);
+            pool.fail_next_send(io::Error::from_raw_os_error(libc::ENETUNREACH));
+            pool.exchange(&query(1), None).await.unwrap_err();
+            let before = pool.state.lock().next_nonce;
+            // A second send would mask the first cause and consume another ID.
+            pool.fail_next_send(io::Error::from_raw_os_error(libc::ENODEV));
+            let error = stale.exchange(&query(2), None).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(libc::ENETUNREACH)
+            );
+            assert_eq!(pool.state.lock().next_nonce, before);
+            if close {
+                pool.close().await;
+                assert!(
+                    stale
+                        .exchange(&query(3), None)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("closed")
+                );
+            } else {
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                pool.stop(io::Error::from_raw_os_error(libc::EBADF));
+                let std::task::Poll::Ready(Err(in_flight)) = futures::poll!(pending.as_mut())
+                else {
+                    panic!("hard stop must immediately fail the in-flight query");
+                };
+                for error in [
+                    in_flight,
+                    stale.exchange(&query(3), None).await.unwrap_err(),
+                ] {
+                    assert!(error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.raw_os_error() == Some(libc::EBADF))
+                    }));
+                }
+                pool.close().await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -944,7 +1090,7 @@ mod tests {
         let pool = UdpPool::new(server.local_addr().unwrap(), Duration::from_secs(1))
             .await
             .unwrap();
-        pool.state.lock().occupied.fill(u64::MAX);
+        pool.exhaust_ids();
         let error = pool.exchange(&query(1), None).await.unwrap_err();
         assert!(error.is::<UdpPoolCapacity>());
         assert_eq!(
@@ -984,7 +1130,7 @@ mod tests {
         );
         exchanges.abort_all();
         while exchanges.join_next().await.is_some() {}
-        assert_eq!(pool.pending_count(), 0);
+        assert_eq!(pool.reusable_pending(), Some(0));
         assert_eq!(pool.state.lock().abandoned.len(), MAX_PENDING);
         pool.close().await;
     }
@@ -1021,27 +1167,14 @@ mod tests {
     }
 
     #[test]
-    fn send_invalidated_socket_classifies_route_and_mtu_errors() {
-        for code in [
-            libc::ENETUNREACH,
-            libc::EHOSTUNREACH,
-            libc::EADDRNOTAVAIL,
-            libc::ENETDOWN,
-            libc::EBADF,
-            libc::ENOTSOCK,
-            libc::EINVAL,
-            libc::EIO,
-        ] {
-            assert!(
-                send_invalidated_socket(&io::Error::from_raw_os_error(code)),
-                "errno {code} should stop the UDP pool for rebuild"
-            );
+    fn android_socket_destroy_is_terminal_on_receive_only() {
+        for code in [libc::ECONNRESET, libc::ENOTCONN, libc::EPIPE] {
+            let error = io::Error::from_raw_os_error(code);
+            assert!(receive_socket_failed(&error));
+            assert!(!send_retires_socket(&error));
         }
-        for code in [libc::EMSGSIZE, libc::EAGAIN, libc::EINTR] {
-            assert!(
-                !send_invalidated_socket(&io::Error::from_raw_os_error(code)),
-                "errno {code} must not tear down a healthy UDP pool"
-            );
+        for code in [libc::ECONNREFUSED, libc::EHOSTUNREACH, libc::EMSGSIZE] {
+            assert!(!receive_socket_failed(&io::Error::from_raw_os_error(code)));
         }
     }
 

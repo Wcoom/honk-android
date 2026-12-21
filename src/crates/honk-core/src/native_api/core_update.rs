@@ -840,10 +840,10 @@ async fn fetch_with_fallback(
                 // Group has no usable node or proxied dial failed; try direct once.
                 download_route::fetch_direct(&req)
                     .await
-                    .map_err(|stage| UpdateFailure::new(stage, format!("fetch failed at {stage}")))?
+                    .map_err(|error| UpdateFailure::new(error.stage, format!("fetch failed at {error}")))?
             }
-            Err(Failed::Stage(stage, None)) => {
-                return Err(UpdateFailure::new(stage, format!("fetch failed at {stage}")));
+            Err(Failed::Stage(error, None)) => {
+                return Err(UpdateFailure::new(error.stage, format!("fetch failed at {error}")));
             }
         };
 

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use honk_io::udp::{BackendKind, Buffer, MAX_RECEIVE, MAX_SEND};
+use honk_io::udp::{BackendKind, Buffer, MAX_SEND};
 use parking_lot::Mutex;
 use socket2::SockAddr;
 use tokio::io::{Interest, unix::AsyncFd};
@@ -14,7 +14,9 @@ use super::{core::QuicConnCore, driver::Shared, tx::TxBatch};
 use crate::proxy::{
     PacketErrorClass, PacketTransport, QuicSendAttempt, io_packet_rejection, packet_error_class,
 };
+use crate::socket_error::{PhysicalSocketError, RaceError};
 
+const RX_MSGS: usize = 8;
 const MAX_RECV: usize = 64;
 const RECV_YIELD_EVERY: usize = 32;
 
@@ -140,7 +142,7 @@ impl DirectUdp {
         shared: &Shared,
         filter: Option<&Mutex<Box<dyn UdpFilter>>>,
     ) -> io::Result<()> {
-        let mut slots: [Buffer; MAX_RECEIVE] = std::array::from_fn(|_| Buffer::new(65535));
+        let mut slots: [Buffer; RX_MSGS] = std::array::from_fn(|_| Buffer::new(65535));
         let mut turn = 0;
         loop {
             let mut calls = 0;
@@ -245,7 +247,10 @@ impl DirectUdp {
                         {
                             (1, 0)
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            state.failure = PhysicalSocketError::from_syscall(peer.ip(), &e);
+                            return Err(e);
+                        }
                     };
                     shared
                         .core
@@ -478,6 +483,7 @@ pub(super) struct TxState {
     gso: bool,
     first: bool,
     filtered: Vec<(SocketAddr, Vec<u8>)>,
+    failure: Option<PhysicalSocketError>,
 }
 
 impl TxState {
@@ -486,6 +492,7 @@ impl TxState {
             gso,
             first: true,
             filtered: Vec::new(),
+            failure: None,
         }
     }
 }
@@ -604,7 +611,12 @@ impl DriverIo {
                 }
                 match &self.carrier {
                     Carrier::Direct(io) => {
-                        io.send(shared, &mut batch, &mut state, n, closing).await?
+                        if let Err(e) = io.send(shared, &mut batch, &mut state, n, closing).await {
+                            return Err(match state.failure {
+                                Some(fact) => e.with_fact(fact),
+                                None => e,
+                            });
+                        }
                     }
                     Carrier::Packet(io) => {
                         for _ in 0..n {

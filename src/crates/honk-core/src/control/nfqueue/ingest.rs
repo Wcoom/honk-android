@@ -273,7 +273,6 @@ impl PendingUdpVerdicts {
                 armed,
                 cancelling,
                 verdicts,
-                ..
             } => {
                 if verdicts.len() >= MAX_HELD_VERDICTS_PER_FLOW {
                     drop(state);

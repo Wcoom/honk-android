@@ -88,6 +88,8 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
         if *stop.borrow() || resources.generation.is_shutdown() {
             return;
         }
+        #[cfg(test)]
+        crate::test_support::autonomous_turn();
         let totals = resources.stats.traffic_totals();
         let now = std::time::Instant::now();
         if totals.is_some() && totals != last_totals {

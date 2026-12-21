@@ -1,5 +1,5 @@
 use super::*;
-use crate::control::udp_endpoint::direct::Native;
+use crate::control::udp_endpoint::direct::{DirectUdpCounters, Native};
 
 impl DirectUdpFlow {
     pub(in crate::control::udp_endpoint) fn flow_rx_cap(buffers: usize) -> usize {
@@ -55,8 +55,18 @@ impl DirectUdpFlow {
         self.context.outbound_tracker.add_bytes(bytes, 0);
     }
 
-    pub(in crate::control::udp_endpoint) fn settle_closing(&mut self, n: &mut Native, t: &Turn) {
-        if let Some((offered, Ok(sent))) = n.collect(&self.socket, &mut self.tx) {
+    pub(in crate::control::udp_endpoint) fn settle_closing(
+        &mut self,
+        n: &mut Native,
+        t: &Turn,
+        counts: &mut DirectUdpCounters,
+    ) {
+        if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
+            let Ok(sent) = result else {
+                self.report_physical_send(&result.unwrap_err());
+                return;
+            };
+            counts.submitted(sent, sent > 1);
             if n.entry(&self.socket).finished {
                 self.record_late_send(sent);
             } else {
@@ -65,9 +75,14 @@ impl DirectUdpFlow {
         }
     }
 
-    pub(super) fn ring_before(&mut self, n: &mut Native, t: &Turn) -> io::Result<Option<bool>> {
+    pub(super) fn ring_before(
+        &mut self,
+        n: &mut Native,
+        t: &Turn,
+        counts: &mut DirectUdpCounters,
+    ) -> io::Result<Option<bool>> {
         if n.entry(&self.socket).finished {
-            self.settle_closing(n, t);
+            self.settle_closing(n, t, counts);
             return Ok(Some(false));
         }
         n.attach(&self.socket, self.rx.capacity())?;
@@ -80,8 +95,13 @@ impl DirectUdpFlow {
             n.entry(&self.socket).timed_out = false;
         }
         if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
+            if let Err(e) = &result {
+                self.report_physical_send(e);
+            }
             match result {
                 Ok(sent) => {
+                    // A rejected GSO prefix can complete as one plain datagram.
+                    counts.submitted(sent, sent > 1);
                     self.confirm(sent, offered, t);
                 }
                 Err(_) if stopped => (),

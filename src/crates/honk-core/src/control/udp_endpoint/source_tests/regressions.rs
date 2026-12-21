@@ -203,10 +203,11 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
     let (first_ack_tx, first_ack_rx) = oneshot::channel();
     let mut driver = Box::pin(super::super::run_endpoint_driver(
         UdpDriverContext {
+            bare_idle: None,
             endpoint: Arc::clone(&endpoint),
             queue_rx,
             reply_socket: Arc::clone(endpoint.source_reply_socket()),
-            foreign_replies: ForeignReplySockets::for_one_endpoint(),
+            pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
             client_addr,
             client_dst: target,
             alive_set: Arc::clone(&alive),

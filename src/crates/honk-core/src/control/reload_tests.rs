@@ -1569,8 +1569,8 @@ async fn test_cp_with_backend(backend: MockEbpfBackend, nfqueue: bool) -> Contro
 
 pub(in crate::control) fn source_update(content: &str) -> crate::configuration::SourceUpdate {
     let path = std::path::PathBuf::from("/private/config.dae");
-    crate::configuration::SourceUpdate {
-        sources: vec![honk_config::parser::SourceSnapshot {
+    crate::configuration::SourceUpdate::new(
+        vec![honk_config::parser::SourceSnapshot {
             source: honk_config::diagnostic::DiagnosticSources::new(Some(path.clone())).root(),
             path,
             content: Arc::from(content),
@@ -1578,9 +1578,9 @@ pub(in crate::control) fn source_update(content: &str) -> crate::configuration::
             contains_api_secret: false,
             loaded_at: std::time::SystemTime::now(),
         }],
-        dependencies: Vec::new(),
-        geo_sources: None,
-    }
+        Vec::new(),
+        None,
+    )
 }
 
 #[tokio::test]
@@ -5417,6 +5417,27 @@ async fn subscription_refresh_stale_id_reports_one_safe_rejection() {
     assert_eq!(cp.published().load().config.as_ref(), &current);
     assert_eq!(log.matches("noncanonical-node-id").count(), 1, "{log}");
     assert!(!log.contains("192.0.2.11"), "{log}");
+}
+
+#[tokio::test]
+async fn reload_tls_preflight_rejection_names_node_and_input() {
+    let mut current = Config::default();
+    current.global.nfqueue_enable = false;
+    let cp = control_plane(current.clone());
+    let mut node =
+        honk_config::node::Node::from_share_link("trojan://pw@192.0.2.20:443#edge").unwrap();
+    node.tls_mut().unwrap().ech_config_path = Some("/missing/PRIVATE.ech".into());
+    node.id = node.derive_id();
+    let mut candidate = current.clone();
+    candidate.nodes.push(node);
+    let log =
+        capture_runtime_admission(cp.reload_runtime_config(candidate, Default::default())).await;
+    assert_eq!(cp.published().load().config.as_ref(), &current);
+    assert!(
+        log.contains("node 'edge' failed TLS preflight: TLS ECH configuration rejected"),
+        "{log}"
+    );
+    assert!(!log.contains("PRIVATE"), "{log}");
 }
 
 #[tokio::test]

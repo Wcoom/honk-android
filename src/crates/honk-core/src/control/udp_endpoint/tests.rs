@@ -9,6 +9,9 @@ mod reclamation;
 mod scopes;
 mod score;
 
+#[cfg(target_os = "linux")]
+pub(super) mod burst;
+
 #[derive(Debug)]
 pub(super) struct BoundReplies(
     pub(super) std::collections::HashMap<(ScopeId, SocketAddr), std::net::UdpSocket>,
@@ -293,10 +296,11 @@ async fn run_endpoint_driver(
     let outbound_tracker = stats.outbound_tracker(&outbound_name, crate::stats::OutboundKind::Node);
     super::run_endpoint_driver(
         UdpDriverContext {
+            bare_idle: None,
             endpoint,
             queue_rx,
             reply_socket: Arc::new(ReplySocket::untracked(ScopeId::HOST, reply_socket)),
-            foreign_replies: ForeignReplySockets::for_one_endpoint(),
+            pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
             client_addr,
             client_dst,
             alive_set,
@@ -1809,7 +1813,7 @@ fn ready_payload_keeps_the_exact_root_charge_until_the_last_bytes_clone() {
     let budget = honk_netstack::MemoryBudget::new(32 << 20);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(BoundReplies(Default::default())),
             budget.clone(),
         )
@@ -2507,10 +2511,11 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
             Duration::from_secs(2),
             super::run_endpoint_driver(
                 UdpDriverContext {
+                    bare_idle: None,
                     endpoint: Arc::clone(&endpoint),
                     queue_rx: lease.take_queue_receiver().unwrap(),
                     reply_socket: ReplySocket::loopback(ScopeId::HOST).await,
-                    foreign_replies: ForeignReplySockets::for_one_endpoint(),
+                    pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
                     client_addr: client,
                     client_dst: relay,
                     alive_set: Arc::clone(&alive),

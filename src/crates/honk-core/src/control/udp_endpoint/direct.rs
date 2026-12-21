@@ -46,9 +46,11 @@ impl Buffers {
         budget: &Arc<MemoryBudget>,
         cap: Option<&Arc<MemoryBudget>>,
         slots: usize,
+        bare: bool,
     ) -> Option<BatchGrant> {
         let waiters = slots.checked_mul(size_of::<Waker>())?;
-        [BUFFERS, 4, 1].into_iter().find_map(|count| {
+        let tiers: &[usize] = if bare { &[4, 1] } else { &[BUFFERS, 8, 4, 1] };
+        tiers.iter().copied().find_map(|count| {
             BatchGrant::reserve(
                 |n| reserve_with_cap(budget, cap, n),
                 count,
@@ -101,8 +103,7 @@ pub(crate) struct Queue {
     _memory: MemoryCharge,
 }
 
-/// Owned by the device driver, not by individual sockets. Counts submissions,
-/// not asynchronous completions or successful deliveries.
+/// Driver totals count prefixes accepted by the socket, not pending SQEs or remote deliveries.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirectUdpCounters {
     pub send_batches: u64,
@@ -237,14 +238,18 @@ impl Queue {
         pool: &UdpEndpointPool,
         _terminal: Option<&observation::SharedTerminal>,
     ) -> Result<Arc<Socket>, DirectUdpCandidate> {
+        #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+        if crate::control::packet_endpoint::tests::udp::unreachable::reject_registration(&candidate)
+        {
+            return Err(candidate);
+        }
         let Some(fence) = self.fence.try_join_lease() else {
             return Err(candidate);
         };
         let Some(memory) = reserve_with_cap(
             &self.budget,
             pool.live_cap.as_ref(),
-            DirectUdpFlow::memory_bytes()
-                + (usize::from(self.rx_buffers) - BUFFERS) * size_of::<Buffer>()
+            DirectUdpFlow::memory_bytes(usize::from(self.rx_buffers))
                 + size_of::<Socket>()
                 + size_of::<Signal>()
                 + if self.backend == BackendKind::Epoll {
@@ -268,9 +273,12 @@ impl Queue {
             return Err(candidate);
         };
         let buffer_credit = if self.backend == BackendKind::Epoll && table.buffer_credit.is_none() {
-            let Some(grant) =
-                Buffers::reserve(&self.budget, pool.live_cap.as_ref(), table.slots.len())
-            else {
+            let Some(grant) = Buffers::reserve(
+                &self.budget,
+                pool.live_cap.as_ref(),
+                table.slots.len(),
+                pool.bare_idle.is_some(),
+            ) else {
                 return Err(candidate);
             };
             Some(grant)
@@ -318,6 +326,7 @@ impl Queue {
             return Err(candidate);
         }
         drop(drivers);
+        pool.foreign_replies.janitor_work.notify_one();
         if let Some(grant) = buffer_credit {
             let (free, credit) = grant.allocate();
             table.buffer_credit = Some(credit);
@@ -357,6 +366,14 @@ impl Socket {
         payloads: &[&[u8]],
         gso: &mut bool,
     ) -> io::Result<(usize, bool)> {
+        #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+        if let Some(error) = crate::control::packet_endpoint::tests::udp::unreachable::send_error(
+            self.target(),
+            "queue_direct",
+            payloads,
+        ) {
+            return Err(error);
+        }
         self.watch.queue.backend.send_reported(
             self.candidate.socket(),
             &self.destination,

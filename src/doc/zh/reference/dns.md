@@ -76,7 +76,7 @@ dns {
 
 续行从下一行带空格的 `->` 开始；允许只有注释的行，空行会中断链。设置块字段有 `upstream`、`timeout`、`ecs`、`cache`、`project`、`prefer`、`ttl`、`drop_qtype`、`reject`、`reply` 和 `response`。`upstream` 必须指定解析器或上游名称、`asis`、`hosts`，或它们组成的 `fallback`/`parallel` 组合。`forward(name[, timeout: <duration>])` 在链中指定目标，并可附加超时。
 
-一条链必须正好有一个目标阶段，其他每种阶段最多一个；重复阶段会被拒绝。解析器引用不能成环，深度最多 8 层。组合包含 2 到 4 个分支；一条链的分支合计最多 4 个并发叶子。`parallel` 不能包含另一个 `parallel`。response 表最多嵌套 8 层。
+一条链必须正好有一个目标阶段，其他每种阶段最多一个；重复阶段会被拒绝。解析器引用不能成环。每条路径上的解析器引用、组合分支和 `response` 表共用 8 层深度上限。组合包含 2 到 4 个分支；一条链的分支合计最多 4 个并发叶子。`parallel` 不能包含另一个 `parallel`。
 
 ### 阶段
 
@@ -89,7 +89,7 @@ dns {
 | `reject` 或 `reject(nodata\|nxdomain\|refused)` | 可选 RCODE | 返回该 RCODE 的本地应答；裸 `reject` 是 `nodata`。 |
 | `reply(IP, ..., [ttl: <seconds>])` | 一个或多个字面 IP；可选正 TTL，默认 `60` | 返回合成的 NOERROR 应答，带上匹配的 A/AAAA 记录；其他 QTYPE 得到 NODATA。`reply` 默认不发布路由事实；设置 `project(on)` 后，只有符合条件且非回环、非未指定的字面地址才发布。 |
 | `fallback(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 条用 `->` 连接的阶段链 | 按顺序启动分支。前一个分支失败或返回不可用应答时启动下一个分支；设置 `wait` 时，等待到期也会启动下一个分支；任何分支返回 `Closed` 或 `BudgetExceeded`，或第一分支出现拒绝、过载或终止型上游错误，都会结束整组；`primary_timeout` 限制第一个分支。 |
-| `parallel(branch, ... [, accept: <conditions>])` | 2 到 4 条用 `->` 连接的阶段链 | 符合推测执行资格的分支同时启动；不符合资格的分支会等待，直到取得主分支资格。 |
+| `parallel(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 条用 `->` 连接的阶段链 | 符合推测执行资格的分支同时启动；不符合资格的分支会等待，直到取得主分支资格。`primary_timeout` 限制第一个分支的执行时间。可以设置 `wait`，但它只在 `fallback` 中错开分支启动时间。 |
 | `accept` | | 仅用于 response 表：保留当前应答。 |
 | `cache(off\|false)` | | 该路径绕过缓存读写；普通阶段链可直接使用，`fallback` 或 `parallel` 内则要放在整个组合上，不能放在分支内。 |
 | `drop_qtype(type, ...)` | QTYPE 名称或数字码 | 在交换前对匹配的 QTYPE 返回 NODATA，不缓存也不生成路由投影。 |
@@ -334,6 +334,8 @@ upstream {
 ## DNS 路由
 
 旧版 Tier 0/1 表位于 `routing.request` 和 `routing.response`。Tier 2 用直接写在 `routing` 下的平铺规则替换它们；其谓词和阶段见[解析器管线](#解析器管线)。第一条匹配的规则生效。同一个条件里的参数按 OR 组合；用 `&&` 连起来的条件按 AND 组合。条件前加 `!` 表示取反。
+
+要按路由规则拒绝 AAAA，可在 `dns.routing.request` 中使用 `qtype(aaaa) -> reject`。嵌入方也可以为单次隧道设置 `TunnelConfig.disable_ipv6: true`：客户端的 AAAA 查询会收到不缓存的 NOERROR/NODATA，即使 hosts 中有地址。传入 `false` 保留正常双栈 DNS。这不会关闭 IPv6 套接字、改变 IPv6 字面地址连接，也不筛除 SVCB（64）或 HTTPS（65）记录。节点域名和原生 API 诊断仍按配置解析。
 
 在 `request` 和 `response` 规则里，matcher 参数内的单引号或双引号可以保护 `,`、`)`、`&&`、`->`、`#` 和 `//`。只有引号外、词法单元开头的 `#` 才开始注释，前面的空格或制表符可以留。紧贴前文的 `#` 仍是数据。`//` 不是注释：行尾写斜杠注释会让规则无效，产生 `legacy-slash-comment` warning，整条规则被省略；应改用 `#`。`qtype('a,aaaa')` 仍然选中两种类型，并产生 `legacy-quoted-list` warning；建议裸写，或者逐项加引号。
 

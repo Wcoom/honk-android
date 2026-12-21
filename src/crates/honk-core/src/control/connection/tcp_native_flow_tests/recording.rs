@@ -332,6 +332,13 @@ async fn native_tcp_lost_leaf_capture_does_not_invent_physical_routing_provenanc
 #[tokio::test]
 async fn native_tcp_proxy_hostname_resolution_is_not_business_target_resolution()
 -> anyhow::Result<()> {
+    // 其他重载测试会安装进程级主备 DNS；此用例要验证没有上游时的 hosts 归属。
+    if crate::test_support::run_exact_in_child(
+        "HONK_PROXY_HOSTS_CHILD",
+        "control::connection::tcp::tcp_native_flow_tests::recording::native_tcp_proxy_hostname_resolution_is_not_business_target_resolution",
+    ) {
+        return Ok(());
+    }
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut fixture = Fixture::with_config("peer", "ip", true, |config| {
             let peer = config
@@ -754,7 +761,7 @@ async fn native_tcp_overall_deadline_retains_cancelled_started_attempt() -> anyh
             assert_eq!(greeting, [5, 1, 0]);
             Ok::<_, anyhow::Error>(peer)
         });
-        assert!(result?.is_none());
+        assert!(result?.0.is_none());
         let mut peer = peer?;
         assert_eq!(peer.read(&mut [0]).await?, 0);
         let flow = fixture.flow("observed").await?;
@@ -850,7 +857,7 @@ async fn a_routed_flow_reports_the_captured_leaf() -> anyhow::Result<()> {
                 &observation,
             )
             .await;
-        assert!(result?.is_none(), "a route over an absent exit fails");
+        assert!(result?.0.is_none(), "a route over an absent exit fails");
         let flow = fixture.flow("observed").await?;
         let attempts = leaf_attempts(&flow);
         assert_eq!(attempts.len(), 2);

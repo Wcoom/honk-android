@@ -26,6 +26,11 @@ impl Stack {
         let offset = flow::ts_offset(&self.cfg.secret, local_ip, remote.ip());
         let stamp =
             offset.wrapping_add(now.saturating_duration_since(self.epoch).as_millis() as u32);
+        let evict_fallback = if !self.table.can_insert(None) {
+            self.table.oldest_evictable_timewait()
+        } else {
+            None
+        };
         let mut choice = None;
         for _ in 0..32768 {
             let tuple = FourTuple {
@@ -47,12 +52,15 @@ impl Stack {
                 } else if self.table.can_insert(None) {
                     choice = Some((tuple, iss, None));
                     break;
+                } else if evict_fallback.is_some() && self.table.can_insert(evict_fallback) {
+                    choice = Some((tuple, iss, evict_fallback));
+                    break;
                 }
             }
             port = flow::next_port(port);
         }
         let (tuple, iss, replacing) = choice.ok_or_else(|| {
-            if self.table.can_insert(None) {
+            if self.table.can_insert(evict_fallback) {
                 ConnectError::AddrInUse
             } else {
                 ConnectError::FlowLimit
@@ -75,6 +83,77 @@ impl Stack {
 
     pub fn tcp_write(&mut self, id: FlowId, data: &[u8]) -> Result<usize, StreamError> {
         self.tcp_write_with(id, |t, pool| t.write(pool, data), |&n| n != 0)
+    }
+
+    /// Allocation size for [`Self::tcp_write_chunk`].
+    pub fn tcp_chunk_size(&self) -> usize {
+        self.pool.chunk()
+    }
+
+    /// Fund a reusable transmit snapshot for an accounted transparent device.
+    /// Pinning storage is opt-in: other drivers keep their original pool.
+    pub fn tcp_output_pins(&mut self, max_len: usize) -> Option<Box<crate::TcpPayload>> {
+        if !self.transparent() {
+            return None;
+        }
+        self.overhead.as_ref()?;
+        crate::TcpPayload::new(self.cfg.shared_budget.as_ref()?, self.pool.chunk(), max_len)
+            .map(Box::new)
+    }
+
+    /// Pin a TCP data range from the just-accepted iovec on this stack,
+    /// before the next ingress or application call. Release before bank reuse.
+    /// Returns false for a stale transmitter or an invalid range or bank.
+    #[must_use]
+    pub fn pin_tcp_payload(
+        &mut self,
+        id: FlowId,
+        seq: u32,
+        len: usize,
+        out: &mut crate::TcpPayload,
+    ) -> bool {
+        self.release_tcp_payload(out);
+        let Some(Flow::Tcp(t)) = self.table.transmitter(id) else {
+            return false;
+        };
+        if !t.tx.pin(seq.wrapping_sub(t.snd_una) as usize, len, out) {
+            return false;
+        }
+        out.owner = Some(id);
+        true
+    }
+
+    /// Return only the still-live, unchanged range. ACK, retirement or a
+    /// slot's next generation can already have taken its place.
+    pub fn release_tcp_payload(&mut self, out: &mut crate::TcpPayload) {
+        if let Some(id) = out.owner.take()
+            && let Some(Flow::Tcp(t)) = self.table.transmitter(id)
+        {
+            t.tx.unpin(out);
+        }
+        out.len = 0;
+    }
+
+    /// Write a prefix, exchanging the caller's allocation with a funded ring
+    /// chunk where possible. Only a complete write may replace the box; its
+    /// returned contents are unspecified. A short write preserves the suffix.
+    /// The second result bounds the next read up to a chunk boundary.
+    pub fn tcp_write_chunk(
+        &mut self,
+        id: FlowId,
+        bytes: &mut Box<[u8]>,
+        len: usize,
+    ) -> Result<(usize, usize), StreamError> {
+        assert!(len <= bytes.len());
+        self.tcp_write_with(
+            id,
+            |t, pool| {
+                let n = t.write_chunk(pool, bytes, len)?;
+                let tail = t.tx.tail_room(pool);
+                Ok((n, if tail == 0 { pool.chunk() } else { tail }))
+            },
+            |&(n, _)| n != 0,
+        )
     }
 
     /// Lends up to 17 send-ring slices with at most `limit` bytes of spare capacity.
@@ -129,7 +208,7 @@ impl Stack {
         let Some(Flow::Tcp(t)) = self.table.get_mut(id) else {
             return Err(StreamError::Stale);
         };
-        let result = write(t, &mut self.pool);
+        let result = write(t, self.pool.at(self.now));
         if matches!(result, Err(StreamError::WouldBlock)) {
             self.sync_without_tx(id.idx, self.now);
         }
@@ -144,7 +223,7 @@ impl Stack {
         let Some(Flow::Tcp(t)) = self.table.get_mut(id) else {
             return Err(StreamError::Stale);
         };
-        let result = t.read(&mut self.pool, out, self.now);
+        let result = t.read(self.pool.at(self.now), out, self.now);
         let ack_due = t.ack_due != 0;
         self.sync_tcp_read(id, ack_due);
         result
@@ -181,7 +260,7 @@ impl Stack {
             return Err(TcpConsumeError::OutOfRange);
         }
         if n != 0 {
-            t.consume_rx(&mut self.pool, n, self.now);
+            t.consume_rx(self.pool.at(self.now), n, self.now);
             let ack_due = t.ack_due != 0;
             self.sync_tcp_read(id, ack_due);
         }
@@ -210,7 +289,7 @@ impl Stack {
     /// Releases the handle immediately. Unread data aborts with RST, as on Linux.
     pub fn tcp_close(&mut self, id: FlowId) {
         if let Some(Flow::Tcp(t)) = self.table.get_mut(id) {
-            t.close(self.now);
+            t.close(self.now, self.cfg.fin_wait2_timeout);
             self.tx_wakeup = true;
             self.sync(id.idx, self.now);
         }
@@ -310,17 +389,20 @@ impl Stack {
         let retired = remove || compact.is_some();
         if remove {
             if let Some(Flow::Tcp(mut t)) = self.table.remove(index) {
-                t.release(&mut self.pool);
+                t.release(self.pool.at(now));
                 self.pool.release_floor();
             }
         } else if let Some(tw) = compact {
             if let Some(Flow::Tcp(t)) = self.table.slots[index as usize].flow.as_mut() {
-                t.release(&mut self.pool);
+                t.release(self.pool.at(now));
                 self.pool.release_floor();
             }
             self.table.compact(index, tw);
         }
         if retired {
+            if self.table.tcp_active == 0 {
+                self.pool.trim_idle();
+            }
             self.purge_stale();
         }
         self.timers.mark(&mut self.table, index);

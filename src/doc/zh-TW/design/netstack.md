@@ -1,8 +1,10 @@
 # 使用者空間網路堆疊
 
-`embedded` 建置支援呼叫端移交的單佇列裸 IP TUN。呼叫端提供擷取預算，單個堆疊取得其中一半。Linux 常駐程式為所有 XDP/TUN scope 推導一份根擷取預算；有效記憶體未知時回退 `CAPTURE_MEMORY`（384 MiB），大主機會放大至最高 4 GiB。單佇列 TUN 與嵌入式裸 TUN 使用 `capture_scope_with_output`，XDP 使用 `capture_realm_for_workers`。准入 `R` 個 realm 時，每個 realm 的 Stack 共用 `root_limit / 2 / R` 額度，一個 realm 有多個 worker 時再按 worker 分攤；總槽位隨根預算縮放：不超過 `384 MiB` 時每 `96 KiB` 增加 1，超過後每 `256 KiB` 增加 1，至多 `16,384`；每個 realm 的槽位上限為 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 上限為 `max(total / 16, slots / 4)`，至多 `1,024`。獨立 TUN 的輸出容量為 `65,535` 位元組，嵌入式裸 TUN 使用 `mtu.max(1280)`。裸封包不含 virtio 標頭，一律驗證檢查碼，不啟用分段卸載。必須關閉 NFQUEUE，不支援介面擷取、流量標記、Host 身分及程序或 MAC 規則。此設定不會建立 VPN 服務。
+`embedded` 建置支援呼叫端移交的單佇列裸 IP TUN。呼叫端提供擷取預算（透過 `PacketScope::bare_tun` 適配 24–32 MiB 預算檔位），單個堆疊取得其中一半並啟用 15 秒 `FIN_WAIT_2` 孤兒逾時；所有計帳堆疊（`Stack::new_accounted`，涵蓋 XDP、獨立 TUN 與裸 TUN）在槽位壓力下均會按 O(1) 淘汰最舊的未耗盡 `TIME_WAIT` 墓碑。Linux 常駐程式為所有 XDP/TUN scope 推導一份根擷取預算；有效記憶體未知時回退 `CAPTURE_MEMORY`（384 MiB），大主機會放大至最高 4 GiB。單佇列 TUN 使用 `capture_scope_with_output`，嵌入式裸 TUN 使用 `PacketScope::bare_tun`（`max_slots = live * 7 / 2`，`mtu > 4096` 時 `bulk_frames = 16` 否則 `64`，`fin_wait2_timeout = 15 s`），XDP 使用 `capture_realm_for_workers`。准入 `R` 個 realm 時，每個 realm 的 Stack 共用 `root_limit / 2 / R` 額度，一個 realm 有多個 worker 時再按 worker 分攤；總槽位隨根預算縮放：不超過 `384 MiB` 時每 `96 KiB` 增加 1，超過後每 `256 KiB` 增加 1，至多 `16,384`；每個 realm 的槽位上限為 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 上限為 `max(total / 16, slots / 4)`，至多 `1,024`。`ScopeFrameLayout` 將控制訊框上限固定為 `MAX_CONTROL_FRAME = 1500` 位元組，獨立單佇列 TUN 預留 32 個控制訊框與 128 個 `65,535` 位元組 bulk 訊框（共 `8,436,480` 位元組）；嵌入式裸 TUN 使用 `mtu.max(1280)`。裸封包不含 virtio 標頭，一律驗證檢查碼，不啟用分段卸載。發往已設定虛擬 TUN DNS IP 的 `AppDirect` UDP/53 與 TCP/53 查詢會直接轉發至實體備援 DNS（非 53 埠流量於本機拒絕）。必須關閉 NFQUEUE，不支援介面擷取、流量標記、Host 身分及程序或 MAC 規則。此設定不會建立 VPN 服務。
 
 嵌入式啟動會忽略常駐程式監聽器的密碼和 UI 設定。裸 TUN 讀取執行緒意外結束時，引擎會回報 `failed` 並撤銷通訊端保護。停止通道仍會等待該執行緒結束並回傳錯誤。
+
+Endpoint 最多快取 256 個 TCP 區塊，全部歸還後最多保留 1 個。透明模式最多快取 1 MiB（256 × 4 KiB 或 64 × 16 KiB）。最後一條 TCP 連線結束或連續 100 ms 沒有使用中的區塊時，最多保留 1 個。`poll_timeout` 和 `handle_timeout` 負責計時。擴充描述符儲存空間時可提早釋放快取，以免超過 `memory_limit`。
 
 同一批封包共用一個接收時間戳記。`Stack` 提供以下接收介面。
 
@@ -26,7 +28,7 @@ AF_XDP TX 在同步批次結束、讀取佇列或歸屬、顯式喚醒及處理 
 
 單成員且每個執行緒各有一個佇列時，1–4 個擁有者可各自驅動 Direct reactor。符合條件的非本機 i40e PF 中繼則必須先備妥整組 RelayOwner，才會發布繫結。
 
-只有單一實體成員且實體 MTU 加上 22 位元組不超過 4096 的 realm，啟動時從 `/sys/class/net/<name>/speed` 讀到的連線速率至少為 2500 Mbps 時，每個擁有者才能超過 256 個 bulk 訊框。回報 10000 Mbps 的 `veth` 也符合條件。檔案不存在、讀取失敗、格式無效、數值非正或 Linux 回傳 `SPEED_UNKNOWN`（`4294967295`）都視為速率未知。速率變動不影響擷取複查。上限 448 為連接埠的 480 個 bulk 訊框留出一個 TX 批次（32 個訊框）。多成員維持 256 個、巨型訊框維持 128 個的基礎額度，TUN 不變。
+realm 只有一個實體成員、獨佔該裝置、實體 MTU 加上 22 位元組不超過 4096，且啟動時從 `/sys/class/net/<name>/speed` 讀到的連線速率至少為 2500 Mbps 時，每個擁有者才能超過 256 個 bulk 訊框。無標籤 realm 和 VLAN realm 共用一個連接埠時，各自的上限仍為 256。獨佔且回報 10000 Mbps 的 `veth` 也符合條件。此門檻依據 10 GbE 實測結果設定，未在 2.5 GbE 或 5 GbE 上逐級測試。檔案不存在、讀取失敗、格式無效、數值非正或 Linux 回傳 `SPEED_UNKNOWN`（`4294967295`）都視為速率未知。速率變動不影響擷取複查。上限 448 為連接埠的 480 個 bulk 訊框留出一個 TX 批次（32 個訊框）。多成員維持 256 個、巨型訊框維持 128 個的基礎額度，TUN 不變。
 
 honk 先繫結連接埠再嘗試擴充視窗，不會因此降低 RX 級距。單一擁有者起初有 32 個控制訊框和 256 個 bulk 訊框。兩個擁有者每人從 16/128 開始，三或四個則每人從 8/64 開始。每個要求直接產生 UDP 輸出的本機執行緒都必須已持有自己的 Direct UDP 後端（`io_uring` 或 epoll）。三或四個共用擁有者不擴充視窗。
 
@@ -50,7 +52,7 @@ honk 先繫結連接埠再嘗試擴充視窗，不會因此降低 RX 級距。�
 
 即使 TCP/DNS 入口槽已滿，已就緒且非 53 埠的 UDP 流量仍可使用自己的佇列；新流量與 53 埠資料包仍須取得入口槽。關閉時先停止後續入列，再排空端點池。
 
-Packet UDP 池最多接納 1,024 個端點，同時受設定的資源上限與記憶體限制。靜態預算取擷取上限的十六分之一與剩餘預算的四分之一中的較小值，涵蓋雜湊表擴充峰值與工作登錄表；連一個槽位都無法支付則啟動失敗。池內作用中的端點、工作與接收緩衝區另受擷取上限四分之一的總額限制（384 MiB 對應 96 MiB），未用額度不預扣。排隊承載資料（8 MiB）與封包入口各有獨立上限；TCP 上限不是與滿額 UDP 並存的保證。
+Packet UDP 池最多接納 1,024 個端點，同時受設定的資源上限與記憶體限制。靜態預算取擷取上限的十六分之一與剩餘預算的四分之一中的較小值，涵蓋雜湊表擴充峰值（`map_shards(<=256) = 2`，其餘為 `8`）與工作登錄表；連一個槽位都無法支付則啟動失敗。池內作用中的端點、工作與接收緩衝區另受擷取上限四分之一的總額限制（384 MiB 對應 96 MiB）；裸模式下 `ReceiveSlots` 在連續 2 次滿載積壓讀取後最多擴至 4 槽，閒置 10 秒後縮回 1 槽。未用額度不預扣。排隊承載資料（8 MiB）與封包入口各有獨立上限；TCP 上限不是與滿額 UDP 並存的保證。
 
 函式庫的 `AcceptOpts::default()` 不啟用保活。守護程式接受透明 XDP/TUN 連線時與 Linux TPROXY 相同：用戶端靜默 3600 秒後，每隔 15 秒探測一次，共 4 次。若均無回應且計時器準時執行，連線在第 3660 秒逾時；這不是出站錯誤。
 
@@ -70,7 +72,11 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 ## 獨立 TUN 多佇列
 
+獨立 TUN 的工作執行緒預設使用 4 KiB 的 `tcp_chunk`。只有在 IPv4 和 IPv6 都啟用 TSO、擷取預算至少為 384 MiB，且該執行緒的 TCP 池按設定的流數平均每條流至少分得 96 KiB 時，才改用 16 KiB。
+
 `host_facts: false` 支援 1 到 8 個佇列。單佇列 TUN 預留 128 個 bulk 訊框；2–8 個佇列時，每個佇列預留 64 個（總計 `64 * queues`）。多佇列使用 `capture_tun_realm` 建立一個非實體 realm，每個佇列各由一個 `PacketDriver` 驅動自己的 Stack。半開 TCP、待處理 UDP 與 ICMP 限額在 realm 內共享。每個佇列的 RX 緩衝區和 FIFO 均在啟動時向共用的擷取預算預留空間。FIFO 按最大 IP 封包與中繼資料大小計費。
+
+`tcp_write_chunk` 只有在傳送環尾端對齊、緩衝區大小相符且全部寫入時才能交換緩衝區。部分寫入會保留未寫入的尾端。應用程式可同時讀寫時，裝置接手封包即提交通訊協定狀態，不等候 `writev`。驅動程式用已預留額度的快照固定 TCP 承載資料，收到 ACK、新增資料或關閉串流都不會變更待寫記錄。同步借用則在完整寫入後才提交。
 
 未啟用 HostFacts 時，TUN 可從共用擷取預算為每個佇列配置一個 Direct TCP reactor，容量等於該佇列設定的 TCP 槽位數。嗅探緩衝區為空且不必回報路由流量時，內建 Direct 和上述單跳 SOCKS5 都可交由佇列處理。註冊遭拒時，共用中繼沿用同一個通訊端，不再傳送 CONNECT。當預算無法涵蓋所有佇列時，整個裝置使用共用中繼。啟用 HostFacts 時，兩個 scope 都使用共用中繼。
 

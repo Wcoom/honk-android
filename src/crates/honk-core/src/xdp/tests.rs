@@ -173,15 +173,16 @@ fn scope_bulk_ladder_requires_one_fast_single_frame_member() {
         (Some(10000), 448),
     ] {
         info.speed_mbps = speed;
-        assert_eq!(config::scope_bulk_target(&info, 1), expected);
-        assert_eq!(config::scope_bulk_target(&info, 2), 256);
+        assert_eq!(config::scope_bulk_target(&info, 1, 1), expected);
+        assert_eq!(config::scope_bulk_target(&info, 2, 1), 256);
+        assert_eq!(config::scope_bulk_target(&info, 1, 2), 256);
     }
     // A 10 Gbps veth uses shared custody, not the local relay profile.
     info.physical_member = false;
-    assert_eq!(config::scope_bulk_target(&info, 1), 448);
+    assert_eq!(config::scope_bulk_target(&info, 1, 1), 448);
     for mtu in [4075, 9000, u32::MAX] {
         info.mtu = mtu;
-        assert_eq!(config::scope_bulk_target(&info, 1), 128);
+        assert_eq!(config::scope_bulk_target(&info, 1, 1), 128);
     }
 }
 
@@ -923,6 +924,35 @@ fn standby_failure_preserves_link_evidence() {
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn gateway_zone_revalidation_failure_preserves_context_and_notrack() {
+    let budget = MemoryBudget::new(8 << 20);
+    let diagnostics = Diagnostics::new(&budget, 1, 0, std::iter::empty()).unwrap();
+    coordinator::gateway_zone_revalidation(Ok(()), false, &diagnostics).unwrap();
+    assert!(!diagnostics.notrack_observed());
+    let message = "nonzero or unproven nft CT zone";
+    let failure = io::Error::new(io::ErrorKind::InvalidData, message);
+    let error = coordinator::gateway_zone_revalidation(Err(failure), true, &diagnostics)
+        .expect_err("zone failure must propagate");
+    let mut lost = false;
+    let mut abandon = false;
+    let error = MaintenanceError::from(error).apply(&mut lost, || abandon = true);
+    assert!(
+        !lost && !abandon,
+        "zone failure must remain Fatal rather than TopologyLost"
+    );
+    assert_eq!(
+        error.downcast_ref::<&str>().copied(),
+        Some(coordinator::GATEWAY_ZONE_REVALIDATION)
+    );
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().to_string(),
+        message
+    );
+    let status = serde_json::json!(crate::stats::read::XdpWire(diagnostics, false));
+    assert_eq!(status["notrack_observed"], true);
 }
 
 #[test]

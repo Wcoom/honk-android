@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::ops::{BitOr, BitOrAssign, Range};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::accept::Refuse;
 use crate::flow::{self, Flow, FourTuple, Ports, Table, TimeWait};
@@ -60,6 +60,8 @@ pub struct Config {
     /// (two chunks plus the descriptor floor, about 9 KiB) stays small; the floor is accounting
     /// only, an idle flow holds no chunk.
     pub tcp_chunk: Option<usize>,
+    /// Orphan `FIN_WAIT_2` lifetime after the local application closes; defaults to 60 s.
+    pub fin_wait2_timeout: Duration,
 }
 
 impl Config {
@@ -77,6 +79,7 @@ impl Config {
             icmp_limits: IcmpLimits::default(),
             fragment_limits: FragmentLimits::default(),
             tcp_chunk: None,
+            fin_wait2_timeout: crate::tcp::TIME_WAIT,
             mode: Mode::Endpoint,
             half_open_max: 1024,
             half_open_per_source: 128,
@@ -414,6 +417,7 @@ impl Stack {
         let reserved = floor_cap as usize * floor;
         let pool = Pool::with_limits(cfg.memory_limit.saturating_sub(reserved), cfg.memory_limit)
             .with_chunk(cfg.chunk())
+            .with_cache(transparent, now)
             .with_budget(cfg.shared_budget.clone());
         let ports = Ports::new(&cfg.secret);
         Stack {
@@ -521,6 +525,7 @@ impl Stack {
         let floors = stack.floor_cap as usize * ring::floor(stack.cfg.chunk());
         stack.pool = Pool::with_limits(stack.cfg.memory_limit - floors, stack.cfg.memory_limit)
             .with_chunk(stack.cfg.chunk())
+            .with_cache(matches!(stack.cfg.mode, Mode::Transparent { .. }), now)
             .with_budget(stack.cfg.shared_budget.clone())
             .with_index_accounting();
         stack.overhead = Some(overhead);
@@ -545,6 +550,11 @@ impl Stack {
     /// Fixed conservative capacity reservation, not measured resident memory or RSS.
     pub fn overhead_reserved(&self) -> usize {
         self.overhead.as_ref().map_or(0, MemoryReservation::bytes) + self.table.source_reserved()
+    }
+
+    /// Whether a passive open can reach the capacity checks (not a capacity probe).
+    pub fn accepting(&self) -> bool {
+        self.accepting
     }
 
     /// Gates only new passive TCP admission; existing delivery and output remain active.
@@ -606,7 +616,11 @@ impl Stack {
                 )?
             })?
             .checked_add(crate::udp_t::UdpTx::overhead_bound(usize::from(mtu))?)?
-            .checked_add(Pool::overhead_bound(cfg.memory_limit, cfg.chunk())?)?
+            .checked_add(Pool::overhead_bound(
+                cfg.memory_limit,
+                cfg.chunk(),
+                transparent,
+            )?)?
             .checked_add(prefixes)
             .filter(|&bytes| bytes <= isize::MAX as usize)
     }
@@ -616,6 +630,7 @@ impl Stack {
             self.timers.next(),
             self.timers.pending(&self.table),
             self.reasm.poll_timeout(),
+            self.pool.idle_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -624,6 +639,9 @@ impl Stack {
 
     pub fn handle_timeout(&mut self, now: Instant) {
         self.now = now;
+        if self.pool.idle_deadline().is_some_and(|due| due <= now) {
+            self.pool.trim_idle();
+        }
         self.reasm.expire(now);
         // Flushed before every pop: a timer that fires can arm another one that is already due.
         loop {
@@ -636,6 +654,7 @@ impl Stack {
                 continue;
             }
             slot.scheduled = None;
+            let mut refreshed_tw = false;
             match slot.flow.as_mut() {
                 Some(Flow::Tcp(t)) => t.timer(now),
                 Some(Flow::TimeWait(t)) if t.expiry <= now && !t.ack_due => {
@@ -644,9 +663,13 @@ impl Stack {
                     continue;
                 }
                 Some(Flow::TimeWait(t)) if t.expiry <= now => {
-                    t.expiry = now + crate::tcp::TIME_WAIT;
+                    t.expiry = t.expiry.max(now + crate::tcp::TIME_WAIT);
+                    refreshed_tw = true;
                 }
                 _ => {}
+            }
+            if refreshed_tw {
+                self.table.touch_timewait(index);
             }
             self.sync(index, now);
         }

@@ -31,8 +31,6 @@ impl DirectUdpFlow {
         if let Some(n) = drive.native.as_deref_mut() {
             let count = parts.count();
             let (sent, bytes) = n.submit(&self.socket, &mut self.tx, count)?;
-            // One send SQE carries exactly one datagram or one GSO prefix.
-            drive.counts.submitted(sent, sent > 1);
             return Ok(Submission::Pending(sent, bytes));
         }
         let mut slices = [&[][..]; TURN];
@@ -42,7 +40,18 @@ impl DirectUdpFlow {
             count += 1;
         }
         debug_assert!(count > 0);
-        let (sent, segmented) = self.socket.send_batch(&slices[..count], &mut self.gso)?;
+        let result = self.socket.send_batch(&slices[..count], &mut self.gso);
+        if let Err(e) = &result {
+            self.report_physical_send(e);
+        }
+        // This is after GSO fallback and never runs for a ring completion.
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let Err(error) = &result
+            && !self.socket.stopped()
+        {
+            self.context.endpoint.refuse_unsubmitted(&self.tx[0], error);
+        }
+        let (sent, segmented) = result?;
         drive.counts.submitted(sent, segmented);
         Ok(Submission::Complete(sent, count))
     }
@@ -74,7 +83,7 @@ impl DirectUdpFlow {
             for cell in self.rx.iter_mut().skip(start) {
                 Self::check_peer(&self.context, cell)?;
             }
-            if count != 0 {
+            if count != 0 && self.context.bare_idle.is_none() {
                 self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
             }
             return Ok(());
@@ -113,7 +122,7 @@ impl DirectUdpFlow {
         for buffer in buffers.free.drain(at..at + n) {
             self.rx.push_back(buffer);
         }
-        if n != 0 {
+        if n != 0 && self.context.bare_idle.is_none() {
             self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
         }
         Ok(())

@@ -63,6 +63,35 @@ pub(crate) mod xdp;
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) static AUTONOMOUS_TURNS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    pub(crate) fn autonomous_turn() {
+        AUTONOMOUS_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn counting_waker() -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::task::Waker,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct CountingWaker(Arc<AtomicUsize>);
+        impl std::task::Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let waker = std::task::Waker::from(Arc::new(CountingWaker(Arc::clone(&count))));
+        (count, waker)
+    }
+
     pub(crate) const VALID_ECH_CONFIG_B64: &str =
         "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==";
     #[global_allocator]
@@ -548,30 +577,6 @@ fn instance_lock_path() -> std::string::String {
 
 /// [honk-android] 自动设置 SSL_CERT_DIR 指向 Android 系统 CA 目录，
 /// 且避免把目录设进 SSL_CERT_FILE 触发 rustls "Is a directory" 警告。
-/// Drop individual leaf nodes whose fail-closed TLS preflight fails (e.g.,
-/// malformed `pinSHA256` or invalid ECH config) with a named warning so one
-/// bad node never prevents valid siblings from publishing (#617).
-pub(crate) fn drop_invalid_tls_nodes(config: &mut Config) -> usize {
-    let before = config.nodes.len();
-    config.nodes.retain(|node| {
-        if node.chain_hops().is_some() || !node.uses_tls() {
-            return true;
-        }
-        match honk_outbound::tls::validate_connector_config(node) {
-            Ok(()) => true,
-            Err(error) => {
-                warn!(
-                    node = %node.name,
-                    error = %format_args!("{error:#}"),
-                    "Dropping node with invalid TLS configuration"
-                );
-                false
-            }
-        }
-    });
-    before - config.nodes.len()
-}
-
 fn ensure_android_ca_certs_env() {
     if let Some(file) = std::env::var_os("SSL_CERT_FILE")
         && std::path::Path::new(&file).is_dir()
@@ -1129,7 +1134,12 @@ async fn build_policy_plane(
     let dns_geo = routing::GeoRequirements::for_dns(&config.dns);
     let geo_sources = routing::GeoSourceSet::load(&traffic_geo.union(&dns_geo));
     let mut shared = routing::SharedMatchers::default();
-    let router = routing::Router::from_config_sharing(&config.routing, &geo_sources, &mut shared)?;
+    let router = routing::Router::from_config_sharing(
+        &config.routing,
+        &geo_sources,
+        &mut shared,
+        DatapathProfile::for_capture(host.embedded()),
+    )?;
     info!("Router ready with {} compiled routes", router.route_count());
     if report_pname {
         ebpf::record_pname_routing(&router, ebpf_backend.as_ref(), &degradations);
@@ -1396,7 +1406,7 @@ fn maybe_upgrade_android_store(cli: &mut Cli) {
         cli.data_dir = declared.to_path_buf();
     }
     // Fail safe: only auto-promote when `global.data_dir` matches `--data-dir`
-    // or was left at its default `/var/lib/honk` (which `align_data_dir` adopts).
+    // or was left at its default `/var/lib/honk` (which `apply_daemon_data_dir` adopts).
     if declared != cli.data_dir && declared != default_data_dir {
         return;
     }
@@ -1730,11 +1740,6 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
         )
         .await?;
     let startup_diagnostics = subscription_supervisor.take_startup_diagnostics();
-
-    // Drop individual nodes whose TLS preflight fails (e.g. malformed pinSHA256
-    // or invalid ECH) with a named warning instead of rejecting the entire node
-    // set at OutboundRuntimeRegistry admission (#617).
-    drop_invalid_tls_nodes(&mut config);
 
     config = config
         .assemble(honk_config::parser::resolve_group_filters)
@@ -2700,8 +2705,8 @@ mod startup_lifecycle_tests {
     }
 
     #[test]
-    fn drop_invalid_tls_nodes_retains_valid_siblings_and_drops_bad_pin() {
-        let mut config = honk_config::parser::parse_dae_config(
+    fn parsing_retains_valid_siblings_and_drops_bad_pin() {
+        let config = honk_config::parser::parse_dae_config(
             r#"
 node {
     'socks5://127.0.0.1:1080#good'
@@ -2710,8 +2715,6 @@ node {
 "#,
         )
         .unwrap();
-        let dropped = super::drop_invalid_tls_nodes(&mut config);
-        assert_eq!(dropped, 1);
         let names: Vec<_> = config.nodes.iter().map(|n| n.name.as_str()).collect();
         assert!(names.contains(&"good"), "{names:?}");
         assert!(!names.contains(&"bad"), "{names:?}");
@@ -2741,7 +2744,7 @@ trojan://PASSWORD@example.com:443?pinSHA256=invalid#bad\n";
         assert!(
             diagnostics
                 .iter()
-                .any(|d| d.code == "invalid-tls-config" && !d.terminal),
+                .any(|d| d.code == "malformed-subscription-entry" && !d.terminal),
             "{diagnostics:?}"
         );
     }

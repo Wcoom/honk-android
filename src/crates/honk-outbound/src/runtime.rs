@@ -516,8 +516,9 @@ impl NodeRuntime {
 
     /// Validate a node before any one-shot runtime state is cloned or built.
     pub(crate) fn validate_for_ephemeral(node: &Node) -> Result<(), RuntimeRegistryError> {
-        honk_config::node::validate_node_collection(std::slice::from_ref(node))
-            .map_err(RuntimeRegistryError::Admission)
+        let nodes = std::slice::from_ref(node);
+        honk_config::node::validate_node_collection(nodes)
+            .map_err(|error| RuntimeRegistryError::admission(nodes, error))
     }
 
     pub(crate) fn validate_for_probe(&self) -> Result<(), RuntimeRegistryError> {
@@ -772,16 +773,85 @@ impl Drop for EphemeralRuntimeGuard {
     }
 }
 
+/// Uncached private physical hops of a diagnostic group-exit route.
+#[derive(Debug)]
+pub struct EphemeralRouteGuard(Option<RouteRuntime>);
+
+impl EphemeralRouteGuard {
+    pub fn runtime(&self) -> &RouteRuntime {
+        self.0.as_ref().expect("route guard is open")
+    }
+
+    pub async fn close(&mut self) -> Result<(), RuntimeCleanupError> {
+        let Some(route) = &self.0 else { return Ok(()) };
+        // Stop every protocol before joining their common task owner.
+        for hop in route.hops() {
+            hop.request_close();
+        }
+        route.close_private().await;
+        let mut result = Ok(());
+        for hop in route.hops() {
+            hop.close().await;
+            if hop.tasks_failed() {
+                result = Err(RuntimeCleanupError);
+            }
+        }
+        self.0.take();
+        result
+    }
+}
+
+impl Drop for EphemeralRouteGuard {
+    fn drop(&mut self) {
+        if let Some(route) = self.0.take() {
+            for hop in route.hops() {
+                hop.request_close();
+            }
+            route.retire_private();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    route.close_private().await;
+                    for hop in route.hops() {
+                        hop.close().await;
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Registry build/validation errors. A failure here aborts the reload
 /// (the current generation stays live).
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeRegistryError {
-    #[error("registry node admission failed")]
-    Admission(#[source] honk_config::error::DetailedConfigError),
-    #[error("node TLS configuration rejected")]
-    Tls(#[source] Option<std::io::Error>),
+    #[error("node '{node}' rejected at registry admission")]
+    Admission {
+        node: String,
+        #[source]
+        error: honk_config::error::DetailedConfigError,
+    },
+    #[error("node '{node}' failed TLS preflight")]
+    Tls {
+        node: String,
+        #[source]
+        error: crate::tls::TlsPreflightError,
+    },
     #[error("proxy chain does not match the admitted runtime binding")]
     ChainBinding,
+}
+
+impl RuntimeRegistryError {
+    /// Name the node a collection diagnostic points at; the diagnostic itself
+    /// carries only the setting path and a fixed message, never the value.
+    fn admission(nodes: &[Node], error: honk_config::error::DetailedConfigError) -> Self {
+        let node = error
+            .diagnostic
+            .entry_index
+            .and_then(|ordinal| nodes.get(ordinal.checked_sub(1)?))
+            .map(|node| node.name.clone())
+            .unwrap_or_default();
+        Self::Admission { node, error }
+    }
 }
 
 /// The single owner of per-node session runtimes for one config
@@ -823,6 +893,11 @@ pub struct OutboundRuntimeRegistry {
 pub type SharedRuntimeRegistry = Arc<parking_lot::RwLock<Arc<OutboundRuntimeRegistry>>>;
 
 impl OutboundRuntimeRegistry {
+    /// Outer send drops belong to this plane, never to an individual WireGuard waiter.
+    pub fn wireguard_socket_errors(&self) -> &crate::socket_error::SocketErrorObserver {
+        &self.wireguard.socket_errors
+    }
+
     /// Build and validate a registry from the generation's node set.
     pub fn build(nodes: &[Node]) -> Result<Self, RuntimeRegistryError> {
         Self::build_reusing(
@@ -863,16 +938,7 @@ impl OutboundRuntimeRegistry {
         if node.chain_hops().is_some() {
             let admitted = self.admitted_chain_runtime(node)?;
             let owner = Arc::new(tasks::TaskOwner::default());
-            let build = |node: &Node, hops| {
-                NodeRuntime::build(
-                    node,
-                    true,
-                    Some(Arc::clone(&owner)),
-                    Arc::clone(&self.wireguard),
-                    self.vless_carrier_semaphore.clone(),
-                    hops,
-                )
-            };
+            let build = |node: &Node, hops| self.private_runtime(node, &owner, hops);
             let hops = admitted.chain_hops();
             let nodes = hops
                 .iter()
@@ -891,6 +957,40 @@ impl OutboundRuntimeRegistry {
         }
         NodeRuntime::validate_for_ephemeral(node)?;
         Ok(self.ephemeral_guarded_after_admission(node))
+    }
+
+    fn private_runtime(
+        &self,
+        node: &Node,
+        owner: &Arc<TaskOwner>,
+        hops: Option<RouteRuntime>,
+    ) -> Arc<NodeRuntime> {
+        NodeRuntime::build(
+            node,
+            true,
+            Some(Arc::clone(owner)),
+            Arc::clone(&self.wireguard),
+            self.vless_carrier_semaphore.clone(),
+            hops,
+        )
+    }
+
+    pub fn try_ephemeral_route_guarded(
+        &self,
+        route: &honk_config::route::Route,
+    ) -> Result<EphemeralRouteGuard, RuntimeRegistryError> {
+        let owner = Arc::new(TaskOwner::default());
+        RouteRuntime::with_hops(
+            route.hops(),
+            |id| {
+                self.get_ref(id)
+                    .map(|hop| self.private_runtime(&hop.node, &owner, None))
+            },
+            Arc::new(route::QuicPrefixes::with_owner(Arc::clone(&owner))),
+            true,
+        )
+        .map(|runtime| EphemeralRouteGuard(Some(runtime)))
+        .ok_or(RuntimeRegistryError::ChainBinding)
     }
 
     pub(crate) fn ephemeral_guarded_after_admission(&self, node: &Node) -> EphemeralRuntimeGuard {
@@ -1061,7 +1161,7 @@ impl OutboundRuntimeRegistry {
         previous: Option<&Self>,
     ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
         honk_config::node::validate_node_collection(nodes)
-            .map_err(RuntimeRegistryError::Admission)?;
+            .map_err(|error| RuntimeRegistryError::admission(nodes, error))?;
         let mut map = HashMap::with_capacity(nodes.len());
         let mut reused = HashSet::new();
         for node in nodes.iter().filter(|node| node.chain_hops().is_none()) {
@@ -1069,12 +1169,10 @@ impl OutboundRuntimeRegistry {
             // generation. The heavyweight SSL_CTX/root store stays lazy.
             if node.uses_tls() {
                 crate::tls::validate_connector_config(node).map_err(|error| {
-                    // Preserve typed I/O failures without retaining paths or raw TLS values.
-                    RuntimeRegistryError::Tls(error.chain().find_map(|cause| {
-                        cause
-                            .downcast_ref::<std::io::Error>()
-                            .map(|error| std::io::Error::from(error.kind()))
-                    }))
+                    RuntimeRegistryError::Tls {
+                        node: node.name.clone(),
+                        error,
+                    }
                 })?;
             }
             let reused_runtime = previous.and_then(|previous| {
@@ -1272,6 +1370,13 @@ impl OutboundRuntimeRegistry {
                     .iter()
                     .any(|(id, runtime)| !moved_out.contains(id) && runtime.tasks_failed())
             }
+        }
+    }
+
+    /// Join speculative dials before an owner releases its physical socket policy.
+    pub async fn stop_background_dials(&self) {
+        if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
+            owner.close().await;
         }
     }
 
