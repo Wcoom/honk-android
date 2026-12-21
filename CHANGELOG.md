@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.18 (2026-12-21)
+
+### 同步 honk 主线，保留 Android 与官方 BoxProxy 适配
+
+- 合入 [daeuniverse/honk `7b124ba0..9bbd3fce`](https://github.com/daeuniverse/honk/compare/7b124ba0...9bbd3fce) 的 10 个提交。Doona 主线仍为 `6e4aef1`，保留标准版和 Lite 版的核心更新入口。
+- 直连 UDP DNS 在路由失效时停止分配新查询到旧套接字，不中断已发出的查询。保留 Android 切网时对接收端断链的处理，以及为备用 DNS 预留的超时时间。
+- NFQUEUE 使用上游单次写锁激活与批量回收。分享链接中的证书指纹格式错误时，在解析阶段跳过该节点并告警，不会忽略指纹继续连接。
+- 同步 Score 嵌套分组和链路故障判断、TUN 批处理、XDP 连接跟踪修复，以及 Native API 的 DNS 统计、上游列表、修订激活和连接计数。订阅与地理数据下载支持在原大小限制内解压 gzip 和 Brotli。
+- 修复 BoxProxy 配置省略 `global.data_dir` 时在线保存被误拒绝的问题。配置兼容性报告不再把正在使用的 `fallback_resolver` 标为未生效。
+- **升级前请备份**：状态库由 v4 升为 v5。停止服务后，备份原核心及整个 `honk/data/state/` 目录。回退到 `v1.0.17` 时须停服并成对恢复，不能只换回旧二进制。备份含私密配置，请仅在设备私有目录保存。
+
 ## v1.0.17 (2026-12-19)
 
 ### 新增 Linux 5.4 / 5.10 `compat-5x` 双对象 eBPF 适配（全系支持扩展至 Linux 5.4+）与修复 `#9` 连接归属丢失

@@ -177,7 +177,7 @@ EOF
 - 手机内核低于 Linux 5.4 或未开启 eBPF（Linux 5.x 设备同时需系统提供 `iptables`/`ip6tables` 与内核 `xt_TPROXY` 支持）。
 
 ### 2. 在 Doona 面板里修改了节点或规则后，为什么直接改 `config.dae` 没变化？
-启用全功能模式后，`honk` 默认使用 SQLite 配置库（`$BOX/honk/data/honk.db`）以支持在线编辑与修订历史回滚（`v1.0.15+` 已自动识别官方 BoxProxy 的 `startup-config.dae` 包装层，只要你的源配置开启 `config_write: true` 即可自动恢复 `--store db` 全功能模式）。首次启动时会自动导入 `config.dae`；之后既可直接在 Doona 面板中可视化编辑或点击「导入」重新导入配置文件，也可在停止服务后删除 `honk.db` 让下次启动重新从 `config.dae` 导入。
+启用 `--store db` 后，配置和修订历史保存在 `$BOX/honk/data/state/honk.db`。首次启动会导入 `config.dae`，此后请在 Doona 中编辑或点击「导入」重新读取配置文件。不要删除数据库来刷新配置，否则会丢失修订历史和其他状态。
 
 ### 3. 为什么应用分流规则里的 `pname(...)` 对长包名不生效？
 Linux 内核任务名 / `argv[0]` basename 截取上限为 **15 字节**（Linux 6.1+ 捕获 `argv[0]` basename，Linux 5.10 `compat-5x` 捕获线程 `comm`）。写 `pname(...)` 规则时，若包名超过 15 个字符，请只取前 15 个字符（例如 `com.instagram.android` 写成 `pname('com.instagram.a')`）。此外，**Linux 5.4** 内核缺少 cgroup `bpf_get_current_comm`/`pid_tgid` helper，`pname` 捕获会自动降级关闭而不阻断代理启动，5.4 设备请改用域名 / IP / 端口规则分流。
@@ -186,9 +186,11 @@ Linux 内核任务名 / `argv[0]` basename 截取上限为 **15 字节**（Linux
 **不会**。`honk` 仅挂接广域网接口（如 `rmnet_data*` / `wlan0`），内核 eBPF 自动放行所有来自 `rndis0`/`ncm0`/`usb0` 的转发流量，且配置模板默认放行了 `dnsmasq`，确保电脑端网络完全独立不受劫持。
 
 ### 5. 如何更新或彻底卸载？
+
+> **v1.0.18 数据库升级**：首次启动会把 v4 状态库升级至 v5，增加连接计数和修订恢复来源。更新前先停服，在设备私有目录备份 `$BOX/bin/honk` 与整个 `$BOX/honk/data/state/`（含可能存在的 WAL/SHM），保留所有者和权限。需要回退时，先停服，再同时恢复旧核心和原状态目录，不要让旧核心打开新库。备份可能包含订阅和凭据，请勿上传或公开分享。
 - **WebUI 一键在线更新核心（推荐）**：进入 Doona 原生面板的 **设置 → 核心更新**（或在 **总览** 点击「检查核心更新」），即可向 `Wcoom/honk-android` GitHub Releases 检查新版并自动下载 `honk-android-arm64`，经 SHA-256 与 ELF64 校验后原子替换二进制并自动分离重启。
 - **官方 BoxProxy 客户端内更新核心**：进入官方 `BoxProxy` 底部 **工具 → 更新核心**，在 **Honk** 卡片点击 **检查更新** 即可对比本地与远端版本并直接下载升级。
-- **手动替换核心**：停止服务 → 替换 `$BOX/bin/honk`（保持 `0755` 权限）→ 启动服务即可，无需重新配置。
+- **手动替换核心**：停止服务 → 备份并替换 `$BOX/bin/honk`（保持原属主、属组和权限）→ 启动服务并验证。
 - **彻底卸载**：先在 BoxProxy 首页点击「停止」清理 eBPF 钩子，再正常卸载 BoxProxy 应用即可（无需重启或恢复镜像）。
 
 ---

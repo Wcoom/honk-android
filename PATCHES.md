@@ -1,6 +1,6 @@
 # honk-android：对上游 honk 的改动清单
 
-基线：`daeuniverse/honk` `main` 分支（提交 `7b124ba0`，含 `#483` sans-io netstack / XDP+TUN 架构升级与 `honk-dns`/`honk-matcher`/`honk-io`/`honk-datapath`/`honk-netstack`/`honk-xsk` 分拆）。
+基线：`daeuniverse/honk` `main` 分支 [9bbd3fce](https://github.com/daeuniverse/honk/commit/9bbd3fcefb6cfc8864bd629a047c835488519af2)。`patches/honk-android.patch` 以该提交为基准，文件路径相对于 `src/`，不包含被忽略的 `AGENTS.md` 和 Python 字节码。
 
 ## 1. eBPF 数据面：适配 Android GKI 6.1+ / 6.6+ Verifier（1M 指令上限 + 512B 栈上限）
 
@@ -47,7 +47,7 @@
 - `crates/honk-core/src/dns/response.rs`、`crates/honk-core/src/dns/response/tests.rs`：
   - 修复上游 DNS 响应 QNAME 大小写敏感比较缺陷（改为按 RFC 1035 / RFC 4343 使用 `eq_ignore_ascii_case`），避免 DoH 上游将大写查询名规范化为小写时误触发 `QuestionMismatch` 并返回 `SERVFAIL`。
 - `crates/honk-outbound/src/bootstrap.rs`、`crates/honk-core/src/lib.rs`、`crates/honk-core/src/control/reload/transaction.rs`：
-  - 保留 `GLOBAL_FALLBACK`（`set_global_fallback`）并在启动与热重载时同步接入 `config.global.fallback_resolver`，在有界 deadline 下为 `fallback_resolver` 预留约 40% 时间预算，解决 Android 无 `/etc/resolv.conf` 时切网瞬间主上游失效导致加密 DNS 失联的问题。
+  - 守护进程启动和热重载时同步 `GLOBAL_FALLBACK`，有界 deadline 大于 600ms 时为 `fallback_resolver` 预留至少约 40% 的剩余时间。配置兼容性报告仅在由宿主指定备用 DNS 的嵌入模式下将此字段标记为未使用。
 
 ## 5. Android 6.6 GKI 内核 UDP 接收跟踪与数据路径钩子全量健康校验
 
@@ -61,9 +61,9 @@
 - `crates/honk-config/src/experimental.rs`、`crates/honk-core/src/native_api/{config.rs,settings.rs,store/startup.rs}`、`crates/honk-core/src/lib.rs`：
   - 新增 `NativeApiConfig::admin_authorized()`：允许仅监听本机回环且开启 `allow_anonymous_loopback: true` 的实例直接启用 `config_write: true` 与 `--store db`，在手机内置 WebView 免登录即可使用配置编辑、导入、节点/规则/订阅管理、修订历史与地理数据更新。
   - 允许守护进程 `--store db` 与本机回环 `clash_api`（`127.0.0.1:9090`）共存，同时驱动官方 BoxProxy 原生「面板」与「WebUI（Doona）」。
-  - `native_api/store/startup.rs` 将 `same_data_dir` 升级为 `align_data_dir`：配置未显式声明 `global.data_dir`（仍为默认 `/var/lib/honk`）时自动采用 `--data-dir` 并同步忽略首次导入校验差异，显式配置为不同目录时仍严格拒绝，解决默认配置搭配 `-d <dir> --store db` 启动直接退出的问题。
+  - DB 守护进程的首次导入、再次打开、在线校验、保存、热重载和地理数据更新均用 `--data-dir` 补全默认目录，避免省略路径时误报 403。首次导入先核对原配置与去密副本，显式冲突仍拒绝。嵌入式 TUN 保留上游目录和 Clash API 限制。
   - `native_api/dns/cache.rs` 如实上报 `coverage.persistent`（改为读取 `state.dns.persistence().is_some()` 而非硬编码 `false`），使 Doona 准确显示 DNS 持久化缓存状态。
-  - Android 平台（无 `/var/lib`）在满足管理授权时自动提升为 `ConfigStore::Db` 并默认启用常驻后台流程记录（`RecorderMode::On`）；针对官方 BoxProxy（`boxctl`）以生成的 `run/state/config/startup-config.dae`（末尾强制追加 `config_write: false`）与 `--store file` 拉起 `honk` 的行为，自动匹配同目录真实用户 `.dae` 源配置（要求前缀完全匹配且用户显式配置 `config_write: true`、通过管理授权且 `data_dir` 与 `--data-dir` 一致或为默认值）后还原源路径并提升为 `--store db`，在用户关闭 `config_write` 或启用 BoxProxy 配置改写时保持只读/文件模式零干扰。
+  - 官方 BoxProxy 的 `startup-config.dae` 仅在匹配真实用户源文件、显式授权写入且目录兼容时自动提升为 `--store db`。不满足条件则保持原有只读或文件模式。默认按需记录。匿名回环的配置编辑权限不等于凭据认证，不能据此导出含监听密钥的归档或修改要求认证的持久设置。
 - `crates/honk-core/src/lib.rs`（`ensure_dedicated_cgroup()`）、`crates/honk-core/src/native_api/telemetry.rs`：
   - 当 `honk-core` 运行于 Android 根 cgroup 时，自动开启 `cgroup.subtree_control` `+memory` 并迁入独立叶子 cgroup `/sys/fs/cgroup/honk`（无 cgroup v2 memory 时回退 cgroup v1 memory 挂载点），同时声明 `cgroup.limit_bytes` 使 Doona 完整显示内存板块全部指标。
 - `crates/honk-core/src/native_api/{core_update.rs,types.rs}`、`crates/honk-core/src/{main.rs,native_api.rs}` 与 `webui/`：
@@ -83,18 +83,18 @@
   - `DohClient::spawn_h2()` 启用 `25s`/`5s` HTTP/2 PING 心跳保活，主动淘汰蜂窝 CGNAT 静默半开连接；
   - `iface_watch.rs` 的 `RTMGRP_NETWORK_MASK` 补齐 `RTMGRP_IPV4_RULE (0x80)` 与 `RTMGRP_IPV6_RULE (0x40000)`，并将 `has_link_message` 扩展为 `has_network_message`（覆盖链路、地址 `20/21`、路由 `24/25` 与策略规则 `32/33` 事件），确保 Android 5G 蜂窝 / Wi-Fi 默认网络切换即时触发 eBPF 接管核验。
 
-## 8. 针对上游 `daeuniverse/honk` 未决 Issues 的前瞻修复
+## 8. 上游已合入的修复与保留的 Android 补丁
 
 - **修复 `#569`（热重载后 `HealthHistory` 观测纪元被清零导致探活结果永不更新）**：
   - `crates/honk-core/src/control/reload/transaction.rs`：将 `plane.alive_set.invalidate_group_health_observations()` 移至 `install_health(&p.reused)`（内部调用 `sync_group_check_urls` 开启新观测纪元）之前，避免提交收尾阶段把新纪元重置为 `None`。
 - **修复 `#583` / `#606`（PPPoE 重拨或手机 Wi-Fi↔5G 切网后直连 UDP DNS `UdpPool` 永久卡死在 `ENETUNREACH`）**：
-  - `crates/honk-core/src/dns/transport/udp_pool.rs`：新增 `send_invalidated_socket()`，当已连接 UDP socket 的 `send()` 返回 `ENETUNREACH` / `EHOSTUNREACH` / `EADDRNOTAVAIL` / `ENETDOWN` / `EBADF` / `ENOTSOCK` / `EINVAL` / `EIO`（排除 `EMSGSIZE`）时立即调用 `self.stop(...)` 触发重建；并将 `last_activity` 刷新移至 `send()` 成功之后。
+  - 采用上游 `ed548cf` 的 `send_retires_socket`。路由失效时旧分片停止接收新查询，允许在途查询完成；延迟 ICMP、`EMSGSIZE` 不触发整池关闭。保留成功发送或收到应答才刷新 `last_activity` 的逻辑。
 - **修复 `#605`（两个订阅提供同一节点时地理数据更新报 `dependency_validation_failed`）**：
   - `crates/honk-core/src/native_api/offline.rs`、`crates/honk-core/src/native_api/config/coordinator/geodata.rs`：离线准入在 `rebase_subscription_nodes` 之后对跨订阅重复节点执行去重（保留首个订阅副本并发出告警，与运行时 `drop_nodes_published_elsewhere` 一致，同时保留静态 `node {}` 重复校验），并在地理数据依赖校验失败时记录真实诊断码与原因。
 - **修复 `#596`（启用 `nfqueue_enable: true` 运行时触发 `DirectArmed flow lost its initializer before activation` 致命退出）**：
-  - `crates/honk-core/src/control/nfqueue/{cell,commit,transition,watchdog}.rs`：为 `CellState::Pending` 增加 `armed_at: Option<Instant>`，使 `ArmDirect` 提交后的激活阶段获得独立的 `HARD_HOLD_TIMEOUT` 预算（消除慢速策略求值 + `grace_barrier()` 跨过预武装截止线的悬崖）；同时修复 `expire_commit` 在看门狗/取消竞态中误对已武装流调用 `fail_armed` 引发整进程退出的问题。
+  - 采用上游 `d251b0b6` 的单写锁激活和批量清理，取代下游独立的 `armed_at` 超时预算。取消操作等待已武装流完成，真实激活失败仍按上游处理。
 - **修复 `#617`（单个节点 TLS 预检失败如非法 `pinSHA256` 阻断整个节点集与订阅发布）**：
-  - `crates/honk-core/src/lib.rs`、`crates/honk-core/src/control/reload/transaction.rs`、`crates/honk-core/src/subscription.rs`：在订阅解析（`AdmissionOwner::emit`）与配置启动/文件热重载装配件前逐节点执行 `validate_connector_config`，仅丢弃存在非法 TLS 配置的单节点并输出含节点名与原因的告警（始终 fail-closed，绝不降级校验证书），保障同组/同订阅健康节点正常发布。
+  - 采用上游 `78b7ad7` 的解析期指纹校验，删除订阅、启动与热重载的重复过滤。错误指纹链接不会以无指纹形式进入运行时；其他 TLS 预检失败保留上游拒绝语义，只报告节点与输入类别。
 - **改善 `#611`（代理 DoH 偶发 `SERVFAIL` 根因可见性与 H2 长连接保活）**：
   - `crates/honk-core/src/control/dns_control.rs` 将 `SERVFAIL` WARN 日志改为 `{error:#}` 完整打印底层原因链，并配合 `dns/transport/doh.rs` 的 25s/5s HTTP/2 PING 心跳保活主动淘汰陈旧代理 H2 会话。
 
@@ -102,7 +102,7 @@
 
 - **Wi-Fi ↔ 5G 切网全链路会话失效与 `UdpPool` `ECONNRESET(104)` 修复**：
   - `build.sh` 启用 `socket-protect` 特性激活 `NetworkEpoch`；`control/runtime.rs` 在 `ControlCommand::NetworkChanged` 联动 `runtime_registry.invalidate_network_state()` 与 `connection_pool.clear()`，并由 `lib.rs` 将代理 DoH 建连超时下限提升至 `6s`（消除切网后 3s 死连超时、FD 滞留与节点误标 dead）。
-  - `dns/transport/udp_pool.rs` 将 Android `netd` `SOCK_DESTROY` 抛出的 `ECONNRESET`/`ENOTCONN`/`EPIPE`/`ECONNREFUSED`/`EPERM` 纳入套接字失效判定，为 `receive_loop` 连续未知错误添加退避上限防空转；`dns/upstream_pool.rs` 支持回收已停止的主分片 `shards[0]`。
+  - `dns/transport/udp_pool.rs` 在接收端将 `ECONNRESET`、`ENOTCONN`、`EPIPE` 视为断链，保留连续未知错误的退避上限。上游 `dns/upstream_pool.rs` 回收已停止或退役的主分片与附加分片。
 - **息屏待机 CPU（`-83.6%`）与无线电/闪存唤醒治理**：
   - `native_api/telemetry.rs` & `native_api/server.rs`：缓存实时 cgroup 路径并每 30s 刷新一次 eBPF `memlock`（消除 1 Hz 全量扫 `/proc/self/fdinfo/*` 及读取 2×256 KB `/proc/self/mountinfo`），无客户端且无流量时自动降频至 5s。
   - `control/runtime.rs`：`run_tcp_admission_scaler` 迁至 `spawn_blocking`，无活跃连接且处于基准预算时跳过 `/proc/self/fd` 扫描。

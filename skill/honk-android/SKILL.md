@@ -18,7 +18,7 @@ This skill enables an AI agent to end-to-end deploy, configure, migrate, verify,
 
 ## Bundle Layout (Relative to Repo / Release Root)
 
-- `bin/honk-android-arm64` — Static `aarch64-unknown-linux-musl` `honk-core` binary built with `ebpf,rprx,clash-api,native-ui,jemalloc,socket-protect` (synced with upstream `daeuniverse/honk` `7b124ba0` and embedded Doona UI `Zakkaus/doona` `6e4aef1`). Includes built-in dual-object eBPF (`honk-ebpf` for Linux 6.1+ / 6.6+ / 6.18+ and `honk-ebpf-compat` `compat-5x` for Linux 5.4 / 5.10 / 5.15+ with chunked `SCHED_CLS` tail-call routing, TGID-only `SOCKET_IDENTITY` bypass, and `daens` `xt_TPROXY`), dedicated leaf cgroup `/sys/fs/cgroup/honk` memory telemetry, official BoxProxy `startup-config.dae` `--store db` auto-promotion, Wi-Fi↔5G handoff session invalidation & idle power optimization, `/api/v1/connections` admission-time attribution freezing (`#9`), `/api/v1/x-honk/core/update` self-updater, native `/api/v1/x-honk/runtime/mode`, ARM64 `kprobe`/`kretprobe` UDP receive trace, full `BPF_PROG_QUERY` datapath hook verification, RFC 1035 case-insensitive DNS validation, Android UDP bootstrap retry + fallback resolver, and upstream issue fixes `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617`.
+- `bin/honk-android-arm64` — Static `aarch64-unknown-linux-musl` `honk-core` binary built with `ebpf,rprx,clash-api,native-ui,jemalloc,socket-protect` (synced with upstream `daeuniverse/honk` `9bbd3fce` and embedded Doona UI `Zakkaus/doona` `6e4aef1`). Includes built-in dual-object eBPF (`honk-ebpf` for Linux 6.1+ / 6.6+ / 6.18+ and `honk-ebpf-compat` `compat-5x` for Linux 5.4 / 5.10 / 5.15+ with chunked `SCHED_CLS` tail-call routing, TGID-only `SOCKET_IDENTITY` bypass, and `daens` `xt_TPROXY`), dedicated leaf cgroup `/sys/fs/cgroup/honk` memory telemetry, official BoxProxy `startup-config.dae` `--store db` auto-promotion, Wi-Fi↔5G handoff session invalidation & idle power optimization, `/api/v1/connections` admission-time attribution freezing (`#9`), `/api/v1/x-honk/core/update` self-updater, native `/api/v1/x-honk/runtime/mode`, ARM64 `kprobe`/`kretprobe` UDP receive trace, full `BPF_PROG_QUERY` datapath hook verification, RFC 1035 case-insensitive DNS validation, Android UDP bootstrap retry + fallback resolver, and upstream issue fixes `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617`.
 - **Official BoxProxy APK (`com.boxproxy.box`)** — Obtain official BoxProxy (`>= 26.12.14.dfd5404`, `v386`, `arm64-v8a`) from <https://t.me/zero_o0/341>. It natively bundles `boxctl` with `honk` + `ebpf` support and points its built-in Honk updater directly to `Wcoom/honk-android`.
 - `config/config.example.dae` — Sanitized Android-ready configuration template targeting `/data/user/0/com.boxproxy.box/files/box/honk/data`.
 - `skill/honk-android/scripts/deploy_honk_android.sh` — Idempotent deployment helper script (defaults to `--pkg com.boxproxy.box`).
@@ -86,6 +86,8 @@ EOF
    - Download the matching 7-source merged geodata files from `https://raw.githubusercontent.com/Wcoom/honk-rules-dat/release/{geosite,geoip}.dat` (required for `merged-*` rules in `config/config.example.dae`), or copy existing compatible files into `/data/user/0/com.boxproxy.box/files/box/honk/data/`.
 
 ### Phase 4: Deploy & Start `honk`
+
+> **从 v1.0.17 或更早版本升级时**：首次启动会将状态库升级至 v5。停服后在设备私有目录备份原核心和整个 `honk/data/state/`，保留属主和权限；回退时必须先停服，再同时恢复两者。不得将状态库传出设备。
 
 You can either download `honk-android-arm64` directly inside official BoxProxy (**工具 → 更新核心 → Honk**), or push and configure everything via the bundled helper script:
 

@@ -17,12 +17,14 @@
 | **官方原版 BoxProxy 原生支持** | 已正式**取消自维护的 Rust 重构版 BoxProxy / `boxctl`（同步解决 `#6`、`#7`）**，全面回归官方原版 **BoxProxy（`com.boxproxy.box`，`>= 26.12.14.dfd5404` / `v386`，官方链接：<https://t.me/zero_o0/341>）**；官方客户端内置的 `boxctl` 与核心更新器已原生支持 `honk` 核心、`ebpf` 模式、Doona 面板及 `Wcoom/honk-android` 在线更新 |
 | **双面板无缝协同** | 同时启用本机 `Clash API`（`127.0.0.1:9090`，驱动 BoxProxy 原生「面板」页）与内嵌 **Doona 原生面板**（同步上游 `Zakkaus/doona` `6e4aef1`，`http://127.0.0.1:9527/ui/`，BoxProxy 首页点击「WebUI」免密直连；兼容官方 BoxProxy `startup-config.dae` 自动恢复 `--store db` 全功能编辑；连接准入冻结链路与规则归属修复 `#9`；原生接入 `/api/v1/x-honk/runtime/mode` 出站模式切换、修订历史、独立 cgroup 内存遥测、地理数据更新及 **核心在线检测更新与热重启**） |
 | **双端核心在线更新** | 内核 Native API `/api/v1/x-honk/core/update`（Doona **设置 → 核心更新**）与官方 BoxProxy **工具 → 更新核心** 均原生对接 `Wcoom/honk-android` GitHub Releases，支持 SHA-256 与 ELF64 校验后原子替换并分离自重启 |
-| **DNS 韧性与上游问题修复** | 同步上游 `daeuniverse/honk` 主线至 `7b124ba0`，并前瞻修复多个上游未决 Bug：直连 UDP DNS `UdpPool` 切网/换 IP 遇 `ENETUNREACH` 自动重建（`#583` / `#606`）、热重载后保留 `HealthHistory` 观测纪元（`#569`）、`nfqueue_enable: true` 武装流超时竞态不崩溃（`#596`）、多订阅重复节点离线地理数据校验去重（`#605`）、单节点非法 TLS 配置隔离降级为告警（`#617`）与 DoH H2 PING 保活 / 完整根因日志（`#611`）；完整保留 RFC 1035/4343 大小写不敏感校验、`asis` 缓存/兜底核验与 `400ms`/`1200ms` 阶梯 UDP 重传 |
+| **DNS 与连接恢复** | 同步 `daeuniverse/honk` 主线至 `9bbd3fce`。路由失效时替换直连 UDP DNS 套接字，保留在途查询；合入 NFQUEUE 单次写锁激活和非法 TLS 指纹链接隔离。保留 Android 主备解析超时预算、DNS 大小写兼容、DoH 连接保活和跨订阅去重。|
 | **USB 共享网络免劫持** | 内核 `wan_egress_l3` 自动放行 `rndis0`/`ncm0`/`usb0` 转发包，默认配置放行 `dnsmasq`，开启 USB 热点不劫持宿主电脑流量 |
 
 ---
 
 ## 快速安装
+
+> **从 v1.0.17 或更早版本升级**：新版首次启动会把状态库升级到 v5。请先停服并备份原核心和 `honk/data/state/` 整个目录，降级时需一起恢复。详见[更新与回退](./GUIDE.md#5-如何更新或彻底卸载)。
 
 - **官方 BoxProxy 客户端**：前往官方渠道下载安装 **`BoxProxy-26.12.14.dfd5404-arm64-v8a.apk`**（或更新版本，`com.boxproxy.box`，`v386`）：<https://t.me/zero_o0/341>
 - **`honk-core` 核心成品**：前往 **[GitHub Releases](https://github.com/Wcoom/honk-android/releases/latest)** 下载 `honk-android-arm64`，或直接在官方 BoxProxy 内通过 **工具 → 更新核心 → Honk** 一键拉取。
@@ -33,7 +35,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `honk-android-arm64` | 静态链接 `aarch64-unknown-linux-musl` 的 `honk-core`（支持 Linux 5.4+ / 5.10+ / GKI 6.1+ / 6.6+ / 6.18+，基于上游 `7b124ba0` + 内嵌 Doona `6e4aef1`，含双对象 eBPF 适配、独立 cgroup 内存遥测、核心在线更新、连接归属修复 `#9` 及上游 `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617` 修复） |
+| `honk-android-arm64` | 静态链接 `aarch64-unknown-linux-musl` 的 `honk-core`（支持 Linux 5.4+ / 5.10+ / GKI 6.1+ / 6.6+ / 6.18+，基于上游 `9bbd3fce` + 内嵌 Doona `6e4aef1`，含双对象 eBPF 适配、独立 cgroup 内存遥测、核心在线更新、连接归属修复 `#9` 及上游 `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617` 修复） |
 | `config.example.dae` | 脱敏后的 Android 全功能 7 源融合分流配置模板（默认路径 `/data/user/0/com.boxproxy.box/files/box/honk/data`，国内域名/App/IP 全面采用 `direct(must) && !dport(53)` 内核原生直连，前置 `dport(853)` 防私人 DNS 穿透，含去广告、WebRTC 防泄漏、抖音 CDN UDP DNS 优化及 `Wcoom/honk-rules-dat` 云端自动拉取） |
 | `SHA256SUMS.txt` | 所有发布产物的 SHA-256 校验值 |
 
@@ -59,12 +61,16 @@
 # 产物：src/target/aarch64-unknown-linux-musl/release/honk-core
 ```
 
-### 2. 单独重新编译与校验 eBPF 对象（仅修改 `src/crates/honk-ebpf` 时）
+### 2. 单独重新编译与校验 eBPF 对象
+
+发布前先执行以下步骤，再运行 `./build.sh`。BPF 构建独立于核心的 `RUSTFLAGS`，需单独映射路径，避免调试信息带入构建机用户名。
 
 ```bash
-sh src/ci/ebpf-objects.sh build legacy-tc
-# 验证调用链栈深（确保 <= 512B）与零 memset/memcpy
-python3 stackmap.py src/crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt/honk-ebpf
+CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD/src=/src" sh src/ci/ebpf-objects.sh build legacy-tc
+sh src/ci/ebpf-objects.sh verify legacy-tc
+# 按入口估算调用链栈深（不超过 512 字节），例如：
+python3 stackmap.py src/crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt/honk-ebpf wan_egress_l3
+python3 stackmap.py src/crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt/honk-ebpf-compat honk_compat_wan_egress_tcp_post
 ```
 
 ---
@@ -73,7 +79,7 @@ python3 stackmap.py src/crates/honk-ebpf/target/bpfel-unknown-none/release/prebu
 
 ```text
 honk-android/
-├── src/                  honk 完整源码（同步上游 main 7b124ba0）+ Android 适配与上游 Issue 修复
+├── src/                  honk 完整源码（同步上游 main 9bbd3fce）+ Android 适配与上游 Issue 修复
 ├── webui/                嵌入式 Doona 原生前端（同步上游 Zakkaus/doona 6e4aef1 + 核心更新扩展）
 ├── toolchain/            zig + rust-lld 的 aarch64-linux-musl 交叉编译包装器
 ├── lib/                  静态链接所需的 aarch64 libc++ / libc++abi / compiler_rt 归档
