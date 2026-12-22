@@ -35,6 +35,7 @@ import MoreHorizontal from '../../ui/icons/MoreHorizontal';
 import {SearchSelect} from '../../ui/SearchSelect';
 import SpeedFast from '../../ui/icons/SpeedFast';
 import {primaryFirst} from './tableColumns';
+import {HealthFacts} from './HealthFacts';
 import type {NodeTableView} from './useNodeTable';
 
 // Probe controls read the running node without rebuilding the table rows or columns.
@@ -102,7 +103,7 @@ export function NodeTable({model: m}: {model: NodeTableView}) {
   const phone = useMediaQuery(phoneQuery);
   const settings = useContext(SettingsContext);
   const editFlag = useContext(FlagEditingContext);
-  const {canManage, canJoin, canCreate, busy, across} = m;
+  const {canManage, canJoin, canCreate, busy, across, showStability} = m;
   const columns = useMemo<TableColumn<NodeTableView['rows'][number]>[]>(
     () => [
       {
@@ -139,6 +140,20 @@ export function NodeTable({model: m}: {model: NodeTableView}) {
         sortable: true,
         render: row => <span className={row.latencyClass}>{row.latency}</span>
       },
+      // Left to the details on a phone, as traffic is.
+      ...(phone || !showStability
+        ? []
+        : [
+            {
+              id: 'stability',
+              label: t('widgets.stability'),
+              minWidth: 112,
+              grow: 0,
+              drop: 1,
+              sortable: true,
+              render: (row: NodeTableView['rows'][number]) => row.stability
+            }
+          ]),
       // A phone list leaves traffic to the details, so the columns that matter on a phone stay within reach.
       ...(phone
         ? []
@@ -172,7 +187,7 @@ export function NodeTable({model: m}: {model: NodeTableView}) {
             {row.canProbe && <ProbeButton row={row} />}
             <ProbeMenu
               row={row}
-              hasOthers={!!(canJoin || editFlag || row.edit)}
+              hasOthers={!!(canJoin || editFlag || row.edit || row.shareLink)}
               quiet
               small
               chevron={false}
@@ -191,7 +206,8 @@ export function NodeTable({model: m}: {model: NodeTableView}) {
                       }
                     ]
                   : []),
-                ...(editFlag ? [{label: t('flags.edit'), onAction: () => editFlag(row.name)}] : [])
+                ...(editFlag ? [{label: t('flags.edit'), onAction: () => editFlag(row.name)}] : []),
+                ...(row.shareLink ? [{label: t('nodes.copyShareLink'), onAction: row.shareLink}] : [])
               ]}
             >
               <MoreHorizontal />
@@ -205,10 +221,10 @@ export function NodeTable({model: m}: {model: NodeTableView}) {
         )
       }
     ],
-    [t, editFlag, across, canManage, canJoin, canCreate, busy, phone]
+    [t, editFlag, across, canManage, canJoin, canCreate, busy, phone, showStability]
   );
   const cols = useMemo(() => (phone ? primaryFirst(columns, 'latency') : columns), [columns, phone]);
-  // The row's menu offers the row's own actions: its test, its details, its name to copy and its edit.
+  // The row's menu offers the row's own actions: its test, its details, its name and share link to copy and its edit.
   const latest = useRef(m);
   useLayoutEffect(() => {
     latest.current = m;
@@ -223,6 +239,7 @@ export function NodeTable({model: m}: {model: NodeTableView}) {
           ...(row.canProbe && !latest.current.probeBusy ? [{label: t('nodes.testLatency'), onAction: row.probe}] : []),
           ...(open ? [{label: t('act.viewDetails'), onAction: open}] : []),
           {label: t('ui.copyName'), onAction: () => void copyText(row.name).then(ok => ok && toast('positive', t('ui.copied')))},
+          ...(row.shareLink ? [{label: t('nodes.copyShareLink'), onAction: row.shareLink}] : []),
           ...(row.edit ? [{label: t('nodes.editAction'), onAction: row.edit}] : [])
         ];
       }
@@ -245,6 +262,7 @@ export function NodeTable({model: m}: {model: NodeTableView}) {
                     ...(row.showProbeKinds ? [] : [[t('obs.tested'), <TimeCell at={row.testedAt} />] as [string, ReactNode]])
                   ]}
                 />
+                <HealthFacts id={row.id} />
                 <ChainFacts id={row.id} />
                 <TrafficFacts id={row.id} />
                 {/* The groups take a row of their own, so their tags wrap across the card instead of stretching

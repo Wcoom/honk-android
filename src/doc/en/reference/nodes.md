@@ -2,6 +2,8 @@
 
 `node { ... }` declares dialable outbounds from share links and assigns each one a stable runtime identity.
 
+If you are authoring share links or proxy chains rather than structured JSON/YAML/TOML input, jump directly to [Share-link schemes](#share-link-schemes), [VLESS](#vless) ([REALITY and Vision](#reality-and-vision)), [WireGuard](#wireguard), or [Proxy chains](#proxy-chains); the [Fields](#fields) section below lists the complete internal Node model.
+
 ## Example
 
 ```dae
@@ -51,7 +53,7 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `grpc_service` | string? | `null` | gRPC `serviceName` or `service_name`. |
 | `xhttp` | object? | omitted | Canonical XHTTP options in flat structured input and output. See [`xhttp`](#xhttp). |
 | `hy2_auth` / `hy2_obfs` | string? | `null` | Hysteria2 authentication and salamander password. |
-| `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | Hysteria2 brutal sender and receiver bandwidth hints. |
+| `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | [Hysteria2 bandwidth hints](#hysteria2). |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | `null` | Hysteria2 `mport` port list and `mhop` hop seconds. See [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval). |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | `null` | Hysteria2 QUIC receive windows. See [`hy2_init_stream_recv_window` / `hy2_init_conn_recv_window`](#hy2_init_stream_recv_window--hy2_init_conn_recv_window). |
 | `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 compatibility alias for `quic_disable_mtu_discovery`. |
@@ -620,7 +622,7 @@ Both `hysteria2://` and `hy2://` are accepted. The entire percent-decoded userin
 | --- | --- |
 | userinfo secret | `hy2_auth`; preserves the full `user:password` form rather than taking only the password |
 | `obfs=salamander&obfs-password=...` | Exact lowercase `salamander` with a nonempty password sets `hy2_obfs`. Absent/empty obfuscation or a missing/empty password disables it. Unknown obfuscation names reject the link. |
-| `upmbps` / `downmbps` | `hy2_up_mbps` / `hy2_down_mbps`; integer Mbps without a unit. A positive upload value enables Brutal, otherwise BBR is used; download is advertised in bytes/s. |
+| `upmbps` / `downmbps` | `hy2_up_mbps` / `hy2_down_mbps`. Integer Mbps without a suffix. Upload stays on BBR when unset or zero, or when the server replies `Hysteria-CC-RX: auto`. Otherwise Brutal uses the upload rate as its base. Only a positive response in bytes/s (ASCII digits, at most `u64::MAX`) caps that base. The request uses the same header for download in bytes/s, or `0` if unset. |
 | `mport` / `mhop` | `hy2_port_hopping` / `hy2_hop_interval`; see [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval) |
 | `pinSHA256` | `tls_pin_sha256`, replacing PKI/hostname verification |
 | `initStreamReceiveWindow` / `initConnReceiveWindow` | QUIC receive-window overrides in bytes |
@@ -661,24 +663,6 @@ node {
 Original Clash/Mihomo `proxies` entries materialize `h3` when TUIC `alpn` is missing or null. Explicit nonempty lists retain their order; explicit empty lists or blank strings retain honk's existing `tuic` fallback, not a no-ALPN handshake. This source default does not apply to native share links, flat nodes, sing-box `outbounds`, or textual record formats.
 
 **Upgrade:** imported TUIC nodes that relied on the previous `tuic` fallback must specify `alpn: [tuic]` to retain it. The protocol-specific ALPN does not change the node UUID, but an effective configuration change replaces its runtime for new work; existing flows retain the normal generation-retirement behavior.
-
-### WireGuard
-
-Both `wireguard://` and `wg://` accept the v2rayN-style private key in userinfo and the Hiddify-style `pk` query. All key fields accept standard or URL-safe base64, with or without padding, decode to exactly 32 bytes, and serialize as padded standard base64. Percent-encode userinfo and query keys, especially `/` and `+`; literal query `+` is also retained as key data. Key errors and diagnostics never echo credentials. Repeated keys/aliases must agree after typed normalization. There is exactly one peer; multi-peer records are rejected and valid subscription siblings survive.
-
-| Share-link query | Canonical field | Accepted aliases / rule |
-| --- | --- | --- |
-| userinfo or `privatekey` | `wg_private_key` | `private_key`, `private-key`, `privateKey`, `pk`; userinfo and query must agree |
-| `publickey` | `wg_public_key` | `public_key`, `public-key`, `publicKey`, `peer_pk`, `peer_public_key` |
-| `presharedkey` | `wg_preshared_key` | `preshared_key`, `pre_shared_key`, `pre-shared-key`, `presharedKey`, `psk` |
-| `address` | `wg_addresses` | `local_address`, `local-address`; comma-separated host IPs with optional prefixes; separate `selfIP` / `selfIPv6` claims must agree |
-| `mtu` | `wg_mtu` | Default and family-dependent range above; malformed values reject rather than default |
-| `keepalive` | `wg_keepalive` | `keep-alive`, `persistent-keepalive`, `persistent_keepalive`, `persistent_keepalive_interval`; unsigned 16-bit integer seconds |
-| `reserved` | `wg_reserved` | `client_id`, `client-id`; exactly three comma-separated decimal bytes or base64-decoded bytes |
-| `allowedips` | `wg_allowed_ips` | `allowed_ips`, `allowed-ips`; comma-separated IPs/CIDRs, omission defaults to both full routes |
-| `udp` | `network` | `1`/`true` permits, `0`/`false` disables; an explicit packet `network` must agree |
-
-WireGuard query aliases are ASCII case-insensitive. No local address is invented when missing. `peers` URI payloads and AmneziaWG wire-obfuscation parameters are unsupported rather than silently downgraded. Endpoint hosts use the existing Node host/port fields. See the [subscription reference](./subscription.md) for Mihomo `peers` and sing-box endpoint mappings.
 
 ### AnyTLS
 
@@ -882,6 +866,32 @@ Plaintext streams cannot enable ECH. QUIC and AnyTLS use TLS even when the flat 
 A rejected real ECH handshake fails without a plaintext retry. When no supported configuration is selected, `utls` sends ECH GREASE.
 Discovery uses the bootstrap resolver or the first system nameserver. IP literals skip discovery. Malformed answers count as misses for five minutes; a socket protection refusal still fails the dial.
 
+## WireGuard
+
+Both `wireguard://` and `wg://` accept the v2rayN-style private key in userinfo and the Hiddify-style `pk` query. All key fields accept standard or URL-safe base64, with or without padding, decode to exactly 32 bytes, and serialize as padded standard base64. Percent-encode userinfo and query keys, especially `/` and `+`; literal query `+` is also retained as key data. Key errors and diagnostics never echo credentials. Repeated keys/aliases must agree after typed normalization. There is exactly one peer; multi-peer records are rejected and valid subscription siblings survive.
+
+| Share-link query | Canonical field | Accepted aliases / rule |
+| --- | --- | --- |
+| userinfo or `privatekey` | `wg_private_key` | `private_key`, `private-key`, `privateKey`, `pk`; userinfo and query must agree |
+| `publickey` | `wg_public_key` | `public_key`, `public-key`, `publicKey`, `peer_pk`, `peer_public_key` |
+| `presharedkey` | `wg_preshared_key` | `preshared_key`, `pre_shared_key`, `pre-shared-key`, `presharedKey`, `psk` |
+| `address` | `wg_addresses` | `local_address`, `local-address`; comma-separated host IPs with optional prefixes; separate `selfIP` / `selfIPv6` claims must agree |
+| `mtu` | `wg_mtu` | Default and family-dependent range above; malformed values reject rather than default |
+| `keepalive` | `wg_keepalive` | `keep-alive`, `persistent-keepalive`, `persistent_keepalive`, `persistent_keepalive_interval`; unsigned 16-bit integer seconds |
+| `reserved` | `wg_reserved` | `client_id`, `client-id`; exactly three comma-separated decimal bytes or base64-decoded bytes |
+| `allowedips` | `wg_allowed_ips` | `allowed_ips`, `allowed-ips`; comma-separated IPs/CIDRs, omission defaults to both full routes |
+| `udp` | `network` | `1`/`true` permits, `0`/`false` disables; an explicit packet `network` must agree |
+
+WireGuard query aliases are ASCII case-insensitive. No local address is invented when missing. `peers` URI payloads and AmneziaWG wire-obfuscation parameters are unsupported rather than silently downgraded. Endpoint hosts use the existing Node host/port fields. See the [subscription reference](./subscription.md) for Mihomo `peers` and sing-box endpoint mappings.
+
+Example (with synthetic 32-byte Base64 keys):
+
+```dae
+node {
+    wg_edge: 'wireguard://AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=@edge.example:51820?publickey=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=&address=172.16.0.2/32,fd00::2/128&mtu=1280&keepalive=25#wg-edge'
+}
+```
+
 ## Proxy chains
 
 A chain node reaches its destination through other nodes in turn. List its hop names from entry to exit, separated by `->`:
@@ -943,7 +953,7 @@ A chain has no server endpoint, credential, or share-link scheme. JSON, YAML, an
 - TCP dial results and ordinary TCP health use the chain's own ID. Score retains the chain as the selected leaf when the policy selects it. With an HTTP check target, TCP health probes dial through the whole chain. With `tcp_check_url` empty, raw TCP health checks are inapplicable to a chain and leave its TCP health alone. Ordinary nodes, including flat nodes with an empty `address`, keep the existing raw probe behavior. Successful TCP traffic that still reaches a dead chain can revive its TCP health. Two consecutive successful manual Clash delay checks can restore its TCP IPv4 health. A reload that rekeys the chain starts a new live health registration. See [native probes](./api.md#bounded-probes), [Clash delay](./api.md#delay-measurement), and [CLI delay](./cli.md#delay).
 - Routed UDP health follows the bound physical hops and ordered prefixes. A delivered UDP reply can confirm the path. See [Exit liveness](./groups.md#exit-liveness) for scoped failure handling and recovery.
 - Chain traffic can put pressure on the physical entry. A later QUIC hop records pressure only for its ordered prefix in the current generation, not for the bare node or the whole chain. See [Outbound design](../design/outbound.md#proxy-chains).
-- Manage chains in the configuration. See [native node entry management](./api.md#managed-entries-and-geodata) and [Clash connection reporting](./api.md#endpoint-map).
+- Manage chains in the configuration or via [native node entry management](./api.md#managed-entries-and-geodata); see [Clash connection reporting](./api.md#endpoint-map) for how hops appear in `/connections`.
 
 ## Share-link schemes
 

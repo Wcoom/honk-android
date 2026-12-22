@@ -1,6 +1,6 @@
 Pin: honk ea7a33b93 fixture + group delete from honk #597
 
-SHA-256: c156bfabf1b70903ea2cb39b1ac1bd0b5fb77504dae95f53366a71e6651c086b
+SHA-256: 539255a281af935aa5c0a0b6ce284cc6b0f6d632459f369ce3a20c857dd40187
 
 openapi.yaml is `crates/honk-core/tests/fixtures/native_api_openapi.yaml` from
 daeuniverse/honk `main` at commit ea7a33b93, the merge of honk pull request 483
@@ -13,6 +13,28 @@ Deviations from the fixture:
 - DELETE /groups/{group_id} (deleteGroup), the group_delete operation kind and
   resources.groups.can_delete come from daeuniverse/honk pull request 597,
   still open; the fixture lacks them.
+- Four x-honk endpoints and the node health fields come from the fixture on
+  daeuniverse/honk `main` at 9ca740deb (added by honk pull request 641) and
+  equal it: the paths /x-honk/exit-ip,
+  /x-honk/nodes/preview, /x-honk/dns/stats and /x-honk/dns/upstreams; the
+  schemas HonkExitIpVersion, HonkExitIpRow, HonkExitIpResult, HonkSocketError,
+  HonkNodeLinkPreview, HonkDnsStats, HonkDnsUpstreams, HonkDeclarationSource,
+  SingleProbeTarget and NodeDetail; HealthObservation.stability and the
+  `not: {required: [history]}` guards on NodeList and GroupHealthObservation;
+  GET /nodes/{node_id} returning NodeDetail (health[].history); and the
+  capability keys node_link_preview, dns_stats, dns_upstreams and exit_ip under
+  `resources.x-honk` and `links.x-honk`.
+- The configuration compatibility report comes from the same fixture at
+  9ca740deb: the schema ConfigCompatibility and ConfigValidationResult.x-honk,
+  with its absence from an invalid result, equal it. Three `x-honk` objects
+  carry only the compatibility members and require none, so a honk without the
+  report still conforms: EffectiveConfig.x-honk omits `store` and is itself
+  optional, `resources.config.x-honk` omits `store` and `create_include_in`,
+  and `resources.config_validate.x-honk` omits `diff`.
+- ProbeResultItem.socket_error comes from the fixture on daeuniverse/honk
+  `main`, where it is required; here it is optional, so a honk without it still
+  conforms.
+- The other changes honk made to its fixture after ea7a33b93 are not taken.
 - HonkRevisionDetail.files inlines the `path` and `sha256` properties
   instead of a $ref into HonkRevision.sources.items, which openapi-typescript
   turns into a type that does not compile.

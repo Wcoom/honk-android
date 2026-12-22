@@ -2,8 +2,10 @@ import {useMemo, type ReactNode} from 'react';
 import {useT} from '../../i18n';
 import Delete from '../../ui/icons/Delete';
 import Download from '../../ui/icons/Download';
+import ListBulleted from '../../ui/icons/ListBulleted';
 import Refresh from '../../ui/icons/Refresh';
 import {IpLookup, type IpAction} from '../../ui/IpLookup';
+import {PageActions} from '../../ui/PageActions';
 import {copyAddressAction, ipLookupSites} from '../shared/ipLookup';
 import {AddressMenu} from '../shared/AddressMenu';
 import {
@@ -14,6 +16,7 @@ import {
   DataTable,
   ErrorMessage,
   Light,
+  Link,
   TextTooltip,
   TimeCell,
   Kv,
@@ -35,6 +38,7 @@ import {
 import type {PageProps} from '../../shell/routes';
 import {useDns, useDnsCacheTab, useDnsLogTab, type DnsRowRule} from './useDns';
 import {DnsStats} from './Analysis';
+import {MissingLine, useMissing} from '../shared/MissingData';
 import type {MatchKind} from './match';
 import type {dnsAnswerView} from './view';
 import {QuickRuleButton, RuleDialog} from '../shared/RuleDialog';
@@ -157,6 +161,14 @@ export function Dns(props: PageProps) {
   };
   return (
     <div className="rp-page">
+      {vm.rulesHref && (
+        <PageActions>
+          <Link appearance="button" href={vm.rulesHref}>
+            <ListBulleted />
+            {t('rule.dnsTitle')}
+          </Link>
+        </PageActions>
+      )}
       <Tabs page keepMounted label={t('nav.dns')} items={vm.tabs.map(tab => ({...tab, content: content[tab.id]}))} value={vm.tab} onChange={vm.setTab} />
       <RuleDialog dialog={vm.rule.dialog} />
     </div>
@@ -302,6 +314,7 @@ function DnsLog({
 }) {
   const t = useT();
   const vm = useDnsLogTab(enabled, initialName, initialSrc);
+  const missing = useMissing('dns_log', enabled === false || vm.nothing);
   // Stable column definitions: a new array on every poll would re-render every visible row.
   const columns = useMemo(
     (): TableColumn<DnsLogRow>[] => [
@@ -352,6 +365,8 @@ function DnsLog({
     ],
     [t, rule]
   );
+  if (missing) return <MissingLine missing={missing} />;
+  if (enabled === false) return <Empty>{t('dns.logUnavailable')}</Empty>;
   return (
     <>
       <Toolbar page>

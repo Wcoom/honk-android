@@ -11,6 +11,9 @@ import type {
   TrafficHistoryQuery,
   MemoryHistory,
   MemoryHistoryQuery,
+  HonkDnsStats,
+  HonkDnsUpstreams,
+  HonkNodeLinkPreview,
   HonkUsage,
   HonkUsageQuery,
   Datapath,
@@ -50,6 +53,7 @@ import type {
   ProviderQuery,
   Provider,
   Node,
+  NodeDetail,
   ProviderCreate,
   NodeCreate,
   GeoData,
@@ -74,7 +78,8 @@ export interface Api {
   configRevisions(config: EngineConfig, signal?: AbortSignal): Promise<ConfigRevisionList>;
   configRevision(config: EngineConfig, revision: number, signal?: AbortSignal): Promise<ConfigRevisionDetail>;
   renameConfigRevision(config: EngineConfig, revision: number, name: string | null, signal?: AbortSignal): Promise<ConfigRevision>;
-  activateConfigRevision(config: EngineConfig, revision: number, signal?: AbortSignal): Promise<OperationAccepted>;
+  // Refused with 412 when `head` is given and is no longer the active revision; a honk that predates the check ignores it.
+  activateConfigRevision(config: EngineConfig, revision: number, signal?: AbortSignal, head?: number | null): Promise<OperationAccepted>;
   coreUpdateStatus(refresh?: boolean, signal?: AbortSignal): Promise<CoreUpdateStatus>;
   applyCoreUpdate(force?: boolean, signal?: AbortSignal): Promise<CoreUpdateApplyResult>;
   discovery(signal?: AbortSignal): Promise<components['schemas']['Discovery']>;
@@ -89,10 +94,17 @@ export interface Api {
   usage(query: HonkUsageQuery, signal?: AbortSignal): Promise<HonkUsage>;
   /** embed-v2: the public address a node's or a group's TCP traffic leaves by; temporary until the contract carries it. */
   exitIp(request: ExitIpRequest, signal?: AbortSignal): Promise<ExitIpResult>;
+  /** embed-v2: which lines of pasted share links would import and which are skipped, without importing or connecting. */
+  previewNodeLinks(text: string, signal?: AbortSignal): Promise<HonkNodeLinkPreview>;
+  nodeShareLink(id: string, signal?: AbortSignal): Promise<{link: string}>;
+  /** embed-v2: the DNS event counters since the API instance started. */
+  dnsStats(signal?: AbortSignal): Promise<HonkDnsStats>;
+  /** embed-v2: the DNS upstreams in effect, in name order. */
+  dnsUpstreams(signal?: AbortSignal): Promise<HonkDnsUpstreams>;
   datapath(detail?: DatapathDetail, signal?: AbortSignal): Promise<Datapath>;
   runtimeMemory(signal?: AbortSignal): Promise<RuntimeMemory>;
   nodes(query?: NodeQuery, signal?: AbortSignal): Promise<NodeList>;
-  node(id: string, signal?: AbortSignal): Promise<Node>;
+  node(id: string, signal?: AbortSignal): Promise<NodeDetail>;
   groups(signal?: AbortSignal): Promise<GroupSummary[]>;
   group(id: string, signal?: AbortSignal): Promise<Group>;
   selectGroup(groupId: string, selection: GroupSelectionRequest, signal?: AbortSignal): Promise<GroupSelectionResult>;

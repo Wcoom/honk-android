@@ -26,7 +26,20 @@ import {conditionKinds, type RuleConditionKind} from '../../dae/groups';
 import {fileName} from '../../dae/sources';
 import {coverageView, type CoverageView} from '../shared/coverageView';
 import {word} from '../../api/labels';
-import {dnsListEnd, dnsRuleAnchor, dnsRuleTarget, ruleAnchor, sourceFor, type DnsRuleListId, type RuleAnchor} from '../../dae/ruleText';
+import {
+  dnsListEnd,
+  dnsPipelineAnchor,
+  dnsPipelineEnd,
+  dnsPipelineNames,
+  dnsPipelineParts,
+  dnsRuleAnchor,
+  dnsRuleTarget,
+  ruleAnchor,
+  sourceFor,
+  type DnsPipelineList,
+  type DnsRuleListId,
+  type RuleAnchor
+} from '../../dae/ruleText';
 import type {SearchSection} from '../../ui/SearchSelect';
 import {ruleDistribution} from './distribution';
 import {href, pickTab, within} from '../../shell/route';
@@ -209,6 +222,14 @@ function listedRows<R extends Listed>(
     ].filter(section => section.items.length)
   };
 }
+// Whether flows are recorded for the rules' hits to count while the page is open. The runtime settings are newer than the
+// capabilities once the recorder's mode has changed; on demand the page's own events stream (`demanded`) records them.
+export function hitsCounted(resources: Capabilities['resources'] | undefined, recorder: RecorderState | undefined, demanded: boolean): boolean {
+  if (!resources) return true;
+  if (!resources.flows.available) return false;
+  const mode = !recorder ? resources.flows.recording : recorder.allowed ? recorder.mode : 'off';
+  return mode !== 'off' && (mode !== 'auto' || demanded);
+}
 export function dictionaryView(
   rules: RoutingRule[],
   generation: string | undefined,
@@ -283,6 +304,44 @@ export function dnsDictionaryView(
     outboundSections: null
   };
 }
+// The response codes a flat rule's `reject` can name, beside the targets a request rule has.
+const rejectCodes: [string, Key][] = [
+  ['reject(nodata)', 'rule.dns.action.rejectQuery'],
+  ['reject(nxdomain)', 'rule.dns.action.rejectNxdomain'],
+  ['reject(refused)', 'rule.dns.action.rejectRefused']
+];
+// A list of honk's flat DNS pipeline. Only the `routing` list is edited, so rules of the others are not located.
+export function dnsPipelineView(
+  {id, rules}: DnsPipelineList,
+  generation: string | undefined,
+  config: ConfigSource[],
+  t: Translator,
+  lang: Lang
+): DictionaryView {
+  const editable = id === 'routing';
+  return {
+    ...listedRows(
+      rules,
+      config,
+      (source, rule, scan) => (editable ? dnsPipelineAnchor(source, rule, scan) : null),
+      rule => {
+        const {condition, target} = dnsPipelineParts(rule);
+        return {expression: condition, outbound: target, must: false, hits: '—'};
+      },
+      t,
+      lang,
+      editable && !rules.some(rule => rule.kind === 'fallback') && dnsPipelineEnd(config, rules) ? {id: 'end', label: t('rule.positionLast')} : null
+    ),
+    caption: generation !== undefined ? t('rule.dictionaryCaption', {n: rules.length, generation}) : null,
+    outbounds: editable
+      ? [
+          ...dnsActions('request', [...new Set(config.flatMap(source => dnsPipelineNames(source.content)))], t),
+          ...rejectCodes.map(([id, key]) => ({id, label: id, desc: t(key)}))
+        ]
+      : [],
+    outboundSections: null
+  };
+}
 type DistributionRow = {
   id: string;
   ruleId: string;
@@ -348,6 +407,8 @@ export function distributionView(list: FlowList | undefined, source: string, t: 
 }
 // A typed condition: a call like `domain(...)`, no outbound of its own, and nothing that escapes its line.
 const rawCondition = (raw: string) => /\w\(/.test(raw) && !raw.includes('->') && isFragment(raw);
+// honk refuses `subtag` in flat DNS routing; it belongs to `node_host`.
+export const dnsPipelineCondition = (raw: string) => !/\bsubtag\s*\(/.test(raw.replace(/'[^']*'|"[^"]*"/g, ''));
 export type RuleDraftView = {
   choices: Choice[];
   hint: string;
@@ -364,16 +425,19 @@ export function ruleDraftView(
   condition: string | null,
   raw: string,
   t: Translator,
-  kinds: readonly RuleConditionKind[] = conditionKinds
+  kinds: readonly RuleConditionKind[] = conditionKinds,
+  // What the list itself refuses in a typed condition.
+  accepts?: (raw: string) => boolean
 ) {
   const picked = value.trim() !== '';
+  const rawValid = rawCondition(raw) && accepts?.(raw) !== false;
   return {
     choices: kinds.map(id => ({id, label: t(ruleKindLabels[id])})),
     hint: kindHints[kind],
     preview: on && picked ? condition : null,
     mode: on ? 'pick' : 'text',
-    valid: on ? picked && condition !== null : rawCondition(raw),
-    rawInvalid: raw !== '' && !rawCondition(raw),
+    valid: on ? picked && condition !== null : rawValid,
+    rawInvalid: raw !== '' && !rawValid,
     pickError: picked && condition === null ? t('rule.valuesInvalid') : undefined
   };
 }

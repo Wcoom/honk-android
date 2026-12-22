@@ -1,10 +1,9 @@
-import type {Capabilities, ConfigSource, DnsCacheList, DnsLogList, DnsLogRecord, DnsQueryResponse} from '../../api/model';
+import type {Capabilities, ConfigSource, DnsCacheList, DnsLogList, DnsLogRecord, DnsQueryResponse, HonkDnsUpstreams} from '../../api/model';
 import {enumLabel} from '../../i18n/enum';
 import {localTime, formatLatency} from '../../i18n/format';
 import {formatNumber, type Translator as LabelFn} from '../../i18n';
 import {csvLine} from '../../ui/ui';
 import type {Key} from '../../i18n';
-import {dnsTabs} from './nav';
 import {sourceIp, ipLiteral} from '../../api/selectors';
 import {answerAddresses, type QuickRuleSeed} from '../shared/rule';
 import {dnsUpstreamNames} from '../../dae/ruleText';
@@ -67,6 +66,11 @@ export function dnsQueryUpstreams(sources: ConfigSource[] | undefined, t: LabelF
   const names = [...new Set((sources ?? []).flatMap(source => (source.content ? dnsUpstreamNames(source.content).map(unquote) : [])))];
   return names.length ? [{id: '', label: t('dns.upstreamAuto')}, ...names.map(id => ({id, label: id}))] : [];
 }
+// The same choice from the upstreams honk reports in effect, in its name order.
+export function dnsEffectiveUpstreams(read: HonkDnsUpstreams | undefined, t: LabelFn) {
+  const names = [...new Set((read?.upstreams ?? []).map(upstream => upstream.name))];
+  return names.length ? [{id: '', label: t('dns.upstreamAuto')}, ...names.map(id => ({id, label: id}))] : [];
+}
 export function dnsQueryView(
   result: DnsQueryResponse | null,
   resources: Capabilities['resources'] | undefined,
@@ -101,9 +105,16 @@ export function dnsQueryView(
         answerSeeds: (item.answers ?? []).map(answer =>
           answerAddresses([answer]).length ? {address: answer.data, seed: addressSeed(answer.data, result.domain, item.type)} : null
         )
-      })) ?? [],
-    tabs: dnsTabs(resources).map(tab => ({id: tab.id, label: t(tab.titleKey)}))
+      })) ?? []
   };
+}
+// The statistics open the page, but a link that filters the log by domain or device opens the log. Without a log a
+// domain opens the query, which cannot use a device. Without the log's tabs the query opens the page: the cache is a
+// listing to browse, not a starting point.
+export function dnsDefaultTab(ids: readonly string[], logged: boolean, params: URLSearchParams): string {
+  if (!ids.includes('log')) return ids.includes('query') ? 'query' : (ids[0] ?? 'query');
+  if (!params.has('domain') && !params.has('device')) return 'stats';
+  return !logged && params.has('domain') && ids.includes('query') ? 'query' : 'log';
 }
 export function dnsCacheView(
   data: DnsCacheList | undefined,
@@ -178,6 +189,8 @@ export function dnsLogView(data: DnsLogList | undefined, enabled: boolean | unde
     totalHelp: data ? {title: t('dns.logTotal', {n: data.total}), text: t('dns.logTotalHelp')} : null,
     // The loaded count only matters while older records remain on the backend.
     loaded: data?.next_cursor ? t('dns.logLoaded', {n: records.length}) : '',
+    // The log itself is empty, whatever the filters: `total` counts its records before them.
+    nothing: data?.total === 0,
     empty: t(enabled === undefined ? 'ui.loading' : enabled ? 'dns.logEmpty' : 'dns.logUnavailable'),
     rows: records.map(record => ({
       id: record.id,

@@ -2,6 +2,7 @@ import {expect, it} from 'vitest';
 import {createMockApi} from '../../../mock';
 import type {ConfigSource, DnsRoutingRule, ReportedCapabilities, RoutingRule} from '../../api/model';
 import {normalizeCapabilities} from '../../api/capabilities';
+import {dnsListShown, dnsPipelineLists} from '../../dae/ruleText';
 import {translate, type Translator} from '../../i18n';
 import {
   addRuleReason,
@@ -12,7 +13,10 @@ import {
   dictionaryView,
   distributionView,
   dnsDictionaryView,
+  dnsPipelineCondition,
+  dnsPipelineView,
   dnsView,
+  hitsCounted,
   queryView,
   evaluationView,
   removalView,
@@ -34,6 +38,26 @@ it('labels the dictionary caption with a translated term and the unchanged gener
   expect(translate('zh-TW', 'rule.dictionaryCaption', {n: 2, generation: 'gen-77'})).toMatch(/世代 gen-77$/);
   expect(translate('zh-CN', 'ui.generation')).toBe('世代');
   expect(translate('zh-TW', 'ui.generation')).toBe('世代');
+});
+
+it.each([
+  ['on', undefined, false, true],
+  ['off', undefined, true, false],
+  ['auto', undefined, true, true],
+  ['auto', undefined, false, false],
+  // The settings are newer than the capabilities.
+  ['auto', {allowed: true, mode: 'off', active: false}, true, false],
+  ['off', {allowed: true, mode: 'auto', active: false}, true, true],
+  ['on', {allowed: false, mode: 'on', active: false}, true, false]
+] as const)('knows whether flows recorded %s with settings %o and demand %s count the hits', async (recording, recorder, demanded, expected) => {
+  const {resources} = await createMockApi().capabilities();
+  expect(hitsCounted({...resources, flows: {...resources.flows, recording}}, recorder, demanded)).toBe(expected);
+});
+
+it('counts no hits without flows, and says nothing while loading', async () => {
+  const {resources} = await createMockApi().capabilities();
+  expect(hitsCounted({...resources, flows: {available: false}}, undefined, true)).toBe(false);
+  expect(hitsCounted(undefined, undefined, false)).toBe(true);
 });
 
 it('lists the first place and the end first in the position picker, and finds the others by their rule', async () => {
@@ -456,4 +480,73 @@ it('keeps marked include rules editable in Rules', async () => {
   expect(row.sourceQuery).toBeTruthy();
   expect(row.removable).toBe(true);
   expect(row.editReason).toBeNull();
+});
+
+it('lists the flat DNS pipeline and leaves out the unwritten request and response lists beside it', async () => {
+  const api = createMockApi();
+  const [dns, config] = await Promise.all([api.dnsRules(), api.config()]);
+  expect(dnsPipelineLists(dns)).toEqual([]);
+  expect([dnsListShown(dns, 'request'), dnsListShown(dns, 'response')]).toEqual([true, true]);
+  const source = {file: 'config.dae', source_id: config.sources[0].id, line: 30, column: 5};
+  const row = (index: number, kind: 'rule' | 'fallback', expression: string) => ({index, kind, expression, target: '[]', source});
+  const flat = {
+    ...dns,
+    request: [{...dns.request.at(-1)!, source: null}],
+    response: [{...dns.response.at(-1)!, source: null}],
+    routing: [row(0, 'rule', 'qname(geosite: cn) -> cn_direct -> ttl(60)'), row(1, 'fallback', 'fallback: smart_cn')],
+    resolvers: [
+      {resolver: 'smart_cn', response: [row(0, 'rule', 'rcode(servfail) -> reject')]},
+      {resolver: 'quiet', response: []}
+    ]
+  };
+  expect([dnsListShown(flat, 'request'), dnsListShown(flat, 'response')]).toEqual([false, false]);
+  const lists = dnsPipelineLists(flat);
+  expect(lists.map(list => [list.id, t(list.titleKey, {name: list.resolver})])).toEqual([
+    ['routing', 'DNS routing rules'],
+    ['resolver:smart_cn', 'Response rules of resolver smart_cn']
+  ]);
+  const view = dnsPipelineView(lists[0], flat.generation_id, config.sources, t, 'en');
+  expect(view.rows.map(item => [item.id, item.number, item.expression, item.outbound, item.position, item.removable])).toEqual([
+    ['routing:0', '1', 'qname(geosite: cn)', 'cn_direct -> ttl(60)', 'config.dae:30', false],
+    ['routing:fallback', '—', 'fallback: smart_cn', 'smart_cn', 'config.dae:30', false]
+  ]);
+  expect(view.rows[0].sourceQuery).toContain('line=30');
+});
+
+it('edits the flat DNS routing list only, and refuses subtag there', async () => {
+  const [base] = (await createMockApi().config()).sources;
+  const content =
+    "dns {\n  upstream {\n    alidns: 'udp://223.5.5.5:53'\n  }\n  resolver {\n    smart: alidns\n  }\n  routing {\n    qtype(A) -> smart -> ttl(60)\n    fallback: smart\n  }\n}\n";
+  const sources: ConfigSource[] = [{...base, content, writable: true}];
+  const row = (index: number, kind: 'rule' | 'fallback', expression: string, line: number) => ({
+    rule_id: `routing:${index}`,
+    index,
+    kind,
+    expression,
+    target: '[]',
+    source: {file: 'config.dae', source_id: base.id, line, column: 5}
+  });
+  const rules = [row(0, 'rule', 'qtype(A) -> smart -> ttl(60)', 9), row(1, 'fallback', 'fallback: smart', 10)];
+  const list = {id: 'routing', titleKey: 'rule.dns.routing', noteKey: 'rule.dns.requestNote', resolver: '', rules} as const;
+  const view = dnsPipelineView({...list, rules}, 'g', sources, t, 'en');
+  expect(view.rows.map(row => [row.removable, row.editReason])).toEqual([
+    [true, null],
+    [false, null]
+  ]);
+  expect(view.positions.map(position => position.id)).toEqual(['end', 'routing:0']);
+  expect(view.outbounds.map(({id}) => id)).toEqual(['alidns', 'smart', 'asis', 'reject', 'reject(nodata)', 'reject(nxdomain)', 'reject(refused)']);
+  // A list without a fallback takes rules at the end of its block; one whose fallback cannot be located does not.
+  const open = [{...sources[0], content: content.replace('    fallback: smart\n', '')}];
+  expect(dnsPipelineView({...list, rules: rules.slice(0, 1)}, 'g', open, t, 'en').positions.map(position => position.id)).toEqual(['end', 'routing:0']);
+  expect(dnsPipelineView({...list, rules}, 'g', open, t, 'en').positions.map(position => position.id)).toEqual(['routing:0']);
+  const other = dnsPipelineView({...list, id: 'node_host', rules}, 'g', sources, t, 'en');
+  expect([other.rows[0].removable, other.positions, other.outbounds]).toEqual([false, [], []]);
+  const typed = (raw: string) => ruleDraftView('qtype', '', false, '', raw, t, ['qtype'], dnsPipelineCondition).valid;
+  expect(['ingress(bind)', 'qname(subtag)', 'subtag(a)', 'qtype(A) && !subtag(a)', 'qtype(A)&&subtag (a)'].map(typed)).toEqual([
+    true,
+    true,
+    false,
+    false,
+    false
+  ]);
 });

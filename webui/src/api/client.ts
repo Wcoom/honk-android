@@ -327,6 +327,10 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
     usage: async (query, signal) => read(await client.GET('/api/v1/x-honk/runtime/usage', {params: {query}, signal})),
     // The route is not in the generated paths until the embed-v2 contract lands.
     exitIp: async (body, signal) => read(await client.POST('/api/v1/x-honk/exit-ip' as never, {body, signal} as never)) as ExitIpResult,
+    previewNodeLinks: async (text, signal) => read(await client.POST('/api/v1/x-honk/nodes/preview', {body: {text}, signal})),
+    nodeShareLink: async (id, signal) => read(await client.GET('/api/v1/x-honk/nodes/{node_id}/share-link', {params: {path: {node_id: id}}, signal})),
+    dnsStats: async signal => read(await client.GET('/api/v1/x-honk/dns/stats', {signal})),
+    dnsUpstreams: async signal => read(await client.GET('/api/v1/x-honk/dns/upstreams', {signal})),
     datapath: async (detail, signal) => read(await client.GET('/api/v1/datapath', {params: {query: {detail}}, signal})),
     runtimeMemory: async signal => read(await client.GET('/api/v1/runtime/memory', {signal})),
     nodes: async (query, signal) => read(await client.GET('/api/v1/nodes', {params: {query}, signal})),
@@ -394,8 +398,12 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
     configRevision: async (config, revision, signal) => read(await client.GET(config.paths.revision, {params: {path: {revision}}, signal})),
     renameConfigRevision: async (config, revision, name, signal) =>
       read(await client.PATCH(config.paths.revision, {params: {path: {revision}}, body: {name}, signal})),
-    activateConfigRevision: async (config, revision, signal) =>
-      accepted(await writesConfig(starts.POST(config.paths.activate, {signal, params: {path: {revision}}}))),
+    activateConfigRevision: async (config, revision, signal, head) =>
+      accepted(
+        await writesConfig(
+          starts.POST(config.paths.activate, {signal, params: {path: {revision}}, headers: head == null ? undefined : {'If-Match': `"${head}"`}})
+        )
+      ),
     coreUpdateStatus: async (refresh = false, signal) => {
       const url = resolveHref('/api/v1/x-honk/core/update' + (refresh ? '?refresh=1' : ''));
       const response = await send(new Request(url, {headers, cache: 'no-store', signal}), undefined, false, refresh ? 30_000 : undefined);

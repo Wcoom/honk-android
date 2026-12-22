@@ -25,6 +25,7 @@ import Close from '../../ui/icons/Close';
 import Edit from '../../ui/icons/Edit';
 import FileText from '../../ui/icons/FileText';
 import {Coverage} from '../shared/Coverage';
+import {MissingLine} from '../shared/MissingData';
 import {BackendText} from '../shared/BackendText';
 import type {PageProps} from '../../shell/routes';
 import {ruleListSkeleton} from './skeleton';
@@ -116,7 +117,7 @@ export function RuleDictionary({view, viewSwitch}: {view: DictionaryModel; viewS
   });
   const {canWrite, busy} = view;
   const highlighted = useLandingHighlight(view.landed);
-  const {target, hits} = view.copy;
+  const {target, hits, wideTarget} = view.copy;
   const editable = canWrite && !!view.openEdit;
   // A link to review the held rules moves focus, and so the view, to their section once it is shown.
   const heldRef = useRef<HTMLElement>(null);
@@ -140,7 +141,7 @@ export function RuleDictionary({view, viewSwitch}: {view: DictionaryModel; viewS
         id: 'outbound',
         label: target,
         minWidth: 100,
-        grow: 0,
+        grow: wideTarget ? 3 : 0,
         drop: 4,
         render: row => (
           <span className="rp-chain">
@@ -205,7 +206,7 @@ export function RuleDictionary({view, viewSwitch}: {view: DictionaryModel; viewS
         )
       }
     ],
-    [t, canWrite, editable, busy, target, hits]
+    [t, canWrite, editable, busy, target, hits, wideTarget]
   );
   // The row's menu offers the actions its buttons do, for that row.
   const rowMenu = useMemo(
@@ -280,6 +281,7 @@ export function RuleDictionary({view, viewSwitch}: {view: DictionaryModel; viewS
         </Card>
       )}
       <ErrorMessage error={view.error} onRetry={view.retry} />
+      {view.missing && <MissingLine alert missing={view.missing} />}
       <DataTable
         label={view.copy.label}
         loading={view.loading}
@@ -340,7 +342,11 @@ function Distribution({view, viewSwitch}: {view: Model; viewSwitch?: ReactNode})
         {viewSwitch}
       </Toolbar>
       <ErrorMessage error={view.error} onRetry={view.retry} />
-      <DataTable label={t('rule.listTitle')} loading={view.loading} rows={table.rows} fit empty={table.empty} cols={columns} />
+      {view.missing ? (
+        <MissingLine missing={view.missing} />
+      ) : (
+        <DataTable label={t('rule.listTitle')} loading={view.loading} rows={table.rows} fit empty={table.empty} cols={columns} />
+      )}
     </div>
   );
 }
