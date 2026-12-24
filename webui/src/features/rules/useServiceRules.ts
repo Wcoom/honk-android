@@ -14,7 +14,7 @@ import {
   pendingRules,
   useCapabilities,
   usePendingRules,
-  useConfig,
+  useSectionConfig,
   useDnsRules,
   useGroups,
   useRules,
@@ -22,7 +22,7 @@ import {
   type PendingFailure
 } from '../../store';
 import {failureToast} from '../shared/pending';
-import {ruleOutbounds} from '../shared/rule';
+import {ruleOutbounds, ruleRefusal} from '../shared/rule';
 import {ruleWritten} from '../shared/ruleNotice';
 import {usePendingApply} from '../shared/usePendingApply';
 import {sectionSourceHref} from '../shared/link';
@@ -71,7 +71,7 @@ export function useServiceRules({go, query}: PageProps): ServiceRulesModel {
   const resources = useCapabilities().data?.resources;
   const available = offered(resources, 'rules', {whileLoading: false}) && offered(resources, 'config', {whileLoading: false});
   const open = new URLSearchParams(query).get('service') === 'add';
-  const config = useConfig(available && open);
+  const config = useSectionConfig(available && open);
   const rules = useRules(available && open);
   const dnsAvailable = offered(resources, 'dns_rules', {whileLoading: false});
   const dns = useDnsRules(available && open && dnsAvailable);
@@ -107,7 +107,13 @@ export function useServiceRules({go, query}: PageProps): ServiceRulesModel {
   });
   const loading = !config.data || !rules.data || (dnsAvailable && !dns.data) || (hasGroups && !groups.data) || (settings.loading && !settings.data);
   const stale = config.data?.generation_id !== rules.data?.generation_id || (dnsAvailable && dns.data?.generation_id !== config.data?.generation_id);
-  const refusal = loading ? null : draft.refusal || !resources?.config.writable ? t('rule.service.refused') : stale ? t('rule.stale') : null;
+  const refusal = loading
+    ? null
+    : draft.refusal || !resources?.config.writable
+      ? t(ruleRefusal(rules.data?.rules ?? [], sources))
+      : stale
+        ? t('rule.stale')
+        : null;
   const disabled = loading || !!refusal || !draft.rules.length || !sections.some(section => section.items.some(item => item.id === outbound));
   const retry = () => {
     config.refetch();
@@ -153,8 +159,14 @@ export function useServiceRules({go, query}: PageProps): ServiceRulesModel {
       return;
     }
     if (current()) close();
-    if (outcome.failure) toast(...failureToast(outcome.failure));
-    else {
+    if (outcome.failure) {
+      // The rules left are held, as the failure says.
+      if (outcome.left.length) {
+        outcome.left.forEach(rule => pendingRules.add(rule));
+        pendingRules.fail(outcome.failure);
+      }
+      toast(...failureToast(outcome.failure));
+    } else {
       const notice = ruleWritten('rule.applied', t, outcome.written);
       toast('positive', notice.text, {detail: notice.detail});
     }

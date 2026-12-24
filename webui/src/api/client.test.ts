@@ -21,8 +21,10 @@ afterEach(() => {
 describe('native transport', () => {
   it.each([
     {name: 'source replacement', call: (api: Api) => api.replaceConfigSource('main', 'routing {}', '"digest"')},
+    {name: 'section replacement', call: (api: Api) => api.replaceConfigSection('main', 'routing', 'routing {}', '"digest"')},
     {name: 'source creation', call: (api: Api) => api.createConfigSource('new.dae', 'routing {}')},
     {name: 'group patch', call: (api: Api) => api.patchGroup('proxy', [], '"40"')},
+    {name: 'group creation', call: (api: Api) => api.createGroup({name: 'g', policy: {kind: 'score', native: 'score'}, member_ids: ['edge']})},
     {name: 'node creation', call: (api: Api) => api.createNode({name: 'edge', link: 'ss://node'})},
     {name: 'node deletion', call: (api: Api) => api.deleteNode('edge')},
     {name: 'group deletion', call: (api: Api) => api.deleteGroup('proxy')},

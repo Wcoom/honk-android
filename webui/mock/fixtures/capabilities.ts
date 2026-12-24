@@ -8,6 +8,7 @@ const extensions = {
     config_export: {available: true},
     config_import: {available: true, replace_required: true},
     config_revisions: {available: true, can_activate: true, max_revisions: 50},
+    config_section_edit: {available: true},
     core_update: {
       available: true,
       can_apply: true,
@@ -78,7 +79,14 @@ export const capabilities: Capabilities = {
     },
     rules: {available: true, max_rules: 4096},
     // create is true because the demo's main source includes config.d/*.dae.
-    config: {available: true, writable: true, create: true, max_bytes: 1048576, max_sources: 32, 'x-honk': compatibility},
+    config: {
+      available: true,
+      writable: true,
+      create: true,
+      max_bytes: 1048576,
+      max_sources: 32,
+      'x-honk': {section_edit: ['routing', 'dns'], ...compatibility}
+    },
     config_validate: {available: true, modes: ['syntax', 'full'], max_bytes: 1048576, max_sources: 32, 'x-honk': compatibility},
     logs: {
       available: true,
@@ -104,7 +112,7 @@ export const capabilities: Capabilities = {
         'geodata'
       ]
     },
-    groups: {available: true, config_patch: true, selection: true, max_patch_operations: 32, can_delete: true},
+    groups: {available: true, config_patch: true, selection: true, max_patch_operations: 32, can_delete: true, can_create: true},
     probes: {
       available: true,
       targets: ['node', 'group'],
@@ -177,7 +185,7 @@ export const capabilitiesBase: Capabilities = {
   profiles: ['base'],
   resources: {
     ...standardResources,
-    groups: {...capabilities.resources.groups, config_patch: false, can_delete: false},
+    groups: {...capabilities.resources.groups, config_patch: false, can_delete: false, can_create: false},
     runtime_outbounds: {available: false},
     traffic_history: {available: false},
     memory_history: {available: false},

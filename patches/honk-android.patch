@@ -1,5 +1,5 @@
 diff --git a/ci/ebpf-objects.sh b/ci/ebpf-objects.sh
-index f7f4aeeb4edaf7242f66d7208bf9bfdfb6b85c14..cfd31d82fa26b7598cd884e6d7f93e6150ea523d 100755
+index f7f4aee..cfd31d8 100755
 --- a/ci/ebpf-objects.sh
 +++ b/ci/ebpf-objects.sh
 @@ -18,8 +18,8 @@ trap 'exit 1' HUP INT TERM
@@ -59,7 +59,7 @@ index f7f4aeeb4edaf7242f66d7208bf9bfdfb6b85c14..cfd31d82fa26b7598cd884e6d7f93e61
          receipt "$name" "$staged" > "$staging/$name.receipt"
          mv "$staged" "$bundle/$name"
 diff --git a/crates/honk-config/src/config.rs b/crates/honk-config/src/config.rs
-index a04729d0331be39b6c1d20f84b5a41a1eebe29e6..e8cb20c42a208a4c87d2cfaf21bc4b61d9abad20 100644
+index a04729d..e8cb20c 100644
 --- a/crates/honk-config/src/config.rs
 +++ b/crates/honk-config/src/config.rs
 @@ -231,7 +231,9 @@ impl GlobalConfig {
@@ -460,7 +460,7 @@ index a04729d0331be39b6c1d20f84b5a41a1eebe29e6..e8cb20c42a208a4c87d2cfaf21bc4b61
  
  /// Parse `/proc/net/route` and select a real destination/mask-zero route.
 diff --git a/crates/honk-config/src/experimental.rs b/crates/honk-config/src/experimental.rs
-index 5a24c36297b7f57e7b9e69538c2eb12ca4e47861..f4e21bc718a7dccb4f04f5b84456a1c536e4c243 100644
+index 5a24c36..f4e21bc 100644
 --- a/crates/honk-config/src/experimental.rs
 +++ b/crates/honk-config/src/experimental.rs
 @@ -157,6 +157,13 @@ impl NativeApiConfig {
@@ -491,7 +491,7 @@ index 5a24c36297b7f57e7b9e69538c2eb12ca4e47861..f4e21bc718a7dccb4f04f5b84456a1c5
          }
          if self.password_auth && !self.secret.is_empty() {
 diff --git a/crates/honk-config/src/parser/source_edit/compat.rs b/crates/honk-config/src/parser/source_edit/compat.rs
-index 9875eac1d493f2aaa86f9af49c3c75057d35842b..354761b1eea0c853260c88b40bc033b00d94a17e 100644
+index 9875eac..354761b 100644
 --- a/crates/honk-config/src/parser/source_edit/compat.rs
 +++ b/crates/honk-config/src/parser/source_edit/compat.rs
 @@ -236,8 +236,10 @@ impl<'d> Declarations<'d> {
@@ -508,7 +508,7 @@ index 9875eac1d493f2aaa86f9af49c3c75057d35842b..354761b1eea0c853260c88b40bc033b0
                  | Table | Priority => (Some(HostOwned), true),
                  Enabled | Listen | Secret | Password | Anonymous | Origins | Hosts | Ui | Write => {
 diff --git a/crates/honk-config/tests/datapath/host.rs b/crates/honk-config/tests/datapath/host.rs
-index f814bc5a18c68589538080367803a01c620e685f..650527bdc7108bee401136220af730110ef3d83f 100644
+index f814bc5..650527b 100644
 --- a/crates/honk-config/tests/datapath/host.rs
 +++ b/crates/honk-config/tests/datapath/host.rs
 @@ -269,9 +269,11 @@ fn removed_host_xsk_mode_reports_migration_in_each_format() {
@@ -535,7 +535,7 @@ index f814bc5a18c68589538080367803a01c620e685f..650527bdc7108bee401136220af73011
          let datapath = datapath.xdp().unwrap();
          assert!(datapath.lan.is_empty() && datapath.wan.is_empty());
 diff --git a/crates/honk-config/tests/diagnostics/validation.rs b/crates/honk-config/tests/diagnostics/validation.rs
-index 80291b387c44db4fd2823050cab0486a15424666..312cb958711a44242e0d422a640f29da5bbc426f 100644
+index 80291b3..312cb95 100644
 --- a/crates/honk-config/tests/diagnostics/validation.rs
 +++ b/crates/honk-config/tests/diagnostics/validation.rs
 @@ -767,6 +767,8 @@ mod native_api {
@@ -564,7 +564,7 @@ index 80291b387c44db4fd2823050cab0486a15424666..312cb958711a44242e0d422a640f29da
              let config = parse_dae_config_with_detailed_diagnostics(
                  &format!("global {{ so_mark_from_dae: {value} }}"),
 diff --git a/crates/honk-core/src/audit/transport.rs b/crates/honk-core/src/audit/transport.rs
-index 7c0804b6249bb9762eb190e936a49f198c98114f..3aeee5198200bad3844d418257408f1ba726f593 100644
+index 7c0804b..3aeee51 100644
 --- a/crates/honk-core/src/audit/transport.rs
 +++ b/crates/honk-core/src/audit/transport.rs
 @@ -41,7 +41,7 @@ impl Connector for TcpConnector {
@@ -577,7 +577,7 @@ index 7c0804b6249bb9762eb190e936a49f198c98114f..3aeee5198200bad3844d418257408f1b
          let stream = tokio::net::TcpSocket::from_std_stream(fd.into())
              .connect(self.target)
 diff --git a/crates/honk-core/src/clash_api.rs b/crates/honk-core/src/clash_api.rs
-index 3a3f8af653d6ee166073423dcbb766905b61881d..0b0cad5b14b49a0ca1e1f5d1d677f9cd7451ce39 100644
+index 3a3f8af..0b0cad5 100644
 --- a/crates/honk-core/src/clash_api.rs
 +++ b/crates/honk-core/src/clash_api.rs
 @@ -1447,8 +1447,10 @@ async fn traffic_totals(s: &ClashState) -> (u64, u64) {
@@ -647,7 +647,7 @@ index 3a3f8af653d6ee166073423dcbb766905b61881d..0b0cad5b14b49a0ca1e1f5d1d677f9cd
              let frame = Arc::new(Bytes::from(
                  serde_json::json!({
 diff --git a/crates/honk-core/src/connection_tracker.rs b/crates/honk-core/src/connection_tracker.rs
-index c6e4487d4b0ae2debee02ef382424d650ea3eb0b..25a3e2d8d83a05d915e79a875373c8beb59ef739 100644
+index c6e4487..25a3e2d 100644
 --- a/crates/honk-core/src/connection_tracker.rs
 +++ b/crates/honk-core/src/connection_tracker.rs
 @@ -144,10 +144,25 @@ impl CloseAction {
@@ -677,7 +677,7 @@ index c6e4487d4b0ae2debee02ef382424d650ea3eb0b..25a3e2d8d83a05d915e79a875373c8be
  
  struct TrackedConnection {
 diff --git a/crates/honk-core/src/connection_tracker/observers.rs b/crates/honk-core/src/connection_tracker/observers.rs
-index f9ce546ce2f2c5dc3edbb6ebf6902109993a4c9e..1bf949ab24193c9fd9762809e530c7382c5615e8 100644
+index f9ce546..1bf949a 100644
 --- a/crates/honk-core/src/connection_tracker/observers.rs
 +++ b/crates/honk-core/src/connection_tracker/observers.rs
 @@ -22,12 +22,32 @@ impl ConnectionTracker {
@@ -714,7 +714,7 @@ index f9ce546ce2f2c5dc3edbb6ebf6902109993a4c9e..1bf949ab24193c9fd9762809e530c738
          &self,
          generation: u64,
 diff --git a/crates/honk-core/src/control/cache.rs b/crates/honk-core/src/control/cache.rs
-index aa701fb79d814a88f6fe55fdba4317ff5040c30c..5c3c97345aa9c9562ac4558a3948989a75065285 100644
+index aa701fb..5c3c973 100644
 --- a/crates/honk-core/src/control/cache.rs
 +++ b/crates/honk-core/src/control/cache.rs
 @@ -217,6 +217,8 @@ impl ControlPlane {
@@ -785,7 +785,7 @@ index aa701fb79d814a88f6fe55fdba4317ff5040c30c..5c3c97345aa9c9562ac4558a3948989a
                      _ = &mut stop => break,
                      _ = interval.tick() => {}
 diff --git a/crates/honk-core/src/control/connection/observation.rs b/crates/honk-core/src/control/connection/observation.rs
-index 29dba64746e00d5e717d781681b5d3f1b40c6b92..6f2f28895aed7037ceba681f54635ebb129fcab8 100644
+index 29dba64..6f2f288 100644
 --- a/crates/honk-core/src/control/connection/observation.rs
 +++ b/crates/honk-core/src/control/connection/observation.rs
 @@ -779,6 +779,29 @@ impl ConnectionObservation {
@@ -868,7 +868,7 @@ index 29dba64746e00d5e717d781681b5d3f1b40c6b92..6f2f28895aed7037ceba681f54635ebb
          crate::sniffing::TrafficType::Tls => Some(DomainSource::TlsSni),
          crate::sniffing::TrafficType::Http => Some(DomainSource::HttpHost),
 diff --git a/crates/honk-core/src/control/connection/routing.rs b/crates/honk-core/src/control/connection/routing.rs
-index 143ac7cf8e42f6e2eaec5e43bc88abe4ea9d33d1..bd560e11b96951dde7acd9b79ad11a0eb2dcd593 100644
+index 143ac7c..bd560e1 100644
 --- a/crates/honk-core/src/control/connection/routing.rs
 +++ b/crates/honk-core/src/control/connection/routing.rs
 @@ -570,6 +570,104 @@ impl ControlPlaneHandle {
@@ -1225,7 +1225,7 @@ index 143ac7cf8e42f6e2eaec5e43bc88abe4ea9d33d1..bd560e11b96951dde7acd9b79ad11a0e
  
  #[cfg(all(test, target_os = "linux"))]
 diff --git a/crates/honk-core/src/control/connection/sniffed_domain_routing_tests.rs b/crates/honk-core/src/control/connection/sniffed_domain_routing_tests.rs
-index 3be48245061cc4ab51fc25e803b8dffdc78c8cdd..aa754fbcee9083a2efc5992dae12097f7f082c48 100644
+index 3be4824..aa754fb 100644
 --- a/crates/honk-core/src/control/connection/sniffed_domain_routing_tests.rs
 +++ b/crates/honk-core/src/control/connection/sniffed_domain_routing_tests.rs
 @@ -333,3 +333,57 @@ async fn verification_privacy_and_family_priority_drive_wire_actions() -> anyhow
@@ -1287,7 +1287,7 @@ index 3be48245061cc4ab51fc25e803b8dffdc78c8cdd..aa754fbcee9083a2efc5992dae12097f
 +    Ok(())
 +}
 diff --git a/crates/honk-core/src/control/connection/tcp.rs b/crates/honk-core/src/control/connection/tcp.rs
-index 66ce747d2232b0ad3cba13448447842867ac5a00..5bd5f474e4dcdb6bacfb923e6378dbb520f5885d 100644
+index 66ce747..5bd5f47 100644
 --- a/crates/honk-core/src/control/connection/tcp.rs
 +++ b/crates/honk-core/src/control/connection/tcp.rs
 @@ -792,6 +792,7 @@ impl ControlPlaneHandle {
@@ -1327,7 +1327,7 @@ index 66ce747d2232b0ad3cba13448447842867ac5a00..5bd5f474e4dcdb6bacfb923e6378dbb5
                      )
                  } else {
 diff --git a/crates/honk-core/src/control/connection/tcp_native_flow_tests/recording.rs b/crates/honk-core/src/control/connection/tcp_native_flow_tests/recording.rs
-index abd19ddea97dfe816d4d3765e20bebb30e967d96..9aa9d873b4457aa51d6e7cf16365d32cdc18c724 100644
+index abd19dd..9aa9d87 100644
 --- a/crates/honk-core/src/control/connection/tcp_native_flow_tests/recording.rs
 +++ b/crates/honk-core/src/control/connection/tcp_native_flow_tests/recording.rs
 @@ -332,6 +332,13 @@ async fn native_tcp_lost_leaf_capture_does_not_invent_physical_routing_provenanc
@@ -1507,7 +1507,7 @@ index abd19ddea97dfe816d4d3765e20bebb30e967d96..9aa9d873b4457aa51d6e7cf16365d32c
 +    .await?
 +}
 diff --git a/crates/honk-core/src/control/connection/udp.rs b/crates/honk-core/src/control/connection/udp.rs
-index 43cc4bda09d2d1e1f7d041b8886d182b74a288d5..b3a9dc9abc79b42b5f88731ece255e6d833e93a8 100644
+index 43cc4bd..b3a9dc9 100644
 --- a/crates/honk-core/src/control/connection/udp.rs
 +++ b/crates/honk-core/src/control/connection/udp.rs
 @@ -447,6 +447,7 @@ impl ControlPlaneHandle {
@@ -1598,7 +1598,7 @@ index 43cc4bda09d2d1e1f7d041b8886d182b74a288d5..b3a9dc9abc79b42b5f88731ece255e6d
                      registration.entry(
                          registration.flow.map_or_else(uuid::Uuid::new_v4, |f| f.key),
 diff --git a/crates/honk-core/src/control/dns_control.rs b/crates/honk-core/src/control/dns_control.rs
-index 3b0c216dfd9fa68159d81b75ae9df79f86cb91c3..849589ae5038dc78438ca933ef26d9822eadbb37 100644
+index 3b0c216..849589a 100644
 --- a/crates/honk-core/src/control/dns_control.rs
 +++ b/crates/honk-core/src/control/dns_control.rs
 @@ -264,6 +264,16 @@ impl DnsController {
@@ -1628,7 +1628,7 @@ index 3b0c216dfd9fa68159d81b75ae9df79f86cb91c3..849589ae5038dc78438ca933ef26d982
                      );
                      break 'failed build_dns_servfail(query.wire);
 diff --git a/crates/honk-core/src/control/janitor.rs b/crates/honk-core/src/control/janitor.rs
-index 0f3f3155f3c122c42716efa8d3460fa6741306e1..0b09f42a0266e7cc00ec4befd87c169dcfd40ccb 100644
+index 0f3f315..0b09f42 100644
 --- a/crates/honk-core/src/control/janitor.rs
 +++ b/crates/honk-core/src/control/janitor.rs
 @@ -35,8 +35,10 @@ use tokio::sync::RwLock;
@@ -1686,7 +1686,7 @@ index 0f3f3155f3c122c42716efa8d3460fa6741306e1..0b09f42a0266e7cc00ec4befd87c169d
  
                  let now = tokio::time::Instant::now();
 diff --git a/crates/honk-core/src/control/janitor/tick.rs b/crates/honk-core/src/control/janitor/tick.rs
-index 2eed2420ef964494cc18f316dcac12c4855d4bea..8931aa9b28135ae38107c18aa4f60d51f08b1e14 100644
+index 2eed242..8931aa9 100644
 --- a/crates/honk-core/src/control/janitor/tick.rs
 +++ b/crates/honk-core/src/control/janitor/tick.rs
 @@ -42,6 +42,14 @@ impl TickState {
@@ -1764,7 +1764,7 @@ index 2eed2420ef964494cc18f316dcac12c4855d4bea..8931aa9b28135ae38107c18aa4f60d51
          if state.last_health_check + Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS) <= now {
              self.check_map_health(utilizations, state.aux_scan_results, &mut state.health)
 diff --git a/crates/honk-core/src/control/lifecycle/tc.rs b/crates/honk-core/src/control/lifecycle/tc.rs
-index 6775e2690508a0bf716139b04c0d81be785979ef..9c1e7ea3a9887113af346a2c49f5c3893f78f709 100644
+index 6775e26..9c1e7ea 100644
 --- a/crates/honk-core/src/control/lifecycle/tc.rs
 +++ b/crates/honk-core/src/control/lifecycle/tc.rs
 @@ -347,7 +347,12 @@ impl ControlPlane {
@@ -1782,7 +1782,7 @@ index 6775e2690508a0bf716139b04c0d81be785979ef..9c1e7ea3a9887113af346a2c49f5c389
          let unconfirmed: Vec<_> = addresses
              .into_iter()
 diff --git a/crates/honk-core/src/control/reload/transaction.rs b/crates/honk-core/src/control/reload/transaction.rs
-index 7b990907f9a2ecd217a60def9ed03e48775cdc0e..e643024a344aeb7f03ab1b8e4ab38a1fec630660 100644
+index 7b99090..e643024 100644
 --- a/crates/honk-core/src/control/reload/transaction.rs
 +++ b/crates/honk-core/src/control/reload/transaction.rs
 @@ -1031,6 +1031,12 @@ impl<'a> Fenced<'a> {
@@ -1822,7 +1822,7 @@ index 7b990907f9a2ecd217a60def9ed03e48775cdc0e..e643024a344aeb7f03ab1b8e4ab38a1f
                  && let Some(owner) = &plane.native_owner
              {
 diff --git a/crates/honk-core/src/control/reload/warm.rs b/crates/honk-core/src/control/reload/warm.rs
-index 1dfcafd8470e2564151f7650edc378bd93d0f1a8..4671c4fc247e6acc86d0c1f2b8c737ddb6e48472 100644
+index 1dfcafd..4671c4f 100644
 --- a/crates/honk-core/src/control/reload/warm.rs
 +++ b/crates/honk-core/src/control/reload/warm.rs
 @@ -18,6 +18,8 @@ impl WarmTask {
@@ -1901,7 +1901,7 @@ index 1dfcafd8470e2564151f7650edc378bd93d0f1a8..4671c4fc247e6acc86d0c1f2b8c737dd
  }
  
 diff --git a/crates/honk-core/src/control/reload_tests.rs b/crates/honk-core/src/control/reload_tests.rs
-index eb4944d4df463c932c3214d9515608eb917cd556..0760cb7a1b89641b7e50d21bca8fb7f60185ad88 100644
+index eb4944d..0760cb7 100644
 --- a/crates/honk-core/src/control/reload_tests.rs
 +++ b/crates/honk-core/src/control/reload_tests.rs
 @@ -1919,6 +1919,42 @@ async fn native_generation_is_reloading_until_the_activation_returns() {
@@ -1948,7 +1948,7 @@ index eb4944d4df463c932c3214d9515608eb917cd556..0760cb7a1b89641b7e50d21bca8fb7f6
      honk_outbound::group::ScoreSelectionContext {
          network: honk_outbound::group::SelectionNetwork::Tcp,
 diff --git a/crates/honk-core/src/control/routing_matcher.rs b/crates/honk-core/src/control/routing_matcher.rs
-index be48cf72a3dfc7f955530b505e807adff61f0dec..0e69e1124771f570b2c600bae2559ffb55e7e15d 100644
+index be48cf7..0e69e11 100644
 --- a/crates/honk-core/src/control/routing_matcher.rs
 +++ b/crates/honk-core/src/control/routing_matcher.rs
 @@ -367,6 +367,65 @@ impl RoutingPushPlan {
@@ -2018,7 +2018,7 @@ index be48cf72a3dfc7f955530b505e807adff61f0dec..0e69e1124771f570b2c600bae2559ffb
          self.trace_enabled
      }
 diff --git a/crates/honk-core/src/control/routing_matcher/codegen.rs b/crates/honk-core/src/control/routing_matcher/codegen.rs
-index 3dc4c4af671323ed35076406eb56dbe9a6885a36..314b9a9a2c83f72b51aedbf29600883884318f6c 100644
+index 3dc4c4a..314b9a9 100644
 --- a/crates/honk-core/src/control/routing_matcher/codegen.rs
 +++ b/crates/honk-core/src/control/routing_matcher/codegen.rs
 @@ -20,7 +20,7 @@ use honk_ebpf_common::{
@@ -2939,7 +2939,7 @@ index 3dc4c4af671323ed35076406eb56dbe9a6885a36..314b9a9a2c83f72b51aedbf296008838
              asm.jump(
                  BPF_JLT,
 diff --git a/crates/honk-core/src/control/routing_matcher/codegen/tests.rs b/crates/honk-core/src/control/routing_matcher/codegen/tests.rs
-index 80e9f47a72f4695ca44a188d5ed42bc39c6c675e..afddd782f015852d1db70690bfd1a0a8f0080c4f 100644
+index 80e9f47..afddd78 100644
 --- a/crates/honk-core/src/control/routing_matcher/codegen/tests.rs
 +++ b/crates/honk-core/src/control/routing_matcher/codegen/tests.rs
 @@ -429,3 +429,663 @@ fn assembler_accepts_signed_jump_range_endpoints() {
@@ -3607,7 +3607,7 @@ index 80e9f47a72f4695ca44a188d5ed42bc39c6c675e..afddd782f015852d1db70690bfd1a0a8
 +    }
 +}
 diff --git a/crates/honk-core/src/control/runtime.rs b/crates/honk-core/src/control/runtime.rs
-index 3b50de7fa47ab0e2d79d3e016e034f86651b410f..d8a6624fe5662878ab529dd14bd91c22acd1d0da 100644
+index 3b50de7..d8a6624 100644
 --- a/crates/honk-core/src/control/runtime.rs
 +++ b/crates/honk-core/src/control/runtime.rs
 @@ -74,10 +74,11 @@ pub(super) async fn accept_tcp_with_admission(
@@ -3683,7 +3683,7 @@ index 3b50de7fa47ab0e2d79d3e016e034f86651b410f..d8a6624fe5662878ab529dd14bd91c22
                          info!("refreshing DNS ECS after network change");
                          match self
 diff --git a/crates/honk-core/src/control/sockets.rs b/crates/honk-core/src/control/sockets.rs
-index 51b743c2a58fc707d68e5cd52c69111d69868240..f0faca54a513e522df8dfdbf0b8f5c2a0df1a25a 100644
+index 51b743c..f0faca5 100644
 --- a/crates/honk-core/src/control/sockets.rs
 +++ b/crates/honk-core/src/control/sockets.rs
 @@ -18,9 +18,37 @@ pub(crate) fn probe_socket_marks(mark: u32) -> anyhow::Result<u64> {
@@ -3837,7 +3837,7 @@ index 51b743c2a58fc707d68e5cd52c69111d69868240..f0faca54a513e522df8dfdbf0b8f5c2a
          let trace = trace.ok_or_else(|| io::Error::other("UDP receive trace unavailable"))?;
          self.register_trace(socket, &trace)
 diff --git a/crates/honk-core/src/control/tc_kernel.rs b/crates/honk-core/src/control/tc_kernel.rs
-index 9c10a843f5b3ade7850911f231cbb20f1c90caa3..bc9cbf97c54669ae23a4d12e17369f803ef019d8 100644
+index 9c10a84..bc9cbf9 100644
 --- a/crates/honk-core/src/control/tc_kernel.rs
 +++ b/crates/honk-core/src/control/tc_kernel.rs
 @@ -207,6 +207,13 @@ impl UdpAdmission<'_> {
@@ -3855,7 +3855,7 @@ index 9c10a843f5b3ade7850911f231cbb20f1c90caa3..bc9cbf97c54669ae23a4d12e17369f80
          &self,
          key: &TuplesKey,
 diff --git a/crates/honk-core/src/control/udp_endpoint/retirement.rs b/crates/honk-core/src/control/udp_endpoint/retirement.rs
-index 9720eecc652c1f74ca9a53777db2433188778a13..16601447f80462710e2d009a2f583a22239f5941 100644
+index 9720eec..1660144 100644
 --- a/crates/honk-core/src/control/udp_endpoint/retirement.rs
 +++ b/crates/honk-core/src/control/udp_endpoint/retirement.rs
 @@ -140,6 +140,7 @@ impl EndpointEntry {
@@ -3901,7 +3901,7 @@ index 9720eecc652c1f74ca9a53777db2433188778a13..16601447f80462710e2d009a2f583a22
          );
          Ok(Some(id))
 diff --git a/crates/honk-core/src/control/udp_endpoint/tests/closure.rs b/crates/honk-core/src/control/udp_endpoint/tests/closure.rs
-index 8c54c31aaca9bd17489c1e324601bd4edf7de721..5b21f2bf33f37f8a5d386e3bb0222d03eac751d7 100644
+index 8c54c31..5b21f2b 100644
 --- a/crates/honk-core/src/control/udp_endpoint/tests/closure.rs
 +++ b/crates/honk-core/src/control/udp_endpoint/tests/closure.rs
 @@ -295,6 +295,7 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
@@ -3921,7 +3921,7 @@ index 8c54c31aaca9bd17489c1e324601bd4edf7de721..5b21f2bf33f37f8a5d386e3bb0222d03
              );
              assert_eq!(tracker.close_selected(stale).await, CloseOutcome::Gone);
 diff --git a/crates/honk-core/src/control/udp_endpoint/tests/native_flow_tests.rs b/crates/honk-core/src/control/udp_endpoint/tests/native_flow_tests.rs
-index 59a1058dab46a4c8eb2ceb2b41e139dcd39695f1..76b9c55e4b9e2e4f9afce1a2e1157828205d6621 100644
+index 59a1058..76b9c55 100644
 --- a/crates/honk-core/src/control/udp_endpoint/tests/native_flow_tests.rs
 +++ b/crates/honk-core/src/control/udp_endpoint/tests/native_flow_tests.rs
 @@ -1086,3 +1086,136 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
@@ -4062,7 +4062,7 @@ index 59a1058dab46a4c8eb2ceb2b41e139dcd39695f1..76b9c55e4b9e2e4f9afce1a2e1157828
 +    server.shutdown().await;
 +}
 diff --git a/crates/honk-core/src/control/udp_ingress.rs b/crates/honk-core/src/control/udp_ingress.rs
-index 2b1ec7109d41ab0ec95812d7f60951a8c1e639ae..5ff03a6bfb0984e61c6b74a16646bb919b2c8a56 100644
+index 2b1ec71..5ff03a6 100644
 --- a/crates/honk-core/src/control/udp_ingress.rs
 +++ b/crates/honk-core/src/control/udp_ingress.rs
 @@ -330,7 +330,17 @@ impl UdpLoopState {
@@ -4115,7 +4115,7 @@ index 2b1ec7109d41ab0ec95812d7f60951a8c1e639ae..5ff03a6bfb0984e61c6b74a16646bb91
          &self,
          data: DatagramPayload<'_>,
 diff --git a/crates/honk-core/src/daens.rs b/crates/honk-core/src/daens.rs
-index d11373269d4f5e5b46076d1663d29a82d0a417bf..bc23de707930967b0d92831395f01c7a63ce43db 100644
+index d113732..bc23de7 100644
 --- a/crates/honk-core/src/daens.rs
 +++ b/crates/honk-core/src/daens.rs
 @@ -79,7 +79,14 @@ impl Drop for Dae0Guard {
@@ -4519,7 +4519,7 @@ index d11373269d4f5e5b46076d1663d29a82d0a417bf..bc23de707930967b0d92831395f01c7a
  
  /// Run `f` with the calling thread temporarily switched into the `daens`
 diff --git a/crates/honk-core/src/dns/projection/mod.rs b/crates/honk-core/src/dns/projection/mod.rs
-index 58d1f669ad5cf6b299ac6a3f885c0841c75ec491..dec4aada89746a59fcec1880ffdd1cbf49f3055f 100644
+index 58d1f66..dec4aad 100644
 --- a/crates/honk-core/src/dns/projection/mod.rs
 +++ b/crates/honk-core/src/dns/projection/mod.rs
 @@ -375,6 +375,19 @@ impl RoutingProjection {
@@ -4543,7 +4543,7 @@ index 58d1f669ad5cf6b299ac6a3f885c0841c75ec491..dec4aada89746a59fcec1880ffdd1cbf
      pub(crate) fn packet_bitmap(
          &self,
 diff --git a/crates/honk-core/src/dns/service/name_resolution.rs b/crates/honk-core/src/dns/service/name_resolution.rs
-index 6aeccf4009e8764f9e44da86a08b49ee819a20e1..c214dd961cad7dd86e0c218e21c11cf84878dd3a 100644
+index 6aeccf4..c214dd9 100644
 --- a/crates/honk-core/src/dns/service/name_resolution.rs
 +++ b/crates/honk-core/src/dns/service/name_resolution.rs
 @@ -82,14 +82,10 @@ impl DnsService {
@@ -4564,7 +4564,7 @@ index 6aeccf4009e8764f9e44da86a08b49ee819a20e1..c214dd961cad7dd86e0c218e21c11cf8
          Ok((addresses, used.into_inner()))
      }
 diff --git a/crates/honk-core/src/dns/transport/doh.rs b/crates/honk-core/src/dns/transport/doh.rs
-index 433dd25fe679acb4a3c75b5e4c2808ca6aa09df1..cf4557885e9a13f0b94d1d37e92618336359ac04 100644
+index 433dd25..cf45578 100644
 --- a/crates/honk-core/src/dns/transport/doh.rs
 +++ b/crates/honk-core/src/dns/transport/doh.rs
 @@ -5,9 +5,9 @@
@@ -4711,7 +4711,7 @@ index 433dd25fe679acb4a3c75b5e4c2808ca6aa09df1..cf4557885e9a13f0b94d1d37e9261833
  }
  
 diff --git a/crates/honk-core/src/dns/transport/udp_pool.rs b/crates/honk-core/src/dns/transport/udp_pool.rs
-index 93e6a26f35754bc4da1e2ca58d3d83892966f1b2..b5f0efbb483bccd21adef404e91992c61c7bb009 100644
+index 93e6a26..b5f0efb 100644
 --- a/crates/honk-core/src/dns/transport/udp_pool.rs
 +++ b/crates/honk-core/src/dns/transport/udp_pool.rs
 @@ -89,6 +89,15 @@ fn socket_failed(error: &io::Error) -> bool {
@@ -4844,7 +4844,7 @@ index 93e6a26f35754bc4da1e2ca58d3d83892966f1b2..b5f0efbb483bccd21adef404e91992c6
 +    }
  }
 diff --git a/crates/honk-core/src/dns/upstream_pool/asis.rs b/crates/honk-core/src/dns/upstream_pool/asis.rs
-index 83d7ebf27fa848c2b7974ad01fc27c94734b2a23..f6d76067e21eb33c70aa8deb5dfa4b36a8209c32 100644
+index 83d7ebf..f6d7606 100644
 --- a/crates/honk-core/src/dns/upstream_pool/asis.rs
 +++ b/crates/honk-core/src/dns/upstream_pool/asis.rs
 @@ -120,17 +120,40 @@ impl UpstreamPool {
@@ -4900,7 +4900,7 @@ index 83d7ebf27fa848c2b7974ad01fc27c94734b2a23..f6d76067e21eb33c70aa8deb5dfa4b36
  
      pub(super) async fn query_asis_tcp(
 diff --git a/crates/honk-core/src/ebpf/common.rs b/crates/honk-core/src/ebpf/common.rs
-index 131c4710a7fb14075cfa86e80f84c75344a36c21..62fb60f98c4ff9283647f5a7d324f6dd860ef421 100644
+index 131c471..62fb60f 100644
 --- a/crates/honk-core/src/ebpf/common.rs
 +++ b/crates/honk-core/src/ebpf/common.rs
 @@ -11,20 +11,53 @@ pub(crate) enum PnameCaptureMode {
@@ -4971,7 +4971,7 @@ index 131c4710a7fb14075cfa86e80f84c75344a36c21..62fb60f98c4ff9283647f5a7d324f6dd
 +    }
  }
 diff --git a/crates/honk-core/src/ebpf/interface.rs b/crates/honk-core/src/ebpf/interface.rs
-index 4901b24326a191ec50ff6659ac7eb9a91857c913..150d9b447226bd207fe66ac0c41b6a9fc1bb8e22 100644
+index 4901b24..150d9b4 100644
 --- a/crates/honk-core/src/ebpf/interface.rs
 +++ b/crates/honk-core/src/ebpf/interface.rs
 @@ -217,17 +217,68 @@ pub(crate) struct InterfacePlan {
@@ -5188,7 +5188,7 @@ index 4901b24326a191ec50ff6659ac7eb9a91857c913..150d9b447226bd207fe66ac0c41b6a9f
              }
          }
 diff --git a/crates/honk-core/src/ebpf/interface/tests.rs b/crates/honk-core/src/ebpf/interface/tests.rs
-index c74a3f0cbc1a61f596d2df02fed987b4294e9455..a30ca61307e5a14b37000ead166b021c04475e30 100644
+index c74a3f0..a30ca61 100644
 --- a/crates/honk-core/src/ebpf/interface/tests.rs
 +++ b/crates/honk-core/src/ebpf/interface/tests.rs
 @@ -385,6 +385,47 @@ fn resolved_auto_follows_default_route_and_dedups() {
@@ -5275,7 +5275,7 @@ index c74a3f0cbc1a61f596d2df02fed987b4294e9455..a30ca61307e5a14b37000ead166b021c
      assert_eq!(owned[0].0, updated);
      assert_eq!(owned[0].1, 12);
 diff --git a/crates/honk-core/src/ebpf/mock.rs b/crates/honk-core/src/ebpf/mock.rs
-index 2ed3177f8250bc0046c09b17fbea48b21ec8f9bf..cddf173565ee117e114174c9451ac43f8e723758 100644
+index 2ed3177..cddf173 100644
 --- a/crates/honk-core/src/ebpf/mock.rs
 +++ b/crates/honk-core/src/ebpf/mock.rs
 @@ -179,7 +179,11 @@ pub struct MockEbpfBackend {
@@ -5292,7 +5292,7 @@ index 2ed3177f8250bc0046c09b17fbea48b21ec8f9bf..cddf173565ee117e114174c9451ac43f
      pub routing_publication_order: Vec<MockRoutingPublicationWrite>,
      #[cfg(any(test, feature = "reload-bench-counters"))]
 diff --git a/crates/honk-core/src/ebpf/mock/backend.rs b/crates/honk-core/src/ebpf/mock/backend.rs
-index da418bcc5b04ff845be00e18a370cef7d795e492..3b6a9f852299a2840e40d3d5dae2354025fddb4f 100644
+index da418bc..3b6a9f8 100644
 --- a/crates/honk-core/src/ebpf/mock/backend.rs
 +++ b/crates/honk-core/src/ebpf/mock/backend.rs
 @@ -898,7 +898,7 @@ impl EbpfBackend for MockEbpfBackend {
@@ -5305,7 +5305,7 @@ index da418bcc5b04ff845be00e18a370cef7d795e492..3b6a9f852299a2840e40d3d5dae23540
              .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
          commit.apply_to(&mut self.bound_interfaces)
 diff --git a/crates/honk-core/src/ebpf/mod.rs b/crates/honk-core/src/ebpf/mod.rs
-index f97e1d39df505cf4a212601a5350af8343e0914d..63f56098c784abe6f170c34895825965fe4f28fa 100644
+index f97e1d3..63f5609 100644
 --- a/crates/honk-core/src/ebpf/mod.rs
 +++ b/crates/honk-core/src/ebpf/mod.rs
 @@ -791,7 +791,7 @@ pub trait EbpfBackend: PolicyBackend {
@@ -5318,7 +5318,7 @@ index f97e1d39df505cf4a212601a5350af8343e0914d..63f56098c784abe6f170c34895825965
      /// Locked snapshot of one tuple's conn state, for either protocol.
      fn conn_state_lookup(&self, key: &TuplesKey) -> anyhow::Result<Option<ConnState>>;
 diff --git a/crates/honk-core/src/ebpf/real/attach.rs b/crates/honk-core/src/ebpf/real/attach.rs
-index 18146598fc9607f2ade26bb632df3d43c851907e..c29f191f735d3a82be15e874c0b61fd4d175d8d7 100644
+index 1814659..c29f191 100644
 --- a/crates/honk-core/src/ebpf/real/attach.rs
 +++ b/crates/honk-core/src/ebpf/real/attach.rs
 @@ -1,6 +1,29 @@
@@ -6134,7 +6134,7 @@ index 18146598fc9607f2ade26bb632df3d43c851907e..c29f191f735d3a82be15e874c0b61fd4
 +    }
 +}
 diff --git a/crates/honk-core/src/ebpf/real/bindings.rs b/crates/honk-core/src/ebpf/real/bindings.rs
-index cd5e8c97ff20711c272acc13aa076a7d67d98146..16c4b55a1d77a3fae12d364cdb6887901ffcffab 100644
+index cd5e8c9..16c4b55 100644
 --- a/crates/honk-core/src/ebpf/real/bindings.rs
 +++ b/crates/honk-core/src/ebpf/real/bindings.rs
 @@ -20,14 +20,14 @@ use anyhow::Context as _;
@@ -6751,7 +6751,7 @@ index cd5e8c97ff20711c272acc13aa076a7d67d98146..16c4b55a1d77a3fae12d364cdb688790
      batch: super::programs::TcProgramBatch,
      mut publish: impl FnMut(PreparedTcProgram) -> anyhow::Result<()>,
 diff --git a/crates/honk-core/src/ebpf/real/events.rs b/crates/honk-core/src/ebpf/real/events.rs
-index 699c8b9b5bb8716be7e5ceede37ea93a3016f085..1f6e16e3afb4a00d5083df9796000191b05489dd 100644
+index 699c8b9..1f6e16e 100644
 --- a/crates/honk-core/src/ebpf/real/events.rs
 +++ b/crates/honk-core/src/ebpf/real/events.rs
 @@ -1,6 +1,9 @@
@@ -7187,7 +7187,7 @@ index 699c8b9b5bb8716be7e5ceede37ea93a3016f085..1f6e16e3afb4a00d5083df9796000191
 +    }
  }
 diff --git a/crates/honk-core/src/ebpf/real/iface_watch.rs b/crates/honk-core/src/ebpf/real/iface_watch.rs
-index 7035ac236d0f006359ce87e7fd2d6b1901566b7e..0bd57caad64726c6a7801ebe058c2131a37b4235 100644
+index 7035ac2..0bd57ca 100644
 --- a/crates/honk-core/src/ebpf/real/iface_watch.rs
 +++ b/crates/honk-core/src/ebpf/real/iface_watch.rs
 @@ -28,20 +28,27 @@ use crate::ebpf::interface::{self, ApplyReport, BindingSnapshot, InterfacePlan,
@@ -7264,7 +7264,7 @@ index 7035ac236d0f006359ce87e7fd2d6b1901566b7e..0bd57caad64726c6a7801ebe058c2131
              Err(Errno::EINTR) => {}
              Err(Errno::EAGAIN) => {
 diff --git a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs b/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
-index 71ec39fd6e286d8b140e684f9405d51de164388d..2d24ce84ff9b39971b14c2615186e73c3eca793f 100644
+index 71ec39f..2d24ce8 100644
 --- a/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
 +++ b/crates/honk-core/src/ebpf/real/iface_watch/tests.rs
 @@ -1,6 +1,6 @@
@@ -7357,7 +7357,7 @@ index 71ec39fd6e286d8b140e684f9405d51de164388d..2d24ce84ff9b39971b14c2615186e73c
          let drained = drain_with(&mut [0; 64], |buffer| {
              calls += 1;
 diff --git a/crates/honk-core/src/ebpf/real/interface_startup.rs b/crates/honk-core/src/ebpf/real/interface_startup.rs
-index 23519d5c0e64381da30564e304cb170bbcc1d622..bc749b9a55ac8a8cef53b0c22a089d700a2ae023 100644
+index 23519d5..bc749b9 100644
 --- a/crates/honk-core/src/ebpf/real/interface_startup.rs
 +++ b/crates/honk-core/src/ebpf/real/interface_startup.rs
 @@ -38,13 +38,14 @@ pub(crate) async fn start_interfaces(
@@ -7377,7 +7377,7 @@ index 23519d5c0e64381da30564e304cb170bbcc1d622..bc749b9a55ac8a8cef53b0c22a089d70
      .await?;
  
 diff --git a/crates/honk-core/src/ebpf/real/interface_state.rs b/crates/honk-core/src/ebpf/real/interface_state.rs
-index 970be6a2d0e41137bb3da61c51317a5d4ab91dff..1379f5d18ed99aebcdc3d41ede4d8fc1b7969f29 100644
+index 970be6a..1379f5d 100644
 --- a/crates/honk-core/src/ebpf/real/interface_state.rs
 +++ b/crates/honk-core/src/ebpf/real/interface_state.rs
 @@ -61,7 +61,9 @@ impl SysctlTracker {
@@ -7392,7 +7392,7 @@ index 970be6a2d0e41137bb3da61c51317a5d4ab91dff..1379f5d18ed99aebcdc3d41ede4d8fc1
              })
              .find_map(|name| topology.links.iter().find(|link| &link.name == name))
 diff --git a/crates/honk-core/src/ebpf/real/interface_state/tests.rs b/crates/honk-core/src/ebpf/real/interface_state/tests.rs
-index f05c2b27b283324257e31566e023bdaeb5fedf35..432000d618822f8f9b90645df60c7bf2d789eaa3 100644
+index f05c2b2..432000d 100644
 --- a/crates/honk-core/src/ebpf/real/interface_state/tests.rs
 +++ b/crates/honk-core/src/ebpf/real/interface_state/tests.rs
 @@ -137,3 +137,21 @@ fn a_wan_that_is_also_lan_gets_accept_ra_once() {
@@ -7419,7 +7419,7 @@ index f05c2b27b283324257e31566e023bdaeb5fedf35..432000d618822f8f9b90645df60c7bf2
 +}
 diff --git a/crates/honk-core/src/ebpf/real/kernel_diag.rs b/crates/honk-core/src/ebpf/real/kernel_diag.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a32359cccda90d9ecb9173e4f11a68ef9d3e3df
+index 0000000..5a32359
 --- /dev/null
 +++ b/crates/honk-core/src/ebpf/real/kernel_diag.rs
 @@ -0,0 +1,2642 @@
@@ -10066,7 +10066,7 @@ index 0000000000000000000000000000000000000000..5a32359cccda90d9ecb9173e4f11a68e
 +    }
 +}
 diff --git a/crates/honk-core/src/ebpf/real/layout.rs b/crates/honk-core/src/ebpf/real/layout.rs
-index 1c10b2a2067a5e46752b051ba4290dbfb66cac08..dbebc6a94465f4944fdb0c571e9505ed169c5e8c 100644
+index 1c10b2a..dbebc6a 100644
 --- a/crates/honk-core/src/ebpf/real/layout.rs
 +++ b/crates/honk-core/src/ebpf/real/layout.rs
 @@ -4,7 +4,72 @@
@@ -10288,7 +10288,7 @@ index 1c10b2a2067a5e46752b051ba4290dbfb66cac08..dbebc6a94465f4944fdb0c571e9505ed
 +    }
  }
 diff --git a/crates/honk-core/src/ebpf/real/mod.rs b/crates/honk-core/src/ebpf/real/mod.rs
-index f9655c5d6ff1aeda738b97792806af1f51b1b962..a1b9a361d61203291292f974783ca473fe5d0af9 100644
+index f9655c5..a1b9a36 100644
 --- a/crates/honk-core/src/ebpf/real/mod.rs
 +++ b/crates/honk-core/src/ebpf/real/mod.rs
 @@ -35,7 +35,10 @@ fn kernel_version() -> Option<(u32, u32, u32)> {
@@ -10454,7 +10454,7 @@ index f9655c5d6ff1aeda738b97792806af1f51b1b962..a1b9a361d61203291292f974783ca473
          // Normal cleanup joins these nonblocking consumers. Drop must still
          // cancel them instead of detaching a ring/map/channel owner forever.
 diff --git a/crates/honk-core/src/ebpf/real/observation.rs b/crates/honk-core/src/ebpf/real/observation.rs
-index 0b7d4821e7eaf050f4296fe41d7d50d9c80e5eb0..b8b0ee41d3faf16bbdd30db32451ae0124e9733a 100644
+index 0b7d482..b8b0ee4 100644
 --- a/crates/honk-core/src/ebpf/real/observation.rs
 +++ b/crates/honk-core/src/ebpf/real/observation.rs
 @@ -1,5 +1,5 @@
@@ -10913,7 +10913,7 @@ index 0b7d4821e7eaf050f4296fe41d7d50d9c80e5eb0..b8b0ee41d3faf16bbdd30db32451ae01
          state: if verified {
              DatapathCheck::Verified
 diff --git a/crates/honk-core/src/ebpf/real/process_name.rs b/crates/honk-core/src/ebpf/real/process_name.rs
-index bc5c21128c90adda5333d3b84f413e9b217cc24a..310daf5e895a08998a8c373b723bb0b297f6b387 100644
+index bc5c211..310daf5 100644
 --- a/crates/honk-core/src/ebpf/real/process_name.rs
 +++ b/crates/honk-core/src/ebpf/real/process_name.rs
 @@ -38,6 +38,11 @@ fn probe_pair(
@@ -10947,7 +10947,7 @@ index bc5c21128c90adda5333d3b84f413e9b217cc24a..310daf5e895a08998a8c373b723bb0b2
      load_pair(&mut bpf, sock_name, sock_addr_name)
  }
 diff --git a/crates/honk-core/src/ebpf/real/programs.rs b/crates/honk-core/src/ebpf/real/programs.rs
-index 87528bcdbbc386d3e945d72fe4492f700503ff62..2ba09cf4e2bcb897963223ca0dcf41fe3c9eeb80 100644
+index 87528bc..2ba09cf 100644
 --- a/crates/honk-core/src/ebpf/real/programs.rs
 +++ b/crates/honk-core/src/ebpf/real/programs.rs
 @@ -36,6 +36,7 @@ pub(super) struct ProgramLoader {
@@ -11037,7 +11037,7 @@ index 87528bcdbbc386d3e945d72fe4492f700503ff62..2ba09cf4e2bcb897963223ca0dcf41fe
          })
      }
 diff --git a/crates/honk-core/src/ebpf/real/receive_trace.rs b/crates/honk-core/src/ebpf/real/receive_trace.rs
-index fada762d18d4f9563d168773b10bbad07d8ced18..d108ba50b31dce71e158539ab553f97db96e7f5d 100644
+index fada762..d108ba5 100644
 --- a/crates/honk-core/src/ebpf/real/receive_trace.rs
 +++ b/crates/honk-core/src/ebpf/real/receive_trace.rs
 @@ -6,6 +6,8 @@ use std::sync::Arc;
@@ -11315,7 +11315,7 @@ index fada762d18d4f9563d168773b10bbad07d8ced18..d108ba50b31dce71e158539ab553f97d
              anyhow::bail!("UDP receive hooks unavailable: IPv4: {ipv4:#}; IPv6: {ipv6:#}");
          }
 diff --git a/crates/honk-core/src/ebpf/real/retirement.rs b/crates/honk-core/src/ebpf/real/retirement.rs
-index f65bc57dc5504b7264c83f2bc8d19c448e3bc3d2..066bb9f5a898806742689674953c2733ac5dd11f 100644
+index f65bc57..066bb9f 100644
 --- a/crates/honk-core/src/ebpf/real/retirement.rs
 +++ b/crates/honk-core/src/ebpf/real/retirement.rs
 @@ -4,7 +4,7 @@ use crate::ebpf::retirement::{
@@ -11383,7 +11383,7 @@ index f65bc57dc5504b7264c83f2bc8d19c448e3bc3d2..066bb9f5a898806742689674953c2733
      }
  
 diff --git a/crates/honk-core/src/ebpf/real/routing.rs b/crates/honk-core/src/ebpf/real/routing.rs
-index 05e0fef566666ee7a00226d95101869ea860d643..968979f6d7f1c9ed677fd0ab1a19ad41632b6dac 100644
+index 05e0fef..968979f 100644
 --- a/crates/honk-core/src/ebpf/real/routing.rs
 +++ b/crates/honk-core/src/ebpf/real/routing.rs
 @@ -10,7 +10,7 @@ use aya::programs::{ProgramFd, SchedClassifier};
@@ -12249,7 +12249,7 @@ index 05e0fef566666ee7a00226d95101869ea860d643..968979f6d7f1c9ed677fd0ab1a19ad41
 +    );
 +}
 diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
-index d09730e50d5e1ab0604c453878301826c80f2c4e..7eb5771df2af8e0a9540964adbbeefbda613244a 100644
+index d09730e..7eb5771 100644
 --- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
 +++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership.rs
 @@ -520,6 +520,8 @@ fn dns_direct_must_marks_keep_lan_native_and_reroute_wan_v4_v6_tcp_udp() {
@@ -12262,7 +12262,7 @@ index d09730e50d5e1ab0604c453878301826c80f2c4e..7eb5771df2af8e0a9540964adbbeefbd
                      TC_ACT_OK
                  };
 diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
-index ed4785d216cd525291302fb32059174b5c6c3cf0..127ea0970ba2dc903b16e9beaee4688292dd8da4 100644
+index ed4785d..127ea09 100644
 --- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
 +++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/datagram_fragments.rs
 @@ -173,7 +173,7 @@ fn later_fragments_of_a_redirected_or_dropped_datagram_are_dropped() {
@@ -12275,7 +12275,7 @@ index ed4785d216cd525291302fb32059174b5c6c3cf0..127ea0970ba2dc903b16e9beaee46882
              );
              assert_eq!(
 diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
-index 296e0f20db4b1b99c55c94fa85a0b4c9a056ad26..b8a9ec5e39ad9d5726701fbe28599ef10b22a817 100644
+index 296e0f2..b8a9ec5 100644
 --- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
 +++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/direct_mode.rs
 @@ -51,7 +51,9 @@ fn direct_mode_normalizes_nonmust_proxy_in_lan_and_wan_tcp_udp() {
@@ -12303,7 +12303,7 @@ index 296e0f20db4b1b99c55c94fa85a0b4c9a056ad26..b8a9ec5e39ad9d5726701fbe28599ef1
                              assert_eq!(
                                  result.mark,
 diff --git a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
-index 796a853433edd30c45f0602ee259d312b3f084cc..7bfbad378fd51fae318b7ec5edd51f5d0be65c07 100644
+index 796a853..7bfbad3 100644
 --- a/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
 +++ b/crates/honk-core/src/ebpf/real/routing/tests/dns_ownership/trace.rs
 @@ -542,7 +542,7 @@ fn marked_direct_must_wan_redirects_capture_tcp_and_udp_witnesses() {
@@ -12316,7 +12316,7 @@ index 796a853433edd30c45f0602ee259d312b3f084cc..7bfbad378fd51fae318b7ec5edd51f5d
                  );
                  if redirected && port == 53 && protocol == IPPROTO_UDP {
 diff --git a/crates/honk-core/src/ebpf/real/tcp_binding.rs b/crates/honk-core/src/ebpf/real/tcp_binding.rs
-index 07dd68c859e6b6a15ddbcd28c95cad25c807d585..65261002b70c649f5778032306f07af6762e833a 100644
+index 07dd68c..6526100 100644
 --- a/crates/honk-core/src/ebpf/real/tcp_binding.rs
 +++ b/crates/honk-core/src/ebpf/real/tcp_binding.rs
 @@ -2,7 +2,7 @@
@@ -12372,7 +12372,7 @@ index 07dd68c859e6b6a15ddbcd28c95cad25c807d585..65261002b70c649f5778032306f07af6
  }
  
 diff --git a/crates/honk-core/src/ebpf/real/tests/bindings.rs b/crates/honk-core/src/ebpf/real/tests/bindings.rs
-index b23919ca7069a5fae7ffa10f901cc6617e1f4e4a..925406f132eef7ddb592706e0f6647e113375d0a 100644
+index b23919c..925406f 100644
 --- a/crates/honk-core/src/ebpf/real/tests/bindings.rs
 +++ b/crates/honk-core/src/ebpf/real/tests/bindings.rs
 @@ -10,7 +10,7 @@
@@ -12412,7 +12412,7 @@ index b23919ca7069a5fae7ffa10f901cc6617e1f4e4a..925406f132eef7ddb592706e0f6647e1
          }
          assert!(chain(ifindex, Direction::Ingress).is_empty());
 diff --git a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
-index 4b353a469de0b2f5a0717a46616bf7283448de28..84c63d4eea53005854f5b7e1e593c92a0f7e8e36 100644
+index 4b353a4..84c63d4 100644
 --- a/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
 +++ b/crates/honk-core/src/ebpf/real/tests/bindings/failure.rs
 @@ -12,7 +12,7 @@ fn kernel_program(lab: &Lab, ifindex: u32, direction: Direction) -> u32 {
@@ -12425,7 +12425,7 @@ index 4b353a469de0b2f5a0717a46616bf7283448de28..84c63d4eea53005854f5b7e1e593c92a
  
  #[test]
 diff --git a/crates/honk-core/src/ebpf/startup.rs b/crates/honk-core/src/ebpf/startup.rs
-index 07365c257300b372e48dd6b461b34df767849cb4..ff103595c354d92306ec05eea695b87479d80f1c 100644
+index 07365c2..ff10359 100644
 --- a/crates/honk-core/src/ebpf/startup.rs
 +++ b/crates/honk-core/src/ebpf/startup.rs
 @@ -30,12 +30,6 @@ pub(crate) async fn start_backend(
@@ -12525,7 +12525,7 @@ index 07365c257300b372e48dd6b461b34df767849cb4..ff103595c354d92306ec05eea695b874
          info!(
              "Using eBPF TC redirect datapath (tproxy_mark=0x{:x})",
 diff --git a/crates/honk-core/src/lib.rs b/crates/honk-core/src/lib.rs
-index d82cdcc4e3d1594a3daba0a8e359e8f9a7b7fc05..2afe7fa6a17cda6664bff754f41bfc1a73f02187 100644
+index d82cdcc..2afe7fa 100644
 --- a/crates/honk-core/src/lib.rs
 +++ b/crates/honk-core/src/lib.rs
 @@ -209,6 +209,18 @@ pub const REVISION: &str = env!("HONK_REVISION");
@@ -13314,7 +13314,7 @@ index d82cdcc4e3d1594a3daba0a8e359e8f9a7b7fc05..2afe7fa6a17cda6664bff754f41bfc1a
 +    }
  }
 diff --git a/crates/honk-core/src/main.rs b/crates/honk-core/src/main.rs
-index 657085a1df63e4134b7b0a9a7f27843e97cb4a84..d5833af956c7d727154c2c1d440632f1f0b9b31e 100644
+index 657085a..d5833af 100644
 --- a/crates/honk-core/src/main.rs
 +++ b/crates/honk-core/src/main.rs
 @@ -40,12 +40,31 @@ where
@@ -13352,8 +13352,32 @@ index 657085a1df63e4134b7b0a9a7f27843e97cb4a84..d5833af956c7d727154c2c1d440632f1
      block_on_worker(&runtime, async_main())
  }
  
+diff --git a/crates/honk-core/src/management/runtime.rs b/crates/honk-core/src/management/runtime.rs
+index afefcb4..ba8d362 100644
+--- a/crates/honk-core/src/management/runtime.rs
++++ b/crates/honk-core/src/management/runtime.rs
+@@ -26,19 +26,6 @@ pub(crate) struct NativeOutboundCounters {
+ }
+ 
+ impl StatsManager {
+-    pub(crate) fn traffic_totals(&self) -> Option<(u64, u64)> {
+-        self.counters
+-            .by_kind
+-            .iter()
+-            .flat_map(|trackers| trackers.iter())
+-            .try_fold((0u64, 0u64), |(tx, rx), tracker| {
+-                Some((
+-                    tx.checked_add(tracker.tx_bytes.load(Ordering::Relaxed))?,
+-                    rx.checked_add(tracker.rx_bytes.load(Ordering::Relaxed))?,
+-                ))
+-            })
+-    }
+-
+     pub(crate) fn native_snapshot(&self) -> Vec<NativeOutboundCounters> {
+         let mut snapshot = Vec::new();
+         for kind in [
 diff --git a/crates/honk-core/src/native_api.rs b/crates/honk-core/src/native_api.rs
-index 711ee74ef171818d2e5e7fe269bd3d69ee0dc843..8313aa26f833d74fa27ebd5149de054630311679 100644
+index 711ee74..8313aa2 100644
 --- a/crates/honk-core/src/native_api.rs
 +++ b/crates/honk-core/src/native_api.rs
 @@ -6,6 +6,7 @@ pub(crate) mod catalog;
@@ -13513,7 +13537,7 @@ index 711ee74ef171818d2e5e7fe269bd3d69ee0dc843..8313aa26f833d74fa27ebd5149de0546
              })
          });
 diff --git a/crates/honk-core/src/native_api/config/coordinator.rs b/crates/honk-core/src/native_api/config/coordinator.rs
-index ce03062f47b36b1d664c9269b21051c5f8f4af71..fb02827f51f029a1840ce43d8ec0a3f2693de8bf 100644
+index 46138d9..a171e99 100644
 --- a/crates/honk-core/src/native_api/config/coordinator.rs
 +++ b/crates/honk-core/src/native_api/config/coordinator.rs
 @@ -425,6 +425,7 @@ impl Worker {
@@ -13537,7 +13561,7 @@ index ce03062f47b36b1d664c9269b21051c5f8f4af71..fb02827f51f029a1840ce43d8ec0a3f2
              // must not tighten that contract or retain a stale dependency baseline.
              let dependencies = capture
 diff --git a/crates/honk-core/src/native_api/config/coordinator/geodata.rs b/crates/honk-core/src/native_api/config/coordinator/geodata.rs
-index 31c37eab807224b4c43e8de9fa8ce40e7b3f5941..9c882de4da807b35ce10bc3272b57f47e9a08714 100644
+index 31c37ea..9c882de 100644
 --- a/crates/honk-core/src/native_api/config/coordinator/geodata.rs
 +++ b/crates/honk-core/src/native_api/config/coordinator/geodata.rs
 @@ -387,9 +387,10 @@ fn prepare_and_replace(
@@ -13569,10 +13593,10 @@ index 31c37eab807224b4c43e8de9fa8ce40e7b3f5941..9c882de4da807b35ce10bc3272b57f47
      captured.release_geo();
      if !accepted.update.dependencies.is_empty()
 diff --git a/crates/honk-core/src/native_api/config/coordinator/validation.rs b/crates/honk-core/src/native_api/config/coordinator/validation.rs
-index a910259eb0a6b0080891bb9ff40c28acc58974a7..4c93a3356daef83d8c061f6816ac7ee3d2446444 100644
+index 1d07f2a..c407130 100644
 --- a/crates/honk-core/src/native_api/config/coordinator/validation.rs
 +++ b/crates/honk-core/src/native_api/config/coordinator/validation.rs
-@@ -72,7 +72,7 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
+@@ -75,7 +75,7 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
      } else {
          (|| {
              let overlay = documents.iter().cloned().collect();
@@ -13581,7 +13605,7 @@ index a910259eb0a6b0080891bb9ff40c28acc58974a7..4c93a3356daef83d8c061f6816ac7ee3
                  store.load_indexed(&overlay, &mut diagnostics)?
              } else {
                  load_indexed_dae_sources(
-@@ -88,6 +88,7 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
+@@ -91,6 +91,7 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
              let active = live.as_ref().map_or(&default_active, |l| l.active.as_ref());
              let deferred = live.as_ref().map_or(&[][..], |l| l.deferred.as_slice());
              let root = if live.is_some() {
@@ -13589,7 +13613,7 @@ index a910259eb0a6b0080891bb9ff40c28acc58974a7..4c93a3356daef83d8c061f6816ac7ee3
                  store.dependency_root()
              } else {
                  entry.parent()
-@@ -279,13 +280,15 @@ impl CandidateCheck {
+@@ -358,13 +359,15 @@ impl CandidateCheck {
      /// Validate once over the whole candidate, including every source this write owns.
      pub(super) fn validate(
          &self,
@@ -13607,7 +13631,7 @@ index a910259eb0a6b0080891bb9ff40c28acc58974a7..4c93a3356daef83d8c061f6816ac7ee3
          let validated = offline::validate_for_coordinator(
              self.profile,
 diff --git a/crates/honk-core/src/native_api/config/tests/compat.rs b/crates/honk-core/src/native_api/config/tests/compat.rs
-index 623e94a0a76695532be98accef990f0c2444abeb..fd57698d7ef1934f30a243ae496af8ca705049df 100644
+index 623e94a..fd57698 100644
 --- a/crates/honk-core/src/native_api/config/tests/compat.rs
 +++ b/crates/honk-core/src/native_api/config/tests/compat.rs
 @@ -169,6 +169,13 @@ fn restart_flags_follow_the_real_effective_value_classifier() {
@@ -13625,7 +13649,7 @@ index 623e94a0a76695532be98accef990f0c2444abeb..fd57698d7ef1934f30a243ae496af8ca
          ] {
              let config = |v| format!("global {{ {key}: {v} }}");
 diff --git a/crates/honk-core/src/native_api/config/tests/database.rs b/crates/honk-core/src/native_api/config/tests/database.rs
-index 4985a5714afcde7a04312087802b0600e74aa17a..19f3c7fdbc450a53c98684e7a62b104447fd297f 100644
+index 4985a57..19f3c7f 100644
 --- a/crates/honk-core/src/native_api/config/tests/database.rs
 +++ b/crates/honk-core/src/native_api/config/tests/database.rs
 @@ -71,6 +71,28 @@ fn revisions(fixture: &Fixture) -> Vec<(i64, Option<i64>, String, String)> {
@@ -13693,7 +13717,7 @@ index 4985a5714afcde7a04312087802b0600e74aa17a..19f3c7fdbc450a53c98684e7a62b1044
          .await;
          assert!(
 diff --git a/crates/honk-core/src/native_api/config/tests/source_authority.rs b/crates/honk-core/src/native_api/config/tests/source_authority.rs
-index b78eb78dd9c69b772eee8debcd86af3379cecaa9..5cace935b874d15bd539302cb7ef9aebe2b95834 100644
+index b78eb78..5cace93 100644
 --- a/crates/honk-core/src/native_api/config/tests/source_authority.rs
 +++ b/crates/honk-core/src/native_api/config/tests/source_authority.rs
 @@ -30,6 +30,48 @@ async fn metadata_defaults_and_anonymous_never_grant_source_authority() {
@@ -13747,7 +13771,7 @@ index b78eb78dd9c69b772eee8debcd86af3379cecaa9..5cace935b874d15bd539302cb7ef9aeb
              "geodata",
 diff --git a/crates/honk-core/src/native_api/core_update.rs b/crates/honk-core/src/native_api/core_update.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa9f70b694f659a2362f5afe55ff7c047980f6a3
+index 0000000..fa9f70b
 --- /dev/null
 +++ b/crates/honk-core/src/native_api/core_update.rs
 @@ -0,0 +1,1258 @@
@@ -15011,7 +15035,7 @@ index 0000000000000000000000000000000000000000..fa9f70b694f659a2362f5afe55ff7c04
 +mod tests;
 diff --git a/crates/honk-core/src/native_api/core_update/tests.rs b/crates/honk-core/src/native_api/core_update/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..46e8e4e7cf0fdb16946662a8d8ad3485c5fc18f0
+index 0000000..46e8e4e
 --- /dev/null
 +++ b/crates/honk-core/src/native_api/core_update/tests.rs
 @@ -0,0 +1,425 @@
@@ -15441,7 +15465,7 @@ index 0000000000000000000000000000000000000000..46e8e4e7cf0fdb16946662a8d8ad3485
 +    server.abort();
 +}
 diff --git a/crates/honk-core/src/native_api/dns/cache.rs b/crates/honk-core/src/native_api/dns/cache.rs
-index 731fcceafdf685a663d12541d42f74e469e6b0ac..1b4ee79589c15198c7ed06596ada38ed9873d78b 100644
+index 731fcce..1b4ee79 100644
 --- a/crates/honk-core/src/native_api/dns/cache.rs
 +++ b/crates/honk-core/src/native_api/dns/cache.rs
 @@ -54,6 +54,7 @@ pub(super) struct Snapshot {
@@ -15478,7 +15502,7 @@ index 731fcceafdf685a663d12541d42f74e469e6b0ac..1b4ee79589c15198c7ed06596ada38ed
          "usage":{"entries":usage.entries.to_string(),"entry_capacity":usage.entry_capacity.to_string()}}),
          cap,
 diff --git a/crates/honk-core/src/native_api/dns/tests.rs b/crates/honk-core/src/native_api/dns/tests.rs
-index 91ff7b9970ff3c60d29a198bce2b10d1b583caa7..b956bf04d20b92abfdc5eaf655660cbf37c97768 100644
+index 91ff7b9..b956bf0 100644
 --- a/crates/honk-core/src/native_api/dns/tests.rs
 +++ b/crates/honk-core/src/native_api/dns/tests.rs
 @@ -652,3 +652,24 @@ async fn paused_dns_rejects_a_named_resolver_before_any_exchange() {
@@ -15507,7 +15531,7 @@ index 91ff7b9970ff3c60d29a198bce2b10d1b583caa7..b956bf04d20b92abfdc5eaf655660cbf
 +    persister.shutdown().await.unwrap();
 +}
 diff --git a/crates/honk-core/src/native_api/handlers.rs b/crates/honk-core/src/native_api/handlers.rs
-index 145b07ad3f3baca8419f7ba5420a23c17adf7804..0af295a1bb374da76168db05374d32c3ca55b943 100644
+index 145b07a..0af295a 100644
 --- a/crates/honk-core/src/native_api/handlers.rs
 +++ b/crates/honk-core/src/native_api/handlers.rs
 @@ -9,9 +9,9 @@ use axum::routing::{MethodRouter, delete, get, patch, post, put};
@@ -15547,7 +15571,7 @@ index 145b07ad3f3baca8419f7ba5420a23c17adf7804..0af295a1bb374da76168db05374d32c3
              "/api/v1/datapath",
              resource(
 diff --git a/crates/honk-core/src/native_api/offline.rs b/crates/honk-core/src/native_api/offline.rs
-index 9a9533832119450d957f89055e013015284bb71a..5262fd52a5bbe59f96dc027169bed8cffe412b1e 100644
+index 9a95338..5262fd5 100644
 --- a/crates/honk-core/src/native_api/offline.rs
 +++ b/crates/honk-core/src/native_api/offline.rs
 @@ -271,6 +271,10 @@ fn capture_inner(
@@ -15604,7 +15628,7 @@ index 9a9533832119450d957f89055e013015284bb71a..5262fd52a5bbe59f96dc027169bed8cf
  /// large asset is neither grown in steps nor copied once more into an `Arc`.
  /// A file whose length changed after it was measured is read as it is now.
 diff --git a/crates/honk-core/src/native_api/offline/tests.rs b/crates/honk-core/src/native_api/offline/tests.rs
-index 6077a0cd23de24f519b702f83f53e3d479260986..b1b926afec2db0ea7b1f4c4df5c6f3b06cf1356c 100644
+index 6077a0c..b1b926a 100644
 --- a/crates/honk-core/src/native_api/offline/tests.rs
 +++ b/crates/honk-core/src/native_api/offline/tests.rs
 @@ -1080,3 +1080,29 @@ fn implicit_quic_ech_checks_files_and_only_authorizes_used_paths() {
@@ -15638,7 +15662,7 @@ index 6077a0cd23de24f519b702f83f53e3d479260986..b1b926afec2db0ea7b1f4c4df5c6f3b0
 +    );
 +}
 diff --git a/crates/honk-core/src/native_api/security.rs b/crates/honk-core/src/native_api/security.rs
-index bae093c086be9c7a9911ef4963417a062554e97c..0372925163960c578bc534c30b1c4640dc99e446 100644
+index bae093c..0372925 100644
 --- a/crates/honk-core/src/native_api/security.rs
 +++ b/crates/honk-core/src/native_api/security.rs
 @@ -251,6 +251,23 @@ fn query_credential(request: &Request) -> Option<bool> {
@@ -15685,7 +15709,7 @@ index bae093c086be9c7a9911ef4963417a062554e97c..0372925163960c578bc534c30b1c4640
                      request.extensions_mut().insert(Admitted);
                  }
 diff --git a/crates/honk-core/src/native_api/server.rs b/crates/honk-core/src/native_api/server.rs
-index e1f2c246e5c616d528317c950bd184604cd38e77..70e4b6a14e767ee936ed2fdaee598a38c3e3bb24 100644
+index e1f2c24..70e4b6a 100644
 --- a/crates/honk-core/src/native_api/server.rs
 +++ b/crates/honk-core/src/native_api/server.rs
 @@ -31,15 +31,23 @@ pub(super) fn sample_traffic(
@@ -15716,7 +15740,7 @@ index e1f2c246e5c616d528317c950bd184604cd38e77..70e4b6a14e767ee936ed2fdaee598a38
                  if let Some(usage) = &state.usage
                      && let Err(error) = usage.sample(totals, state.stats.connection_totals(), chrono::Utc::now().timestamp(), now).await
 diff --git a/crates/honk-core/src/native_api/settings.rs b/crates/honk-core/src/native_api/settings.rs
-index 2bb607b8e45e54459f7b7fba88f6f1dc9bb11049..cd028306b1311279ce59f67d1039dad8fae13036 100644
+index 2bb607b..cd02830 100644
 --- a/crates/honk-core/src/native_api/settings.rs
 +++ b/crates/honk-core/src/native_api/settings.rs
 @@ -136,7 +136,11 @@ impl Values {
@@ -15743,7 +15767,7 @@ index 2bb607b8e45e54459f7b7fba88f6f1dc9bb11049..cd028306b1311279ce59f67d1039dad8
      fn refresh(&self, current: &mut Values, owner: &NativeObservation) {
          let [attached, flows, logs, dns_log] = {
 diff --git a/crates/honk-core/src/native_api/store.rs b/crates/honk-core/src/native_api/store.rs
-index 8a876a4b8e8e893397247d8ce10b3b4443d65a83..d721614043f3972d7f262ed3078a30cd12a87a36 100644
+index 8a876a4..d721614 100644
 --- a/crates/honk-core/src/native_api/store.rs
 +++ b/crates/honk-core/src/native_api/store.rs
 @@ -122,6 +122,17 @@ pub(crate) enum SourceStore {
@@ -15765,7 +15789,7 @@ index 8a876a4b8e8e893397247d8ce10b3b4443d65a83..d721614043f3972d7f262ed3078a30cd
          match self {
              Self::File(entry) => entry,
 diff --git a/crates/honk-core/src/native_api/store/startup.rs b/crates/honk-core/src/native_api/store/startup.rs
-index db548b367cdd9f45d92999e93b02a2f14b40ac33..0edff3901b209c6a3c9e754e9c5757114ae94dce 100644
+index db548b3..0edff39 100644
 --- a/crates/honk-core/src/native_api/store/startup.rs
 +++ b/crates/honk-core/src/native_api/store/startup.rs
 @@ -237,13 +237,13 @@ impl DatabaseStartup {
@@ -15841,7 +15865,7 @@ index db548b367cdd9f45d92999e93b02a2f14b40ac33..0edff3901b209c6a3c9e754e9c575711
                  && configured.is_absolute()
                  && configured.canonicalize().is_ok_and(|dir| dir == data_dir)),
 diff --git a/crates/honk-core/src/native_api/store/startup/tests.rs b/crates/honk-core/src/native_api/store/startup/tests.rs
-index bf0dc7e6fc5e2a1c38f94d4aa3b7168005287fd2..a429dc83a0c7b9f374908890534fbc78cea98cad 100644
+index bf0dc7e..a429dc8 100644
 --- a/crates/honk-core/src/native_api/store/startup/tests.rs
 +++ b/crates/honk-core/src/native_api/store/startup/tests.rs
 @@ -207,26 +207,24 @@ fn head_moved_before_the_instance_lock_refuses_startup() {
@@ -15990,7 +16014,7 @@ index bf0dc7e6fc5e2a1c38f94d4aa3b7168005287fd2..a429dc83a0c7b9f374908890534fbc78
          }
      }
 diff --git a/crates/honk-core/src/native_api/telemetry.rs b/crates/honk-core/src/native_api/telemetry.rs
-index 313f56215faa15f7cde34837554c3f66b8462c5e..dc62d4634318f4cf7769450e01c3f52fa6dffe4a 100644
+index 313f562..dc62d46 100644
 --- a/crates/honk-core/src/native_api/telemetry.rs
 +++ b/crates/honk-core/src/native_api/telemetry.rs
 @@ -3,7 +3,7 @@
@@ -16247,7 +16271,7 @@ index 313f56215faa15f7cde34837554c3f66b8462c5e..dc62d4634318f4cf7769450e01c3f52f
  
  #[cfg(test)]
 diff --git a/crates/honk-core/src/native_api/telemetry/tests.rs b/crates/honk-core/src/native_api/telemetry/tests.rs
-index 69656712a1151954016dc6e8d260172e380ba5d3..5e216d43be8a9f206572f2f47a8a40420fb9b52d 100644
+index 6965671..5e216d4 100644
 --- a/crates/honk-core/src/native_api/telemetry/tests.rs
 +++ b/crates/honk-core/src/native_api/telemetry/tests.rs
 @@ -665,3 +665,69 @@ async fn ebpf_bytes_sum_memlock_of_own_bpf_fds_only() {
@@ -16321,7 +16345,7 @@ index 69656712a1151954016dc6e8d260172e380ba5d3..5e216d43be8a9f206572f2f47a8a4042
 +    assert!(read_memory(&proc_self).await.cgroup.is_none());
 +}
 diff --git a/crates/honk-core/src/native_api/types.rs b/crates/honk-core/src/native_api/types.rs
-index d591b5cac8eba98bcb9b082644eb3d72c3a7ee06..fdf4bde59fec7ba4904f269288e6f1652298aef4 100644
+index c19951d..9d7e7b6 100644
 --- a/crates/honk-core/src/native_api/types.rs
 +++ b/crates/honk-core/src/native_api/types.rs
 @@ -458,6 +458,7 @@ pub(super) fn discovery(auth: AuthDiscovery, admitted: bool) -> Value {
@@ -16341,7 +16365,7 @@ index d591b5cac8eba98bcb9b082644eb3d72c3a7ee06..fdf4bde59fec7ba4904f269288e6f165
                  "node_link_preview": {"available":true,"max_bytes":super::security::MAX_BODY_BYTES,"max_lines":super::nodes_preview::MAX_PREVIEW_LINES},
                  "provider_edit": {"available": config.can_manage()},
 diff --git a/crates/honk-core/src/netlink.rs b/crates/honk-core/src/netlink.rs
-index 027acf60153b5bb42c43972baac9d2725b7cdd90..d36d8d6c760b008d233661d29979d537de9a7672 100644
+index 027acf6..d36d8d6 100644
 --- a/crates/honk-core/src/netlink.rs
 +++ b/crates/honk-core/src/netlink.rs
 @@ -25,6 +25,8 @@ mod links;
@@ -16750,7 +16774,7 @@ index 027acf60153b5bb42c43972baac9d2725b7cdd90..d36d8d6c760b008d233661d29979d537
  
  #[cfg(all(test, feature = "legacy-tc"))]
 diff --git a/crates/honk-core/src/netlink/links.rs b/crates/honk-core/src/netlink/links.rs
-index daa39345ce3c0e82478812558f3895ad70dc3115..773ef9f9c2df98bdc736c8f770c04457ad58a6a1 100644
+index daa3934..773ef9f 100644
 --- a/crates/honk-core/src/netlink/links.rs
 +++ b/crates/honk-core/src/netlink/links.rs
 @@ -19,13 +19,13 @@ pub(crate) struct LinkSnapshot {
@@ -16770,7 +16794,7 @@ index daa39345ce3c0e82478812558f3895ad70dc3115..773ef9f9c2df98bdc736c8f770c04457
      mut visit: impl FnMut(u16, &[u8]) -> io::Result<()>,
  ) -> io::Result<()> {
 diff --git a/crates/honk-core/src/observe/flows.rs b/crates/honk-core/src/observe/flows.rs
-index a3df9a308c180196fbd1881c1a398fa916d46add..7bc18e1892148571615cab0622f47cc8327ea23b 100644
+index a3df9a3..7bc18e1 100644
 --- a/crates/honk-core/src/observe/flows.rs
 +++ b/crates/honk-core/src/observe/flows.rs
 @@ -681,6 +681,16 @@ fn bounded_display(value: &str, redacted: &mut bool, overflow: &mut bool) -> Opt
@@ -16790,8 +16814,32 @@ index a3df9a308c180196fbd1881c1a398fa916d46add..7bc18e1892148571615cab0622f47cc8
  fn safe_text(value: &str) -> bool {
      !value.is_empty()
          && value.len() <= MAX_TEXT
+diff --git a/crates/honk-core/src/stats.rs b/crates/honk-core/src/stats.rs
+index 757fa14..aa8134d 100644
+--- a/crates/honk-core/src/stats.rs
++++ b/crates/honk-core/src/stats.rs
+@@ -1456,6 +1456,19 @@ impl StatsManager {
+         }
+     }
+ 
++    pub(crate) fn traffic_totals(&self) -> Option<(u64, u64)> {
++        self.counters
++            .by_kind
++            .iter()
++            .flat_map(|trackers| trackers.iter())
++            .try_fold((0u64, 0u64), |(tx, rx), tracker| {
++                Some((
++                    tx.checked_add(tracker.tx_bytes.load(Ordering::Relaxed))?,
++                    rx.checked_add(tracker.rx_bytes.load(Ordering::Relaxed))?,
++                ))
++            })
++    }
++
+     pub(crate) fn report_socket_error(&self, error: &(dyn std::error::Error + 'static)) {
+         if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::extract(error) {
+             self.report_physical_failure(fact);
 diff --git a/crates/honk-core/src/sysctl.rs b/crates/honk-core/src/sysctl.rs
-index 0d6d740c63fda629fe4668bfd315dd9957bd03ed..48c77a625ef564d3cbed295a33715c3e1d50ed68 100644
+index 0d6d740..48c77a6 100644
 --- a/crates/honk-core/src/sysctl.rs
 +++ b/crates/honk-core/src/sysctl.rs
 @@ -60,16 +60,35 @@ pub(crate) fn require_off(key: &str, optional: bool) -> anyhow::Result<()> {
@@ -16837,10 +16885,10 @@ index 0d6d740c63fda629fe4668bfd315dd9957bd03ed..48c77a625ef564d3cbed295a33715c3e
      Ok(())
  }
 diff --git a/crates/honk-core/tests/clash_api_test.rs b/crates/honk-core/tests/clash_api_test.rs
-index 6dfcb1be835dbf47cd5e5e429480ef07c48b7d35..0fef745d6ab9045cc4148fae90c9fabe18e5573e 100644
+index 5cb1a28..2ffeafa 100644
 --- a/crates/honk-core/tests/clash_api_test.rs
 +++ b/crates/honk-core/tests/clash_api_test.rs
-@@ -1048,26 +1048,29 @@ async fn test_put_and_patch_without_content_type() {
+@@ -1070,26 +1070,29 @@ async fn test_put_and_patch_without_content_type() {
      assert_eq!(body["mode"], "Global");
  }
  
@@ -16887,7 +16935,7 @@ index 6dfcb1be835dbf47cd5e5e429480ef07c48b7d35..0fef745d6ab9045cc4148fae90c9fabe
          return;
      }
      for (addresses, capture, ipv6) in [
-@@ -1805,23 +1808,7 @@ async fn node_delay_failures_return_503_without_advancing_real_dial_streaks() {
+@@ -1833,23 +1836,7 @@ async fn node_delay_failures_return_503_without_advancing_real_dial_streaks() {
  
  #[tokio::test]
  async fn node_delay_resolver_refusal_does_not_demote_node() {
@@ -16912,9 +16960,9 @@ index 6dfcb1be835dbf47cd5e5e429480ef07c48b7d35..0fef745d6ab9045cc4148fae90c9fabe
          return;
      }
      let app = spawn_app("", "").await;
-@@ -2598,6 +2585,10 @@ async fn stats_exposes_udp_metrics() {
- #[tokio::test]
- async fn group_delay_uses_the_manual_width_clamped_by_generation_budget() {
+@@ -2629,6 +2616,10 @@ async fn group_delay_uses_the_manual_width_clamped_by_generation_budget() {
+         return;
+     }
      use tokio::io::{AsyncReadExt, AsyncWriteExt};
 +    // 并发启动的其他控制面会覆盖进程级测速解析器，销毁后其弱引用失效。
 +    if run_in_child("group_delay_uses_the_manual_width_clamped_by_generation_budget") {
@@ -16924,7 +16972,7 @@ index 6dfcb1be835dbf47cd5e5e429480ef07c48b7d35..0fef745d6ab9045cc4148fae90c9fabe
          let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
          let mut cfg = Config::default();
 diff --git a/crates/honk-core/tests/native_api_test/security.rs b/crates/honk-core/tests/native_api_test/security.rs
-index ca497a6e787d20e9e43d94ce982bf2ffcbd38501..129b2f346a33277c5af47777b9d71def3556ec15 100644
+index ca497a6..129b2f3 100644
 --- a/crates/honk-core/tests/native_api_test/security.rs
 +++ b/crates/honk-core/tests/native_api_test/security.rs
 @@ -95,6 +95,10 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
@@ -16976,7 +17024,7 @@ index ca497a6e787d20e9e43d94ce982bf2ffcbd38501..129b2f346a33277c5af47777b9d71def
  async fn host_origin_and_proxy_authorities_are_not_inferred_from_forwarded_headers() {
      let app = TestApp::new(|config| {
 diff --git a/crates/honk-dns/src/response.rs b/crates/honk-dns/src/response.rs
-index 020e9aa01889aab01fda70fbb9cba4109a49e34a..9bbad1475996ee2220f526a5fbc64c41d840deda 100644
+index 020e9aa..9bbad14 100644
 --- a/crates/honk-dns/src/response.rs
 +++ b/crates/honk-dns/src/response.rs
 @@ -269,7 +269,7 @@ fn visit_message(
@@ -16989,7 +17037,7 @@ index 020e9aa01889aab01fda70fbb9cba4109a49e34a..9bbad1475996ee2220f526a5fbc64c41
                  || qclass != expected_class.get())
          {
 diff --git a/crates/honk-dns/src/response/tests.rs b/crates/honk-dns/src/response/tests.rs
-index 83bafb85544de8958553fcd7f8464c048654cc00..6126fc40dee6b67e2c2da2148746824c98cd4801 100644
+index 83bafb8..6126fc4 100644
 --- a/crates/honk-dns/src/response/tests.rs
 +++ b/crates/honk-dns/src/response/tests.rs
 @@ -129,3 +129,16 @@ fn builds_error_responses_in_the_dns_response_layer() {
@@ -17010,7 +17058,7 @@ index 83bafb85544de8958553fcd7f8464c048654cc00..6126fc40dee6b67e2c2da2148746824c
 +    assert_eq!(u16::from_be_bytes([rendered[6], rendered[7]]), 1);
 +}
 diff --git a/crates/honk-ebpf-common/src/conn.rs b/crates/honk-ebpf-common/src/conn.rs
-index 7df06ca9c5fd981f71365e286869f273d14a007b..81746abf82c32fadd49455c377bf19d860d1d98d 100644
+index 7df06ca..81746ab 100644
 --- a/crates/honk-ebpf-common/src/conn.rs
 +++ b/crates/honk-ebpf-common/src/conn.rs
 @@ -357,6 +357,61 @@ pub struct ParseTransportCtx {
@@ -17076,7 +17124,7 @@ index 7df06ca9c5fd981f71365e286869f273d14a007b..81746abf82c32fadd49455c377bf19d8
  const _: () = {
      use core::mem::size_of;
 diff --git a/crates/honk-ebpf-common/src/event.rs b/crates/honk-ebpf-common/src/event.rs
-index 9ab3535f65ff9b357a2f1d0ad2cfdce1d01d1139..e41e625a0a39c1a06f83e18cb7228277a012f454 100644
+index 9ab3535..e41e625 100644
 --- a/crates/honk-ebpf-common/src/event.rs
 +++ b/crates/honk-ebpf-common/src/event.rs
 @@ -45,3 +45,46 @@ const _DAE_EVENT_DIP_OFFSET: () = assert!(core::mem::offset_of!(DaeEvent, dip) =
@@ -17127,7 +17175,7 @@ index 9ab3535f65ff9b357a2f1d0ad2cfdce1d01d1139..e41e625a0a39c1a06f83e18cb7228277
 +#[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
 +unsafe impl aya::Pod for CompatEventSlot {}
 diff --git a/crates/honk-ebpf-common/src/lib.rs b/crates/honk-ebpf-common/src/lib.rs
-index 232f8fbe1f93a4d075968945b72ebb75bbffcb04..e865159474d92ea8e00b64ac927f78ddbe16c398 100644
+index 232f8fb..e865159 100644
 --- a/crates/honk-ebpf-common/src/lib.rs
 +++ b/crates/honk-ebpf-common/src/lib.rs
 @@ -22,15 +22,21 @@ pub use crate::redirect_need::{
@@ -17216,7 +17264,7 @@ index 232f8fbe1f93a4d075968945b72ebb75bbffcb04..e865159474d92ea8e00b64ac927f78dd
          ] {
              assert_eq!(UdpDnsRoute::from_nfqueue_mark(invalid), None);
 diff --git a/crates/honk-ebpf-common/src/routing_policy.rs b/crates/honk-ebpf-common/src/routing_policy.rs
-index b6295030edf54dcba7527155d2c0bf9b8c400324..60543bf05f4fe468d76a713180b794efade4c600 100644
+index b629503..60543bf 100644
 --- a/crates/honk-ebpf-common/src/routing_policy.rs
 +++ b/crates/honk-ebpf-common/src/routing_policy.rs
 @@ -2,6 +2,33 @@
@@ -17266,7 +17314,7 @@ index b6295030edf54dcba7527155d2c0bf9b8c400324..60543bf05f4fe468d76a713180b794ef
          unsafe { *output.as_mut_ptr().add(offset) = byte };
      }
 diff --git a/crates/honk-ebpf/Cargo.toml b/crates/honk-ebpf/Cargo.toml
-index b2ae0130d209af205d348b526e7149fcca734eff..02db85156b8c318d7ffe3279427355d9658d8b87 100644
+index b2ae013..02db851 100644
 --- a/crates/honk-ebpf/Cargo.toml
 +++ b/crates/honk-ebpf/Cargo.toml
 @@ -17,6 +17,7 @@ network-types = "0.2.0"
@@ -17278,7 +17326,7 @@ index b2ae0130d209af205d348b526e7149fcca734eff..02db85156b8c318d7ffe3279427355d9
  [[bin]]
  name = "honk-ebpf"
 diff --git a/crates/honk-ebpf/src/auxiliary.rs b/crates/honk-ebpf/src/auxiliary.rs
-index 61379e64605a65332b12bf9a5f5c059bc9412c29..23a38561eb744f9e0c919ffdc41d1a0643252682 100644
+index 61379e6..23a3856 100644
 --- a/crates/honk-ebpf/src/auxiliary.rs
 +++ b/crates/honk-ebpf/src/auxiliary.rs
 @@ -92,12 +92,16 @@ fn publish_client_reply(key: &TuplesKey, scratch: &mut UdpDecisionScratch) {
@@ -17328,7 +17376,7 @@ index 61379e64605a65332b12bf9a5f5c059bc9412c29..23a38561eb744f9e0c919ffdc41d1a06
      redirect_entry.ifindex = unsafe { (*raw_skb(ctx)).ifindex };
      redirect_entry.from_wan = from_wan;
 diff --git a/crates/honk-ebpf/src/cgroup.rs b/crates/honk-ebpf/src/cgroup.rs
-index 4f86b9e77a97f87775cc150f031fd409257535a6..b9c2df40cb8e3810755c984979345dfb650b96a3 100644
+index 4f86b9e..b9c2df4 100644
 --- a/crates/honk-ebpf/src/cgroup.rs
 +++ b/crates/honk-ebpf/src/cgroup.rs
 @@ -11,6 +11,7 @@ use crate::socket_identity::{capture_addr, capture_connect_addr, capture_sock};
@@ -17372,7 +17420,7 @@ index 4f86b9e77a97f87775cc150f031fd409257535a6..b9c2df40cb8e3810755c984979345dfb
  pub fn tproxy_wan_cg_sendmsg6(ctx: SockAddrContext) -> i32 {
      capture_addr(&ctx, true);
 diff --git a/crates/honk-ebpf/src/contrack.rs b/crates/honk-ebpf/src/contrack.rs
-index 8d7680cf38871de508bbbbe6c5a0747c708552e5..4a281a8131f74349e30c31579547c02502518ffa 100644
+index 8d7680c..4a281a8 100644
 --- a/crates/honk-ebpf/src/contrack.rs
 +++ b/crates/honk-ebpf/src/contrack.rs
 @@ -15,7 +15,6 @@ use crate::{
@@ -17480,7 +17528,7 @@ index 8d7680cf38871de508bbbbe6c5a0747c708552e5..4a281a8131f74349e30c31579547c025
  
  #[inline(always)]
 diff --git a/crates/honk-ebpf/src/contrack/tcp.rs b/crates/honk-ebpf/src/contrack/tcp.rs
-index 53a5f760423d37b6ceac04cf88cc2e03f3bca665..a48b9167afbca90e3e9be243e2abfbe12c79e556 100644
+index 53a5f76..a48b916 100644
 --- a/crates/honk-ebpf/src/contrack/tcp.rs
 +++ b/crates/honk-ebpf/src/contrack/tcp.rs
 @@ -164,6 +164,37 @@ impl TcpPublisher {
@@ -17574,7 +17622,7 @@ index 53a5f760423d37b6ceac04cf88cc2e03f3bca665..a48b9167afbca90e3e9be243e2abfbe1
      };
      if handoff.incarnation != incarnation
 diff --git a/crates/honk-ebpf/src/contrack/udp.rs b/crates/honk-ebpf/src/contrack/udp.rs
-index 8ce1cf887a72f0dfa4ea3b3443f87133ac8a7c27..9d76d6a694eef4100bb72f7360e6f027229030bf 100644
+index 8ce1cf8..9d76d6a 100644
 --- a/crates/honk-ebpf/src/contrack/udp.rs
 +++ b/crates/honk-ebpf/src/contrack/udp.rs
 @@ -32,16 +32,62 @@ pub fn claim_udp_preparing(key: &TuplesKey, mac: &[u8; 6]) -> Option<u64> {
@@ -17756,7 +17804,7 @@ index 8ce1cf887a72f0dfa4ea3b3443f87133ac8a7c27..9d76d6a694eef4100bb72f7360e6f027
      if super::is_short_lived_udp_traffic(key) || !crate::new_flow_limit::try_acquire(&key.src_ip) {
          return;
 diff --git a/crates/honk-ebpf/src/egress.rs b/crates/honk-ebpf/src/egress.rs
-index fcd9b3d1784a8c97ee429a9bf92757442f665f4d..c952dded3730e4ea9f9efc746d718ac818972e3a 100644
+index fcd9b3d..c952dde 100644
 --- a/crates/honk-ebpf/src/egress.rs
 +++ b/crates/honk-ebpf/src/egress.rs
 @@ -15,6 +15,11 @@ use aya_ebpf_bindings::{
@@ -19041,7 +19089,7 @@ index fcd9b3d1784a8c97ee429a9bf92757442f665f4d..c952dded3730e4ea9f9efc746d718ac8
 +    crate::fragment::record(wan_egress_dispatch(ctx, is_l2))
  }
 diff --git a/crates/honk-ebpf/src/event.rs b/crates/honk-ebpf/src/event.rs
-index f06c4b74fbd9662f37590199fc646e5a37438b05..c1588557f0fcf23772f458e9abd434cdce419a83 100644
+index f06c4b7..c158855 100644
 --- a/crates/honk-ebpf/src/event.rs
 +++ b/crates/honk-ebpf/src/event.rs
 @@ -1,12 +1,25 @@
@@ -19311,7 +19359,7 @@ index f06c4b74fbd9662f37590199fc646e5a37438b05..c1588557f0fcf23772f458e9abd434cd
          let previous = unsafe { &mut *previous };
          previous.incarnation = incarnation;
 diff --git a/crates/honk-ebpf/src/flow.rs b/crates/honk-ebpf/src/flow.rs
-index 0a450a357c586c5d9f401167d21c26e8969275c6..879eb0d130f0a9827ceb6fa38c982bfebd497d04 100644
+index 0a450a3..879eb0d 100644
 --- a/crates/honk-ebpf/src/flow.rs
 +++ b/crates/honk-ebpf/src/flow.rs
 @@ -5,7 +5,7 @@ use honk_ebpf_common::{
@@ -19381,7 +19429,7 @@ index 0a450a357c586c5d9f401167d21c26e8969275c6..879eb0d130f0a9827ceb6fa38c982bfe
 +    redirect_incarnation(unsafe { &*(&raw const (*scratch).redirect_key) })
 +}
 diff --git a/crates/honk-ebpf/src/fragment.rs b/crates/honk-ebpf/src/fragment.rs
-index 934a226a701761dd957fff29a7143aa97c24b461..7ba280bff34c729811e35486822c67101cf07c50 100644
+index 934a226..7ba280b 100644
 --- a/crates/honk-ebpf/src/fragment.rs
 +++ b/crates/honk-ebpf/src/fragment.rs
 @@ -7,9 +7,11 @@ use crate::{
@@ -19504,10 +19552,10 @@ index 934a226a701761dd957fff29a7143aa97c24b461..7ba280bff34c729811e35486822c6710
 +    verdict
 +}
 diff --git a/crates/honk-ebpf/src/ingress.rs b/crates/honk-ebpf/src/ingress.rs
-index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b617a785f0 100644
+index 5053942..c67351b 100644
 --- a/crates/honk-ebpf/src/ingress.rs
 +++ b/crates/honk-ebpf/src/ingress.rs
-@@ -8,27 +8,36 @@
+@@ -8,28 +8,40 @@
  //! three-way handshake can complete without involving host IP forwarding.
  
  use crate::ctx::{raw_skb, tc_context};
@@ -19533,23 +19581,27 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
 +use aya_ebpf_bindings::helpers::bpf_redirect_peer;
  use aya_ebpf_bindings::{
      bindings::{
-         __sk_buff, BPF_FIB_LKUP_RET_NOT_FWDED, bpf_fib_lookup as BpfFibLookup, bpf_sock_tuple,
-         bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
+-        __sk_buff, BPF_FIB_LKUP_RET_NOT_FWDED, bpf_fib_lookup as BpfFibLookup, bpf_sock_tuple,
+-        bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
++        __sk_buff, BPF_F_ADJ_ROOM_FIXED_GSO, BPF_FIB_LKUP_RET_NOT_FWDED, bpf_adj_room_mode,
++        bpf_fib_lookup as BpfFibLookup, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1,
++        bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
      },
--    helpers::{
+     helpers::{
 -        bpf_fib_lookup, bpf_ktime_get_ns, bpf_redirect, bpf_redirect_peer, bpf_skb_store_bytes,
--    },
-+    helpers::{bpf_fib_lookup, bpf_ktime_get_ns, bpf_redirect, bpf_skb_store_bytes},
-+};
++        bpf_fib_lookup, bpf_ktime_get_ns, bpf_redirect, bpf_skb_adjust_room, bpf_skb_store_bytes,
+     },
+ };
 +#[cfg(feature = "compat-5x")]
 +use honk_ebpf_common::{
 +    COMPAT_STAGE_LAN_INGRESS_TCP, COMPAT_STAGE_LAN_INGRESS_TCP_POST,
 +    COMPAT_STAGE_LAN_INGRESS_UDP_POST, COMPAT_STAGE_LAN_INGRESS_UDP_PRE,
 +    COMPAT_STAGE_LAN_INGRESS_UDP_ROUTE, COMPAT_STAGE_LAN_INGRESS_UDP_STAGE,
- };
++};
  use honk_ebpf_common::{
      CLASSIFIED_MARK, DATAPATH_FLAG_NFQ_ENABLED, DATAPATH_FLAG_NFQ_READY, IpVersionType,
-@@ -41,6 +50,8 @@ use honk_ebpf_common::{
+     L4ProtoType, NFQUEUE_PENDING_MARK, NFQUEUE_SIGNATURE_MARK, RedirectEntry, RedirectTuple,
+@@ -41,6 +53,8 @@ use honk_ebpf_common::{
  };
  use network_types::eth::EthHdr;
  
@@ -19558,7 +19610,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
  use crate::{
      auxiliary::{AuxPrep, redirect_needs_publish},
      maps::{
-@@ -50,7 +61,7 @@ use crate::{
+@@ -50,7 +64,7 @@ use crate::{
      route::{OUTBOUND_BLOCK, OUTBOUND_CONTROL_PLANE_ROUTING, OUTBOUND_DIRECT},
      sk,
      transport::{
@@ -19567,7 +19619,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          is_vlan_tagged, parse_packet, udp_has_quic_long_header,
      },
  };
-@@ -132,7 +143,7 @@ fn redirect_lan_packet_to_control_plane(
+@@ -132,7 +146,7 @@ fn redirect_lan_packet_to_control_plane(
          let scratch = UDP_DECISION_SCRATCH_MAP.get_ptr_mut(0).ok_or(TC_ACT_SHOT)?;
          let scratch = unsafe { &mut *scratch };
          let handoff = &mut scratch.handoff;
@@ -19576,7 +19628,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          handoff.last_seen_ns = now;
          handoff.routing_generation = if routing_generation != 0 {
              routing_generation
-@@ -154,10 +165,11 @@ fn redirect_lan_packet_to_control_plane(
+@@ -154,10 +168,11 @@ fn redirect_lan_packet_to_control_plane(
      }
  
      // Keep reverse-path framing stable and refresh cached ownership lazily.
@@ -19590,7 +19642,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          policy,
          decision_token,
          incarnation,
-@@ -172,8 +184,10 @@ fn redirect_lan_packet_to_control_plane(
+@@ -172,8 +187,10 @@ fn redirect_lan_packet_to_control_plane(
              return Err(TC_ACT_SHOT);
          };
          let scratch = unsafe { &mut *scratch };
@@ -19603,7 +19655,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          scratch.redirect.ifindex = unsafe { (*raw_skb(ctx)).ifindex };
          scratch.redirect.smac.copy_from_slice(&pkt.ethh.src_addr);
          scratch.redirect.dmac.copy_from_slice(&pkt.ethh.dst_addr);
-@@ -209,11 +223,13 @@ fn redirect_lan_packet_to_control_plane(
+@@ -209,11 +226,13 @@ fn redirect_lan_packet_to_control_plane(
      // bpf_redirect_peer() bypasses the CPU backlog for paired links.
      // Requires kernel >= 6.8 (CVE-2025-37959 fix). Userspace verifies the
      // kernel version before enabling this flag.
@@ -19620,7 +19672,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
  }
  
  /// The client record for a UDP reply with no exact flow record. Replies from
-@@ -232,12 +248,27 @@ fn client_reply_entry(pkt: &ParsedPacket, mut key: RedirectTuple) -> Option<Redi
+@@ -232,12 +251,27 @@ fn client_reply_entry(pkt: &ParsedPacket, mut key: RedirectTuple) -> Option<Redi
  }
  
  /// Publish all token-bound auxiliary state before exposing Pending to followers.
@@ -19648,7 +19700,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
  ) -> Verdict {
      let routing_meta = RoutingMeta {
          raw: routing_meta_raw,
-@@ -250,7 +281,7 @@ fn stage_udp_decision(
+@@ -250,7 +284,7 @@ fn stage_udp_decision(
          return Err(TC_ACT_SHOT);
      };
      unsafe {
@@ -19657,7 +19709,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
      }
      let scratch = unsafe { &mut *scratch_ptr };
      let Some(decision_token) = crate::contrack::udp::allocate_udp_decision_token(&pkt.tuples.five)
-@@ -265,7 +296,7 @@ fn stage_udp_decision(
+@@ -265,7 +299,7 @@ fn stage_udp_decision(
          false,
      );
      let now = unsafe { bpf_ktime_get_ns() };
@@ -19666,7 +19718,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
  
      scratch.redirect.ifindex = unsafe { (*raw_skb(ctx)).ifindex };
      scratch.redirect.smac.copy_from_slice(&pkt.ethh.src_addr);
-@@ -433,33 +464,45 @@ fn pass_through_classified(ctx: &TcContext) -> Verdict {
+@@ -433,33 +467,45 @@ fn pass_through_classified(ctx: &TcContext) -> Verdict {
  /// ambiguous FIB result stays on the transparent routing path.
  #[inline(always)]
  fn wildcard_socket_destination_is_local(ctx: &TcContext, pkt: &ParsedPacket) -> bool {
@@ -19728,7 +19780,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
              mem::size_of::<BpfFibLookup>() as i32,
              0,
          )
-@@ -467,10 +510,30 @@ fn wildcard_socket_destination_is_local(ctx: &TcContext, pkt: &ParsedPacket) ->
+@@ -467,10 +513,30 @@ fn wildcard_socket_destination_is_local(ctx: &TcContext, pkt: &ParsedPacket) ->
      result == BPF_FIB_LKUP_RET_NOT_FWDED as c_long
  }
  
@@ -19762,7 +19814,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
      let scratch_key: u32 = 0;
      let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(scratch_key) {
          Some(ptr) => unsafe { &mut *ptr },
-@@ -513,9 +576,22 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -513,9 +579,22 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
  
      if pkt.l4proto == IPPROTO_TCP || pkt.l4proto == IPPROTO_UDP {
          // An originated socket must also survive an explicitly LAN-bound lo.
@@ -19788,7 +19840,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          }
      }
      // Ordinary UDP combines availability with its cached lookup below.
-@@ -526,8 +602,37 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -526,8 +605,37 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      {
          return Err(TC_ACT_SHOT);
      }
@@ -19827,7 +19879,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          // Before any conn/aux element exists, so a rejected flood leaves no state behind.
          if crate::new_flow_limit::exceeded(&pkt.tuples.five.src_ip) {
              return Err(TC_ACT_SHOT);
-@@ -538,7 +643,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -538,7 +646,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          pkt.incarnation = tcp_publisher.incarnation;
      }
  
@@ -19836,7 +19888,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          let tcp_state = crate::contrack::tcp::mark_tcp_seen(
              &pkt.tuples.five,
              &pkt.tcph,
-@@ -569,7 +674,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -569,7 +677,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
  
          let outbound = unsafe { tcp_state.meta.data.outbound };
          let mark = unsafe { tcp_state.meta.data.mark };
@@ -19844,7 +19896,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          let must = unsafe { tcp_state.meta.data.must };
          if pkt.tuples.five.dst_port == 53 && outbound == OUTBOUND_BLOCK {
              return Err(TC_ACT_SHOT);
-@@ -601,124 +705,31 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -601,124 +708,31 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      if PARAM.load().padding2 & 1 != 0 {
          info!(ctx, target: "honk", "lan new flow: l4proto={} sport={} dport={}", pkt.l4proto, pkt.tuples.five.src_port, pkt.tuples.five.dst_port);
      }
@@ -19984,7 +20036,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
      let route_mac = if link_h_len == ETH_HLEN {
          Some(&pkt.ethh.src_addr)
      } else {
-@@ -728,7 +739,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -728,7 +742,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          &mut pkt.routing_input,
          &pkt.tuples,
          route_mac,
@@ -19993,7 +20045,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          ip_version,
          false,
      );
-@@ -741,9 +752,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -741,9 +755,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          Ok(result) => result,
          Err(_error) => {
              error!(ctx, target: "honk", "lan_ingress route fail: {}", _error);
@@ -20003,7 +20055,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
              return Err(TC_ACT_SHOT);
          }
      };
-@@ -754,9 +762,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -754,9 +765,6 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      let must = decision.must as u8;
      let domain_final = decision.domain_final != 0;
  
@@ -20013,7 +20065,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
      let offload_direct = pkt.tuples.five.dst_port != 53
          && must == 0
          && outbound != OUTBOUND_BLOCK
-@@ -771,12 +776,8 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -771,12 +779,8 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      };
  
      pkt.trace_id = 0;
@@ -20027,7 +20079,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
              && (tcp_state
                  .as_ref()
                  .is_some_and(|state| state.trace_id == honk_ebpf_common::ROUTE_TRACE_LOST)
-@@ -784,60 +785,10 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -784,60 +788,10 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          pkt.trace_id =
              crate::route::capture(&mut pkt.route_witness, &pkt.tuples.five, 0, ambiguous);
      }
@@ -20091,7 +20143,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          let meta = crate::contrack::build_routing_meta_with_offload(
              meta_outbound,
              mark,
-@@ -845,29 +796,12 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -845,29 +799,12 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
              pkt.tuples.dscp,
              offload_direct,
          );
@@ -20125,7 +20177,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          if (outbound == OUTBOUND_DIRECT && must != 0 || offload_direct) && mark == 0 {
              ctx.skb.set_mark(mark | CLASSIFIED_MARK);
              return Err(TC_ACT_OK);
-@@ -886,14 +820,8 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -886,14 +823,8 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          ctx.skb.set_mark(mark | CLASSIFIED_MARK);
          return Err(TC_ACT_OK);
      }
@@ -20142,7 +20194,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
      }
      // Direct bypasses the health gate; block and proxy outbounds do not.
      if outbound != OUTBOUND_DIRECT
-@@ -902,21 +830,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -902,21 +833,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
          return Err(TC_ACT_SHOT);
      }
      let redirect_must = if outbound == OUTBOUND_BLOCK { 0 } else { must };
@@ -20165,7 +20217,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          ctx,
          link_h_len,
          pkt,
-@@ -924,53 +838,1019 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -924,61 +841,1035 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
              crate::contrack::build_routing_meta(meta_outbound, mark, redirect_must, pkt.tuples.dscp)
                  .raw
          },
@@ -20259,7 +20311,8 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
 +                }
 +                return Err(TC_ACT_SHOT);
 +            }
-+        }
+         }
+-    } else if pkt.l4proto == IPPROTO_UDP {
 +    }
 +
 +    // A local DNS listener must not short-circuit the configured traffic policy.
@@ -21216,10 +21269,11 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
 +        );
 +        if seen.is_none() && crate::contrack::tuple_unavailable(&reversed_key) {
 +            return Err(TC_ACT_SHOT);
-         }
-     } else if pkt.l4proto == IPPROTO_UDP {
++        }
++    } else if pkt.l4proto == IPPROTO_UDP {
          let src_port = u16::from_be_bytes(pkt.udph.src);
-@@ -979,6 +1859,14 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+         let dst_port = u16::from_be_bytes(pkt.udph.dst);
+         if src_port == 53 || dst_port == 53 {
              return Err(TC_ACT_UNSPEC);
          }
  
@@ -21234,7 +21288,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
          let mut reversed_key: TuplesKey = unsafe { mem::zeroed() };
          crate::contrack::copy_reversed_tuples(&pkt.tuples.five, &mut reversed_key);
          if !crate::contrack::udp::reverse_udp_available(&reversed_key, true) {
-@@ -989,6 +1877,62 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
+@@ -989,6 +1880,62 @@ fn do_tproxy_wan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
      Ok(TC_ACT_UNSPEC)
  }
  
@@ -21297,7 +21351,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
  // #[inline(never)]: standalone program, no deep call chain.
  #[inline(never)]
  fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
-@@ -1028,6 +1972,7 @@ fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
+@@ -1028,6 +1975,7 @@ fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
      }
      // Redirected frames may still carry the original destination MAC.
      let _ = ctx.change_type(0);
@@ -21305,7 +21359,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
      if listener_l4proto == IPPROTO_UDP {
          // Without the redirect site's marker the packet reaches sk_lookup unassigned.
          let marker = unsafe { (*raw_skb(ctx)).cb[4] };
-@@ -1047,11 +1992,15 @@ fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
+@@ -1047,11 +1995,15 @@ fn do_tproxy_dae0peer_ingress(ctx: &TcContext) -> Verdict {
      Ok(TC_ACT_OK)
  }
  
@@ -21321,7 +21375,65 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
  #[inline(always)]
  fn udp_assign_key(ctx: &TcContext, marker: u32) -> Option<u32> {
      let index = marker.wrapping_sub(UDP_LISTENER_MARKER);
-@@ -1132,7 +2081,7 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
+@@ -1066,6 +2018,47 @@ fn udp_assign_key(ctx: &TcContext, marker: u32) -> Option<u32> {
+     })
+ }
+ 
++/// Minimum skb headroom (bytes) guaranteed before egress-redirecting a `daens`
++/// reply onto a LAN interface (`from_wan == 0`).
++///
++/// Replies leaving `daens` through a `veth` pair (`dae0peer`, which advertises
++/// `needed_headroom == 0`) are allocated with `LL_RESERVED_SPACE = 16`, leaving
++/// only 2 bytes of headroom ahead of the 14-byte Ethernet header on UDP/raw
++/// paths (`ip_append_data` / `ip6_append_data`).  `bpf_redirect(ifindex, 0)`
++/// does not expand headroom to the target device's `needed_headroom` (unlike
++/// `bpf_redirect_neigh`), so Wi-Fi SoftAP drivers that depend on
++/// `netdev->needed_headroom` — notably Broadcom `bcmdhd4389` with
++/// `HOST_SFH_LLC` (`needed_headroom = DOT11_LLC_SNAP_HDR_LEN = 8`,
++/// `dhd->pub.hdrlen = 0`) — fail `dhd_ether_to_8023_hdr` and reinsert the
++/// packet at the head of the flowring queue, deadlocking all replies to the
++/// hotspot client.
++///
++/// Growing and immediately shrinking by `LAN_EGRESS_MIN_HEADROOM` via
++/// `bpf_skb_adjust_room(BPF_ADJ_ROOM_MAC, BPF_F_ADJ_ROOM_FIXED_GSO)` runs
++/// `skb_cow_head`, which does zero allocation when headroom is already
++/// sufficient and calls `pskb_expand_head` (aligned to `NET_SKB_PAD`) when it
++/// is not, preserving packet bytes, header offsets, and `CHECKSUM_PARTIAL`.
++const LAN_EGRESS_MIN_HEADROOM: i32 = 64;
++
++#[inline(always)]
++fn ensure_lan_egress_headroom(ctx: &TcContext, l4proto: u8) -> Result<(), c_long> {
++    // TCP GSO frames from `daens` are allocated with `MAX_TCP_HEADER` (>= 128B)
++    // and already have ample headroom; skipping them avoids marking TSO skbs
++    // with `SKB_GSO_DODGY`.
++    if l4proto == IPPROTO_TCP && unsafe { (*raw_skb(ctx)).gso_segs } > 1 {
++        return Ok(());
++    }
++    let skb = raw_skb(ctx);
++    let mode = bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
++    let flags = BPF_F_ADJ_ROOM_FIXED_GSO as u64;
++    if unsafe { bpf_skb_adjust_room(skb, LAN_EGRESS_MIN_HEADROOM, mode, flags) } == 0
++        && unsafe { bpf_skb_adjust_room(skb, -LAN_EGRESS_MIN_HEADROOM, mode, flags) } != 0
++    {
++        return Err(TC_ACT_SHOT);
++    }
++    Ok(())
++}
++
+ // #[inline(never)]: standalone program, no deep call chain.
+ #[inline(never)]
+ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
+@@ -1115,6 +2108,9 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
+     let dmac = entry.smac;
+     let smac = entry.dmac;
+     let from_wan = entry.from_wan;
++    if from_wan == 0 {
++        ensure_lan_egress_headroom(ctx, pkt.l4proto)?;
++    }
+     unsafe {
+         bpf_skb_store_bytes(
+             raw_skb(ctx),
+@@ -1132,7 +2128,7 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
          );
      }
  
@@ -21330,7 +21442,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
      let flags: u64 = if from_wan != 0 { 1 } else { 0 }; // BPF_F_INGRESS
      let _ = ctx.skb.change_type(pkt_type);
      Ok(unsafe { bpf_redirect(entry.ifindex, flags) } as c_long)
-@@ -1144,15 +2093,15 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
+@@ -1144,15 +2140,15 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
  #[unsafe(no_mangle)]
  #[unsafe(link_section = "classifier")]
  pub fn lan_ingress_l2(ctx: *mut __sk_buff) -> i32 {
@@ -21351,7 +21463,7 @@ index 5053942e769051eb7f640835bd06e8c191ca1fba..44e7c15e453d752422e874bf7c68f1b6
  
  #[unsafe(no_mangle)]
 diff --git a/crates/honk-ebpf/src/main.rs b/crates/honk-ebpf/src/main.rs
-index 0d76aac699c89814b12817d0b24b9797cc93e439..0561d4381989b2bd6167b0d864f3039ae7c06916 100644
+index 0d76aac..0561d43 100644
 --- a/crates/honk-ebpf/src/main.rs
 +++ b/crates/honk-ebpf/src/main.rs
 @@ -23,6 +23,7 @@ pub mod new_flow_limit;
@@ -21363,7 +21475,7 @@ index 0d76aac699c89814b12817d0b24b9797cc93e439..0561d4381989b2bd6167b0d864f3039a
  pub mod route;
  pub mod routing;
 diff --git a/crates/honk-ebpf/src/maps.rs b/crates/honk-ebpf/src/maps.rs
-index 10be71e9c4077c8688e0e119073099ad30083257..624bc4a1295618ae29db9d21947a237dd94f5ff8 100644
+index 10be71e..624bc4a 100644
 --- a/crates/honk-ebpf/src/maps.rs
 +++ b/crates/honk-ebpf/src/maps.rs
 @@ -1,15 +1,23 @@
@@ -21492,7 +21604,7 @@ index 10be71e9c4077c8688e0e119073099ad30083257..624bc4a1295618ae29db9d21947a237d
 -pub static CONNTRACK_SNAPSHOT_MAP: PerCpuArray<ConnState, 1> = PerCpuArray::new();
 +pub static COMPAT_ROUTE_STATE: PerCpuArray<CompatRouteState, 1> = PerCpuArray::new();
 diff --git a/crates/honk-ebpf/src/process_name/capture.rs b/crates/honk-ebpf/src/process_name/capture.rs
-index c8e7b852f84e02e28988b94b3ac2ad50fa3bef2e..2bb1dd0e262048493cd20105884858bf612d496a 100644
+index c8e7b85..2bb1dd0 100644
 --- a/crates/honk-ebpf/src/process_name/capture.rs
 +++ b/crates/honk-ebpf/src/process_name/capture.rs
 @@ -1,18 +1,26 @@
@@ -21559,7 +21671,7 @@ index c8e7b852f84e02e28988b94b3ac2ad50fa3bef2e..2bb1dd0e262048493cd20105884858bf
  fn read_argv0_basename(
      pname: &mut [u8; TASK_COMM_LEN],
 diff --git a/crates/honk-ebpf/src/receive_trace.rs b/crates/honk-ebpf/src/receive_trace.rs
-index bfac2712441fca5017d20be7e495bdfde0acf1c0..b2b5a7e37c5448f0d109e714bbea96d1e644d11d 100644
+index bfac271..b2b5a7e 100644
 --- a/crates/honk-ebpf/src/receive_trace.rs
 +++ b/crates/honk-ebpf/src/receive_trace.rs
 @@ -1,11 +1,11 @@
@@ -21807,7 +21919,7 @@ index bfac2712441fca5017d20be7e495bdfde0acf1c0..b2b5a7e37c5448f0d109e714bbea96d1
      0
  }
 diff --git a/crates/honk-ebpf/src/route.rs b/crates/honk-ebpf/src/route.rs
-index 0e84ee19f7098f1c62289eacdb86124b7d4bba8f..0a2d89ab37a1f1238ee6db010e9d6237e933f3f2 100644
+index 0e84ee1..0a2d89a 100644
 --- a/crates/honk-ebpf/src/route.rs
 +++ b/crates/honk-ebpf/src/route.rs
 @@ -4,6 +4,8 @@
@@ -22072,7 +22184,7 @@ index 0e84ee19f7098f1c62289eacdb86124b7d4bba8f..0a2d89ab37a1f1238ee6db010e9d6237
      input.dst_ip = *tuples.five.dst_ip.as_bytes();
      input.src_port = tuples.five.src_port as u32;
 diff --git a/crates/honk-ebpf/src/routing.rs b/crates/honk-ebpf/src/routing.rs
-index b21a3cddcbb6d41c20f17100e033b9614964c736..662c058a919908be52dfbfc964fab792fd8578a7 100644
+index b21a3cd..662c058 100644
 --- a/crates/honk-ebpf/src/routing.rs
 +++ b/crates/honk-ebpf/src/routing.rs
 @@ -1,8 +1,31 @@
@@ -22117,7 +22229,7 @@ index b21a3cddcbb6d41c20f17100e033b9614964c736..662c058a919908be52dfbfc964fab792
 +    (dae_mark != 0 && sk_mark == dae_mark) || (sk_mark & SKB_MARK_RESERVED_MASK) == CLASSIFIED_MARK
  }
 diff --git a/crates/honk-ebpf/src/sk.rs b/crates/honk-ebpf/src/sk.rs
-index 42bec0aaf5622a6fd39971b6b984c3550a0e0b88..9141c387c9ca3f28d83d70290144cd3e4fd63ddd 100644
+index 42bec0a..9141c38 100644
 --- a/crates/honk-ebpf/src/sk.rs
 +++ b/crates/honk-ebpf/src/sk.rs
 @@ -4,15 +4,22 @@
@@ -22222,7 +22334,7 @@ index 42bec0aaf5622a6fd39971b6b984c3550a0e0b88..9141c387c9ca3f28d83d70290144cd3e
 +    }
  }
 diff --git a/crates/honk-ebpf/src/sk_lookup.rs b/crates/honk-ebpf/src/sk_lookup.rs
-index 967cc392c3f87a54775414c72e79f79c071092b5..10459a8199815fee05cb01a0e74c28e05a6fd6ab 100644
+index 967cc39..10459a8 100644
 --- a/crates/honk-ebpf/src/sk_lookup.rs
 +++ b/crates/honk-ebpf/src/sk_lookup.rs
 @@ -12,24 +12,34 @@
@@ -22293,7 +22405,7 @@ index 967cc392c3f87a54775414c72e79f79c071092b5..10459a8199815fee05cb01a0e74c28e0
  fn udp_listener_key_v6(lookup: *const bpf_sk_lookup) -> u32 {
      let lookup = unsafe { &*lookup };
 diff --git a/crates/honk-ebpf/src/socket_identity.rs b/crates/honk-ebpf/src/socket_identity.rs
-index f92dce5e5bc89c10a9835a92516bee272c333d6c..474c48cb04927b3dcba919357ff6da1de68b5fdb 100644
+index f92dce5..474c48c 100644
 --- a/crates/honk-ebpf/src/socket_identity.rs
 +++ b/crates/honk-ebpf/src/socket_identity.rs
 @@ -76,6 +76,17 @@ pub(crate) fn lookup(ctx: &TcContext) -> Option<&SocketIdentity> {
@@ -22342,7 +22454,7 @@ index f92dce5e5bc89c10a9835a92516bee272c333d6c..474c48cb04927b3dcba919357ff6da1d
 +    unsafe { (*identity.cast::<SocketIdentity>()).pid == control_plane_pid }
 +}
 diff --git a/crates/honk-ebpf/src/tcp_binding.rs b/crates/honk-ebpf/src/tcp_binding.rs
-index b96046643ea8257acd8fbccab2c5f3288bce8743..2e916e45e501d7a159f562180c27164e75653c9c 100644
+index b960466..2e916e4 100644
 --- a/crates/honk-ebpf/src/tcp_binding.rs
 +++ b/crates/honk-ebpf/src/tcp_binding.rs
 @@ -6,7 +6,7 @@
@@ -22446,7 +22558,7 @@ index b96046643ea8257acd8fbccab2c5f3288bce8743..2e916e45e501d7a159f562180c27164e
      if sk.is_null() {
          return;
 diff --git a/crates/honk-ebpf/src/transport.rs b/crates/honk-ebpf/src/transport.rs
-index f3f851036c4b59fa153c282df19b2511fee4174c..1d73485fc58af4f4f009cc9bf4fbd1439314c24b 100644
+index f3f8510..1d73485 100644
 --- a/crates/honk-ebpf/src/transport.rs
 +++ b/crates/honk-ebpf/src/transport.rs
 @@ -73,6 +73,10 @@ pub struct ParsedPacket {
@@ -22632,7 +22744,7 @@ index f3f851036c4b59fa153c282df19b2511fee4174c..1d73485fc58af4f4f009cc9bf4fbd143
      out.listener_l4proto = tctx.listener_l4proto;
      out.is_fragmented = tctx.is_fragmented;
 diff --git a/crates/honk-outbound/src/alive/runner.rs b/crates/honk-outbound/src/alive/runner.rs
-index 6b381ab3b29860b2922e1c871ce53957323db03b..258a3b19a2ebc116c1ad6fde772fb4ad69d0e143 100644
+index 6b381ab..258a3b1 100644
 --- a/crates/honk-outbound/src/alive/runner.rs
 +++ b/crates/honk-outbound/src/alive/runner.rs
 @@ -873,7 +873,14 @@ impl AliveDialerSet {
@@ -22652,7 +22764,7 @@ index 6b381ab3b29860b2922e1c871ce53957323db03b..258a3b19a2ebc116c1ad6fde772fb4ad
              tokio::time::Instant::now() + recovery_interval,
              recovery_interval,
 diff --git a/crates/honk-outbound/src/bootstrap.rs b/crates/honk-outbound/src/bootstrap.rs
-index 0a338db039eca75b11e6422dc9f2941f012aec22..215ecc5f6acbc243006f02fc1f26289a4dce0e25 100644
+index 0a338db..215ecc5 100644
 --- a/crates/honk-outbound/src/bootstrap.rs
 +++ b/crates/honk-outbound/src/bootstrap.rs
 @@ -25,7 +25,7 @@ use tokio::time::{Instant, timeout_at};
@@ -22750,7 +22862,7 @@ index 0a338db039eca75b11e6422dc9f2941f012aec22..215ecc5f6acbc243006f02fc1f26289a
              Ok(_) => io::Error::new(
                  io::ErrorKind::NotFound,
 diff --git a/crates/honk-outbound/src/bootstrap/tests.rs b/crates/honk-outbound/src/bootstrap/tests.rs
-index 56acc43f189ca4222f325086e8060b5f4fc605bd..b1efd8c41422bf2883b20db228420adced0a30f0 100644
+index 56acc43..b1efd8c 100644
 --- a/crates/honk-outbound/src/bootstrap/tests.rs
 +++ b/crates/honk-outbound/src/bootstrap/tests.rs
 @@ -751,6 +751,26 @@ fn system_hosts_matches_aliases_and_address_families() {
@@ -22824,7 +22936,7 @@ index 56acc43f189ca4222f325086e8060b5f4fc605bd..b1efd8c41422bf2883b20db228420adc
  #[tokio::test]
  async fn underlying_network_owns_records_and_failure_never_reopens_dns() {
 diff --git a/crates/honk-outbound/src/util.rs b/crates/honk-outbound/src/util.rs
-index d7a9e53cb5950e712ceaa9352981bfef67449211..147689f885a6fddb2ebbf796a2415a5d8eaaeba8 100644
+index d7a9e53..147689f 100644
 --- a/crates/honk-outbound/src/util.rs
 +++ b/crates/honk-outbound/src/util.rs
 @@ -75,9 +75,133 @@ pub fn bypass_mark() -> u32 {
@@ -22962,7 +23074,7 @@ index d7a9e53cb5950e712ceaa9352981bfef67449211..147689f885a6fddb2ebbf796a2415a5d
          return set_mark_verified(socket, mark);
      }
 diff --git a/crates/honk-outbound/src/util/network.rs b/crates/honk-outbound/src/util/network.rs
-index 16ba8172bd90ac509ae973a3bc15fc73aacb9e56..f69b5b3815ee63130cb0d9098a6c100f302fde4d 100644
+index 16ba817..f69b5b3 100644
 --- a/crates/honk-outbound/src/util/network.rs
 +++ b/crates/honk-outbound/src/util/network.rs
 @@ -266,13 +266,24 @@ pub async fn open_outbound_socket(

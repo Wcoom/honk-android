@@ -355,7 +355,7 @@ export const query = (request: Request) => {
   return params as never;
 };
 
-export async function mockBackend(page: Page, options: {faults?: boolean; includedRule?: boolean} = {}) {
+export async function mockBackend(page: Page, options: {faults?: boolean; includedRule?: boolean; secret?: boolean} = {}) {
   if (isLive) throw new Error('mockBackend is forbidden in live mode; use the live backend or skip with a reason');
   const api = createMockApi(options);
   if (options.includedRule) {
@@ -423,11 +423,14 @@ export async function mockBackend(page: Page, options: {faults?: boolean; includ
       } else if (method === 'POST' && path === 'config/validate') result = await api.validateConfig(request.postDataJSON());
       else if (method === 'PUT' && parts[0] === 'config' && parts[1] === 'sources')
         result = await api.replaceConfigSource(parts[2], request.postDataJSON().content, request.headers()['if-match']);
+      else if (method === 'PUT' && path.startsWith('x-honk/config/sources/') && parts[4] === 'sections')
+        result = await api.replaceConfigSection(parts[3], parts[5] as 'routing' | 'dns', request.postDataJSON().content, request.headers()['if-match']);
       else if (method === 'PUT' && parts[0] === 'groups' && parts[2] === 'selection') result = await api.selectGroup(parts[1], request.postDataJSON());
       else if (method === 'DELETE' && parts[0] === 'groups' && parts[2] === 'selection')
         result = await api.clearGroupOverride(parts[1], url.searchParams.get('network') as 'tcp' | 'udp' | 'both');
       else if (method === 'PATCH' && parts[0] === 'groups' && parts[2] === 'config' && parts.length === 3)
         result = await api.patchGroup(parts[1], request.postDataJSON(), request.headers()['if-match']);
+      else if (method === 'POST' && path === 'groups') result = await api.createGroup(request.postDataJSON());
       else if (method === 'POST' && path === 'probes') result = await api.startProbe(request.postDataJSON());
       else if (method === 'POST' && path === 'providers') result = await api.createProvider(request.postDataJSON());
       else if (method === 'POST' && parts[0] === 'providers' && parts[2] === 'refresh') result = await api.refreshProvider(parts[1]);

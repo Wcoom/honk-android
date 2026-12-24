@@ -26,19 +26,6 @@ pub(crate) struct NativeOutboundCounters {
 }
 
 impl StatsManager {
-    pub(crate) fn traffic_totals(&self) -> Option<(u64, u64)> {
-        self.counters
-            .by_kind
-            .iter()
-            .flat_map(|trackers| trackers.iter())
-            .try_fold((0u64, 0u64), |(tx, rx), tracker| {
-                Some((
-                    tx.checked_add(tracker.tx_bytes.load(Ordering::Relaxed))?,
-                    rx.checked_add(tracker.rx_bytes.load(Ordering::Relaxed))?,
-                ))
-            })
-    }
-
     pub(crate) fn native_snapshot(&self) -> Vec<NativeOutboundCounters> {
         let mut snapshot = Vec::new();
         for kind in [

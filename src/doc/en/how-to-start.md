@@ -421,7 +421,7 @@ Open `http://127.0.0.1:9527/ui/` after startup.
 
 - `enabled` starts the native API listener; `listen` sets its address and port.
 - `password_auth` enables password login. Follow doona's [First sign-in](https://daeuniverse.org/doona/first-sign-in) to create the administrator account; honk stores it under `data_dir` in `state/honk.db`, not in the configuration file.
-- `config_write` permits authenticated configuration writes and reloads. Sources containing listener credentials remain read-only.
+- `config_write` permits authenticated configuration writes and reloads. Sources containing listener credentials cannot be replaced as a whole; group, node and provider edits still work in them.
 - `ui: 'embedded'` serves the standard doona bundled in the binary; it does not download a dashboard at startup.
 
 **doona lite.** The embedded example uses the same build requirements, address and login procedure. This lighter edition is a preview. Choose this block instead of the standard doona block:
@@ -885,7 +885,7 @@ With Cargo dependencies cached, `just fuzz-replay` needs only stable Rust. It us
 
 The `parser` CI lane runs when configuration code, the oracle, fuzz inputs, corpus source documents or their build inputs change. It also runs with `ci:full`. Ordinary workspace commands enable neither `conformance` nor `fuzz-checks`, so they require neither Go nor nightly.
 
-On a pull request, the `ebpf` lane runs the real-kernel VM gate on the Linux 6.12 floor kernel when eBPF, XDP, datapath, netstack, routing or the `honk-dns` crate changes, or with `ci:ebpf` or `ci:full`. `ci:full` also runs the recent-kernel lane, and a push to main runs both. A failing gate does not stop the others, so one run shows every failure; the job summary lists each gate's result and time.
+On a pull request, the `ebpf` lane runs the real-kernel VM gate on the Linux 6.12 floor kernel when eBPF, XDP, datapath, netstack, routing or the `honk-dns` crate changes, or with `ci:ebpf` or `ci:full`. `ci:full` also runs it on the recent kernel, and a push to main runs both. The `ebpf-build` lane compiles the test binaries once, and two VMs per kernel share the gates. A failing gate does not stop the others, so one run shows every failure; the job summary lists each gate's result and time.
 
 The weekly fuzz job uses:
 

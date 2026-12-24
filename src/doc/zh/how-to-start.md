@@ -423,7 +423,7 @@ experimental {
 
 - `enabled` 启用原生 API listener；`listen` 指定监听地址和端口。
 - `password_auth` 启用密码登录。按 doona 手册的[首次登录](https://daeuniverse.org/doona/first-sign-in)创建管理员账号；账号保存在 `data_dir` 下的 `state/honk.db` 里，不在配置文件中。
-- `config_write` 允许通过认证的用户写入配置并 reload。含 listener 凭据的源文件仍然只读。
+- `config_write` 允许通过认证的用户写入配置并 reload。含 listener 凭据的源文件不能整源替换，但仍可编辑其中的组、节点和 provider。
 - `ui: 'embedded'` 提供二进制程序内嵌的标准版 doona，启动时不下载面板。
 
 doona lite 是更轻量的预览版，构建要求、访问地址和登录步骤与上面的内嵌示例相同。用下面的配置替换标准版 doona 配置：
@@ -887,7 +887,7 @@ Cargo 依赖已缓存时，`just fuzz-replay` 只需要 stable Rust。它使用�
 
 配置代码、oracle、模糊测试输入、语料来源文档或它们的构建输入发生变化时，会执行 `parser` CI 任务；指定 `ci:full` 时也会执行。普通工作区命令不启用 `conformance` 和 `fuzz-checks`，所以不需要 Go 或 nightly。
 
-在 PR 中，eBPF、XDP、datapath、netstack、routing 或 `honk-dns` crate 代码有变化，或指定 `ci:ebpf`、`ci:full` 时，`ebpf` 任务会在 Linux 6.12 floor 内核上执行真实内核 VM gate。`ci:full` 还会执行 recent-kernel 任务，推送到 main 时两者都会执行。一个 gate 失败后，其余 gate 仍会执行，一次就能看到所有失败；任务摘要列出每个 gate 的结果和耗时。
+在 PR 中，eBPF、XDP、datapath、netstack、routing 或 `honk-dns` crate 代码有变化，或指定 `ci:ebpf`、`ci:full` 时，`ebpf` 任务会在 Linux 6.12 floor 内核上执行真实内核 VM gate。`ci:full` 还会执行 recent-kernel 任务，推送到 main 时两者都会执行。`ebpf-build` 任务只编译一次测试程序，每个内核由两台 VM 分担所有 gate。一个 gate 失败后，其余 gate 仍会执行，一次就能看到所有失败；任务摘要列出每个 gate 的结果和耗时。
 
 每周模糊测试任务使用以下设置：
 

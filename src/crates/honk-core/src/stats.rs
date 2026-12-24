@@ -1456,6 +1456,19 @@ impl StatsManager {
         }
     }
 
+    pub(crate) fn traffic_totals(&self) -> Option<(u64, u64)> {
+        self.counters
+            .by_kind
+            .iter()
+            .flat_map(|trackers| trackers.iter())
+            .try_fold((0u64, 0u64), |(tx, rx), tracker| {
+                Some((
+                    tx.checked_add(tracker.tx_bytes.load(Ordering::Relaxed))?,
+                    rx.checked_add(tracker.rx_bytes.load(Ordering::Relaxed))?,
+                ))
+            })
+    }
+
     pub(crate) fn report_socket_error(&self, error: &(dyn std::error::Error + 'static)) {
         if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::extract(error) {
             self.report_physical_failure(fact);

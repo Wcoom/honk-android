@@ -69,8 +69,10 @@ const readOnlyPaths = ['/dns/query', '/config/validate', '/routing/trace'];
 // engine's import and revision activation, which `writesConfig` marks.
 const configurationWrites = new Set([
   'PUT /api/v1/config/sources/{source_id}',
+  'PUT /api/v1/x-honk/config/sources/{source_id}/sections/{section}',
   'POST /api/v1/config/sources',
   'PATCH /api/v1/groups/{group_id}/config',
+  'POST /api/v1/groups',
   'POST /api/v1/nodes',
   'DELETE /api/v1/nodes/{node_id}',
   'DELETE /api/v1/groups/{group_id}',
@@ -379,6 +381,7 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
     deleteProvider: async (id, signal) => resultOrAccepted(await client.DELETE('/api/v1/providers/{provider_id}', {params: {path: {provider_id: id}}, signal})),
     createNode: async (body, signal) => resultOrAccepted(await client.POST('/api/v1/nodes', {body, signal})),
     deleteNode: async (id, signal) => resultOrAccepted(await client.DELETE('/api/v1/nodes/{node_id}', {params: {path: {node_id: id}}, signal})),
+    createGroup: async (body, signal) => read(await client.POST('/api/v1/groups', {body, signal})),
     deleteGroup: async (id, signal) => resultOrAccepted(await client.DELETE('/api/v1/groups/{group_id}', {params: {path: {group_id: id}}, signal})),
     geodata: async signal => read(await client.GET('/api/v1/geodata', {signal})),
     rules: async signal => read(await client.GET('/api/v1/rules', {signal})),
@@ -434,6 +437,14 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
       accepted(
         await starts.PUT('/api/v1/config/sources/{source_id}', {
           params: {path: {source_id}, header: {'If-Match': ifMatch}},
+          body: {content},
+          signal
+        })
+      ),
+    replaceConfigSection: async (source_id, section, content, ifMatch, signal) =>
+      accepted(
+        await starts.PUT('/api/v1/x-honk/config/sources/{source_id}/sections/{section}', {
+          params: {path: {source_id, section}, header: {'If-Match': ifMatch}},
           body: {content},
           signal
         })

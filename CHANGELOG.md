@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.20 (2026-12-24)
+
+### 同步上游主线并修复 Android 热点回复 headroom 死锁（Closes #10）
+
+- 同步 [daeuniverse/honk `b088f031..a0d602b3`](https://github.com/daeuniverse/honk/compare/b088f031...a0d602b3) 的 9 个提交（对应上游 `v0.1.0-beta.8`）：Native API 支持在启用监听密钥（listener secret）时进行块级配置编辑（`#652`）；修复 TUN pump 首次监听输出时的 epoll 排空（`#653`）；优化 netstack 调试计分板与 dev 性能（`#654`、`#656`）；同步 CI / XDP / UDP 探活测试改进及 Doona AGPL 许可打包（`#655`、`#657`、`#659`、`#660`、`#661`）。
+- 同步 [Zakkaus/doona `589b12ede..d3caa943`](https://github.com/Zakkaus/doona/compare/589b12ede...d3caa943) 的 9 个提交，版本升级至 `0.1.0-rc.10`：支持策略组重命名、在监听密钥模式下编辑策略组/规则/DNS 上游、设备作用域选择（选择走代理的设备）及只读密钥提示优化；标准版与 Lite 版完整保留 Android 核心在线更新入口。
+- **彻底修复 Android Wi-Fi 热点（`lan_interface: wlan2`）回复无法到达客户端问题（Closes #10）**：
+  - **根因**：经 `daens` 透明代理并通过 `veth`（`dae0peer`，`needed_headroom = 0`）发出的 UDP/原始回复按 `LL_RESERVED_SPACE = 16` 分配，扣除 14B 以太网头后仅剩 **`2` 字节 headroom**；`dae0_ingress` 调用 `bpf_redirect(ifindex, 0)` 时内核不会按目标网卡的 `needed_headroom` 扩容。在依赖 `netdev->needed_headroom` 的 Wi-Fi SoftAP 驱动（典型为 Google Pixel 7 的 Broadcom `bcmdhd4389` 启用 `HOST_SFH_LLC`，声明 `needed_headroom = DOT11_LLC_SNAP_HDR_LEN = 8` 且 `dhd->pub.hdrlen = 0`）上，`dhd_start_xmit` 先返回 `NET_XMIT_SUCCESS`（`net_dev_xmit rc=0`、`dropped=0`）入队 flowring，随后 `dhd_prot_txdata` → `dhd_ether_to_8023_hdr` 因 `PKTHEADROOM < 8` 返回 `BCME_BUFTOOSHORT` → `BCME_NORESOURCE`，驱动将首个 2B headroom 的 DNS 回复重新插回 flowring 队头且不释放（`skb:kfree_skb = 0`），导致该客户端所在 flowring 发生队头阻塞死锁，连带后续 TCP SYN-ACK 在内的全部回复均无法下发。
+  - **修复**：在 `crates/honk-ebpf/src/ingress.rs` 的 `do_tproxy_dae0_ingress` 中，对 `from_wan == 0` 的 LAN 出口重定向新增 `ensure_lan_egress_headroom`（`LAN_EGRESS_MIN_HEADROOM = 64`，跳过 `gso_segs > 1` 的 TCP GSO 帧避免标记 `SKB_GSO_DODGY`），通过 `bpf_skb_adjust_room(BPF_ADJ_ROOM_MAC, BPF_F_ADJ_ROOM_FIXED_GSO)` 执行 `+64` / `-64` 零净变更扩展，触发 `skb_cow_head` 在 headroom 不足时按 `NET_SKB_PAD` 对齐扩容并在 headroom 充足时零分配，同时完整保留 `CHECKSUM_PARTIAL`、报文字节、头部偏移及 Linux 5.4–6.18+ 兼容性。
+- **实机热点与自动化验证**：
+  - **OnePlus 13（`6.18.68-android17-6-4k`）真实 `wlan2` SoftAP + 电脑 `wlp1s0` 策略路由 + 本地 SOCKS5 强制代理 A/B 对照（隔离 `tracefs` 实例 kprobe 观测 `dev_hard_start_xmit`）**：
+    - 基线 `v1.0.19`：30/30 `wlan2` 回复包均经 `dae0_ingress`（`pkt_type=3`），其中 **5/5 UDP DNS 回复 `headroom = 2B`（100% 触发 `< 8B` `HOST_SFH_LLC` 失败）**，TCP 回复 4/25 为 `cloned=1`；
+    - 候选 `v1.0.20`：27/27 `wlan2` 回复包均经 `dae0_ingress`（`pkt_type=3`、`ip_summed=3 CHECKSUM_PARTIAL`、`cloned=0`），**4/4 UDP DNS 回复 `headroom` 稳定提升至 `66B`（`0` 包 `< 8B`，`0` 包 `< 64B`）**，**23/23 TCP 代理回复（66B–5,300B 含 GSO）保持 `246–254B` headroom 且 `0` cloned**；电脑 `wlp1s0` 端 4/4 UDP/53 DNS（网关与公网 DNS）与 3/3 经 `daens` TPROXY 代理的 HTTP/HTTPS 请求全部通过且延迟稳定。
+  - **全量构建与测试**：`ci/ebpf-objects.sh verify legacy-tc` 与 `stackmap.py` 校验通过（`dae0_ingress` 现代 320B / compat 288B，全部 TC 链 ≤ 416B）；`honk-ebpf-common` / `honk-config` / `honk-dns` / `honk-outbound` / `honk-core`（含 `native_api_test`、`clash_api_test` 与 `geosite` 路由测试）全通过；Doona WebUI `typecheck` / `check:i18n` / `check:case` / `notices` 与 **268 个测试文件 / 4,724 项单元测试**全通过，标准版与 Lite 版均构建通过；`patches/honk-android.patch`（基于 `a0d602b3`，137 文件）正向与反向 `git apply --check` 均通过。
+
 ## v1.0.19 (2026-12-24)
 
 ### 同步上游并修复发布前审计问题

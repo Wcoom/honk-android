@@ -688,7 +688,11 @@ export interface paths {
         /** List group summaries */
         get: operations["listGroups"];
         put?: never;
-        post?: never;
+        /**
+         * Create a group in the main source
+         * @description Requires resources.groups.can_create. The request uses explicit direct node or subgroup IDs. Success follows activation and supervisor reconciliation. No operation or idempotency replay is created.
+         */
+        post: operations["createHonkGroup"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1519,6 +1523,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/x-honk/config/sources/{source_id}/sections/{section}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque ID of an accepted source. */
+                source_id: string;
+                /** @description Any other name returns 404 resource_not_found. */
+                section: "routing" | "dns";
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace one top-level section of a source and reload
+         * @description Replaces only the bytes of the named section in the stored source, or
+         *     appends the section when the source has none. Every other rule follows
+         *     PUT /config/sources/{source_id}, except that a source holding a listener
+         *     secret is accepted: the source's writable field does not apply. The write
+         *     must leave listener-secret declarations unchanged and add no occurrence of
+         *     a masked value.
+         */
+        put: operations["replaceHonkConfigSection"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/x-honk/runtime/mode": {
         parameters: {
             query?: never;
@@ -1655,6 +1689,8 @@ export interface components {
                     config_revisions: "/api/v1/x-honk/config/revisions";
                     /** @constant */
                     config_revision: "/api/v1/x-honk/config/revisions/{number}";
+                    /** @constant */
+                    config_section_edit?: "/api/v1/x-honk/config/sources/{source_id}/sections/{section}";
                     /** @constant */
                     node_share_link: "/api/v1/x-honk/nodes/{node_id}/share-link";
                     /** @constant */
@@ -1808,6 +1844,8 @@ export interface components {
                         available: boolean;
                         can_rename?: boolean;
                     };
+                    /** @description The configuration is editable; resources.config.x-honk.section_edit lists the sections. */
+                    config_section_edit?: components["schemas"]["AvailableResource"];
                     /** @description The engine can export a share link for a representable node. */
                     node_share_link: components["schemas"]["AvailableResource"];
                     node_link_preview: {
@@ -1874,6 +1912,14 @@ export interface components {
                      */
                     create: boolean;
                     "x-honk"?: {
+                        /**
+                         * @description The sections that can be replaced on their own. Present only when the configuration is editable.
+                         * @constant
+                         */
+                        section_edit?: [
+                            "routing",
+                            "dns"
+                        ];
                         /** @constant */
                         compatibility?: true;
                         /** @constant */
@@ -1951,6 +1997,8 @@ export interface components {
                 };
                 groups?: {
                     available: boolean;
+                    /** @description The accepted main source takes synchronous group administration. It may hold a listener secret. */
+                    can_create?: boolean;
                     /** @description PATCH /groups/{group_id}/config is implemented. A group patch is a configuration write, so true requires resources.config.writable. */
                     config_patch?: boolean;
                     selection?: boolean;
@@ -2855,6 +2903,19 @@ export interface components {
             /** @enum {string} */
             kind: "selector" | "urltest" | "loadbalance" | "fallback" | "random" | "score" | "fixed";
             native: string;
+        };
+        HonkGroupCreate: {
+            name: string;
+            /** @description kind and native must be identical and one of selector, urltest, loadbalance, fallback or score. */
+            policy: components["schemas"]["GroupPolicyRequest"];
+            member_ids: string[];
+            exit?: string;
+            default_member_id?: string | null;
+            final_outbound?: string | null;
+            tolerance?: components["schemas"]["NullableSafeUInt"];
+            idle_timeout?: components["schemas"]["NullableSafeUInt"];
+            interrupt_connections?: boolean | null;
+            check_url?: null | components["schemas"]["SafeHttpUrl"];
         };
         GroupMember: {
             id: string;
@@ -6017,6 +6078,44 @@ export interface operations {
             413: components["responses"]["TooLarge"];
         };
     };
+    createHonkGroup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HonkGroupCreate"];
+            };
+        };
+        responses: {
+            /** @description Committed group detail */
+            201: {
+                headers: {
+                    Location: string;
+                    "Cache-Control": components["headers"]["NoStore"];
+                    "X-Content-Type-Options": components["headers"]["NoSniff"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Group"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["ErrorResponseCommon"];
+            413: components["responses"]["TooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            422: components["responses"]["Unprocessable"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
     getGroup: {
         parameters: {
             query?: never;
@@ -7772,6 +7871,59 @@ export interface operations {
             413: components["responses"]["TooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
             422: components["responses"]["Unprocessable"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    replaceHonkConfigSection: {
+        parameters: {
+            query?: never;
+            header: {
+                /**
+                 * @description Evaluated as RFC 9110 §13.1.1 defines; see Conditional requests in the error contract.
+                 * @example "d1f62f00c6da9ec33956e66b8cc3b4670f164556fc12453193904af23451dec1"
+                 */
+                "If-Match": components["parameters"]["IfMatch"];
+                /**
+                 * @description Replay key for this operation, scoped to the running instance, caller,
+                 *     method and path. A byte-identical body returns the original response; a
+                 *     different body returns 409 idempotency_conflict. Only operations that list
+                 *     this header replay.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description Opaque ID of an accepted source. */
+                source_id: string;
+                /** @description Any other name returns 404 resource_not_found. */
+                section: "routing" | "dns";
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description The complete section, header and braces included. Only whitespace may surround it, and it is dropped. */
+                    content: string;
+                };
+            };
+        };
+        responses: {
+            202: components["responses"]["OperationAccepted"];
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description Editing is disabled, or a listener-secret guard refuses the edit. A stored section that holds a masked value returns details.reason listener_secret_in_content. */
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description state_conflict with details.reason declared_more_than_once when the source declares the section more than once, or without a reason when the configuration changed during the write; idempotency_conflict when an Idempotency-Key is reused with different bytes. */
+            409: components["responses"]["Conflict"];
+            /** @description stale_revision; the condition does not match the stored source bytes. */
+            412: components["responses"]["ErrorResponseCommon"];
+            413: components["responses"]["TooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            /** @description Content is not exactly one section of the requested name (details.field is content), or full validation of the edited configuration failed. Nothing is stored. */
+            422: components["responses"]["Unprocessable"];
+            428: components["responses"]["PreconditionRequired"];
             429: components["responses"]["RateLimited"];
             503: components["responses"]["Unavailable"];
         };

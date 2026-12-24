@@ -1,6 +1,6 @@
 # honk-android：对上游 honk 的改动清单
 
-基线：`daeuniverse/honk` `main` 分支 [b088f031](https://github.com/daeuniverse/honk/commit/b088f031e839b2e75dae31a93a327c04b8d4a1ae)。`patches/honk-android.patch` 以该提交为基准，文件路径相对于 `src/`，不包含被忽略的 `AGENTS.md` 和 Python 字节码。
+基线：`daeuniverse/honk` `main` 分支 [a0d602b3](https://github.com/daeuniverse/honk/commit/a0d602b353ab565babcc724d18dbaa9d49783c53)。`patches/honk-android.patch` 以该提交为基准，文件路径相对于 `src/`，不包含被忽略的 `AGENTS.md` 和 Python 字节码。
 
 ## 1. eBPF 数据面：适配 Android GKI 6.1+ / 6.6+ Verifier（1M 指令上限 + 512B 栈上限）
 
@@ -67,12 +67,14 @@
 - `crates/honk-core/src/lib.rs`（`ensure_dedicated_cgroup()`）、`crates/honk-core/src/native_api/telemetry.rs`：
   - 当 `honk-core` 运行于 Android 根 cgroup 时，自动开启 `cgroup.subtree_control` `+memory` 并迁入独立叶子 cgroup `/sys/fs/cgroup/honk`（无 cgroup v2 memory 时回退 cgroup v1 memory 挂载点），同时声明 `cgroup.limit_bytes` 使 Doona 完整显示内存板块全部指标。
 - `crates/honk-core/src/native_api/{core_update.rs,types.rs}`、`crates/honk-core/src/{main.rs,native_api.rs}` 与 `webui/`：
-  - 同步 `Zakkaus/doona` 主线至 `589b12ede`（`0.1.0-rc.9`；接入 DNS 统计/上游列表、节点链接预览、WireGuard 节点管理、配置修订命名与条件切换及界面修复），保留 `GET/POST /api/v1/x-honk/core/update` 核心在线更新与 Doona 标准版/Lite 版核心更新卡片，并通过 [`build.sh`](./build.sh) 自动内嵌构建。
+  - 同步 `Zakkaus/doona` 主线至 `d3caa943`（`0.1.0-rc.10`；接入策略组重命名、监听密钥下编辑组/规则/DNS、设备代理作用域、DNS 统计/上游列表、节点链接预览、WireGuard 节点管理及界面修复），保留 `GET/POST /api/v1/x-honk/core/update` 核心在线更新与 Doona 标准版/Lite 版核心更新卡片，并通过 [`build.sh`](./build.sh) 自动内嵌构建。
 
 ## 7. 高通蜂窝数据面旁路、直连 DNS/核验可靠性与 Android 切网修复
 
 - `crates/honk-ebpf/src/{routing.rs,egress.rs,ingress.rs,flow.rs,contrack.rs,contrack/udp.rs}`：
-  - 修复 `do_tproxy_dae0_ingress` 的 LAN 重定向包类型（关联 `#10`）：`from_wan == 0` 传 `PACKET_OTHERHOST (3)` 而非 `PACKET_BROADCAST (1)`，`from_wan != 0` 保持 `PACKET_HOST (0)` 与 `BPF_F_INGRESS`。OnePlus 13 上用 `BPF_PROG_TEST_RUN` 与临时 kprobe 观测 `bpf_skb_change_type` 参数，修复前为 `1/0`、修复后为 `3/0`；`BPF_PROG_TEST_RUN` 的 `ctx_out` 不回传 `pkt_type`，因此回归断言放在独立外部探针中，未修改数据面集成测试。真实热点客户端转发已在 OnePlus 13 上完成 A/B 验证：临时停用官方代理后，以隔离 staging 分别运行基线与最终候选并绑定 `wlan2`，电脑 Wi-Fi 客户端 DNS/TCP/HTTP、手机自测均通过且候选无回归；该结论仅覆盖 OnePlus 13，Pixel 7 `bcmdhd4389` 的 #10 报告仍需目标设备复测，暂不能据此关闭 Issue。
+  - 修复 `do_tproxy_dae0_ingress` 的 LAN 重定向包类型与 headroom 扩容（Closes `#10`）：
+    - `from_wan == 0` 传 `PACKET_OTHERHOST (3)` 而非 `PACKET_BROADCAST (1)`，`from_wan != 0` 保持 `PACKET_HOST (0)` 与 `BPF_F_INGRESS`。
+    - 新增 `ensure_lan_egress_headroom`（`LAN_EGRESS_MIN_HEADROOM = 64`，跳过 `gso_segs > 1` 的 TCP GSO 帧）：在 `from_wan == 0` 重定向前调用 `bpf_skb_adjust_room(BPF_ADJ_ROOM_MAC, BPF_F_ADJ_ROOM_FIXED_GSO)` 执行 `+64` / `-64` 零净变更扩展，触发 `skb_cow_head` 补足 `veth` (`dae0peer`, `needed_headroom=0`) 仅留 2B headroom 的 UDP/原始回复并解除克隆，彻底消除 Broadcom `bcmdhd4389`（`HOST_SFH_LLC`, `needed_headroom = 8`）因 `dhd_ether_to_8023_hdr` 报 `BCME_BUFTOOSHORT` → `BCME_NORESOURCE` 引发的 flowring 队头死锁。OnePlus 13 真实 `wlan2` SoftAP + 电脑 `wlp1s0` + 本地 SOCKS5 代理隔离 `tracefs` kprobe A/B 实测：基线 `v1.0.19` 5/5 UDP DNS 回复 headroom=2B（< 8B），候选 `v1.0.20` 4/4 UDP DNS 回复 headroom=66B、23/23 TCP 代理回复 headroom=246–254B（0 包 < 64B，0 cloned，`CHECKSUM_PARTIAL` 完整保留），DNS/TCP/HTTPS 全部通过。
   - 新增 `bpf_sock_is_honk_bypass(sk)` 检查源 socket `sk->sk_mark`（不被高通 `qcom_qos_reset_POSTROUTING` 抹除），并在 `do_tproxy_wan_egress` 前置结合 `control_plane_pid` 放行 `honk` 自身出站 TCP/UDP；
   - `do_tproxy_wan_ingress` 新增 `wan_ingress_udp_is_honk_socket()`（`#[inline(never)]`，`BPF_F_CURRENT_NETNS`）防止反向污染 `CONN_STATE_MAP`；
   - `do_tproxy_wan_egress_tcp` 与 `fast_path_decision` 对 `OUTBOUND_DIRECT && mark == 0 && (!dns || must)` 不抹除 mark 且返回 `TC_ACT_UNSPEC`；

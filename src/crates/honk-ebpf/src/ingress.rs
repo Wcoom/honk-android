@@ -28,10 +28,13 @@ use aya_ebpf::programs::TcContext;
 use aya_ebpf_bindings::helpers::bpf_redirect_peer;
 use aya_ebpf_bindings::{
     bindings::{
-        __sk_buff, BPF_FIB_LKUP_RET_NOT_FWDED, bpf_fib_lookup as BpfFibLookup, bpf_sock_tuple,
-        bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
+        __sk_buff, BPF_F_ADJ_ROOM_FIXED_GSO, BPF_FIB_LKUP_RET_NOT_FWDED, bpf_adj_room_mode,
+        bpf_fib_lookup as BpfFibLookup, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1,
+        bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
     },
-    helpers::{bpf_fib_lookup, bpf_ktime_get_ns, bpf_redirect, bpf_skb_store_bytes},
+    helpers::{
+        bpf_fib_lookup, bpf_ktime_get_ns, bpf_redirect, bpf_skb_adjust_room, bpf_skb_store_bytes,
+    },
 };
 #[cfg(feature = "compat-5x")]
 use honk_ebpf_common::{
@@ -2015,6 +2018,47 @@ fn udp_assign_key(ctx: &TcContext, marker: u32) -> Option<u32> {
     })
 }
 
+/// Minimum skb headroom (bytes) guaranteed before egress-redirecting a `daens`
+/// reply onto a LAN interface (`from_wan == 0`).
+///
+/// Replies leaving `daens` through a `veth` pair (`dae0peer`, which advertises
+/// `needed_headroom == 0`) are allocated with `LL_RESERVED_SPACE = 16`, leaving
+/// only 2 bytes of headroom ahead of the 14-byte Ethernet header on UDP/raw
+/// paths (`ip_append_data` / `ip6_append_data`).  `bpf_redirect(ifindex, 0)`
+/// does not expand headroom to the target device's `needed_headroom` (unlike
+/// `bpf_redirect_neigh`), so Wi-Fi SoftAP drivers that depend on
+/// `netdev->needed_headroom` — notably Broadcom `bcmdhd4389` with
+/// `HOST_SFH_LLC` (`needed_headroom = DOT11_LLC_SNAP_HDR_LEN = 8`,
+/// `dhd->pub.hdrlen = 0`) — fail `dhd_ether_to_8023_hdr` and reinsert the
+/// packet at the head of the flowring queue, deadlocking all replies to the
+/// hotspot client.
+///
+/// Growing and immediately shrinking by `LAN_EGRESS_MIN_HEADROOM` via
+/// `bpf_skb_adjust_room(BPF_ADJ_ROOM_MAC, BPF_F_ADJ_ROOM_FIXED_GSO)` runs
+/// `skb_cow_head`, which does zero allocation when headroom is already
+/// sufficient and calls `pskb_expand_head` (aligned to `NET_SKB_PAD`) when it
+/// is not, preserving packet bytes, header offsets, and `CHECKSUM_PARTIAL`.
+const LAN_EGRESS_MIN_HEADROOM: i32 = 64;
+
+#[inline(always)]
+fn ensure_lan_egress_headroom(ctx: &TcContext, l4proto: u8) -> Result<(), c_long> {
+    // TCP GSO frames from `daens` are allocated with `MAX_TCP_HEADER` (>= 128B)
+    // and already have ample headroom; skipping them avoids marking TSO skbs
+    // with `SKB_GSO_DODGY`.
+    if l4proto == IPPROTO_TCP && unsafe { (*raw_skb(ctx)).gso_segs } > 1 {
+        return Ok(());
+    }
+    let skb = raw_skb(ctx);
+    let mode = bpf_adj_room_mode::BPF_ADJ_ROOM_MAC;
+    let flags = BPF_F_ADJ_ROOM_FIXED_GSO as u64;
+    if unsafe { bpf_skb_adjust_room(skb, LAN_EGRESS_MIN_HEADROOM, mode, flags) } == 0
+        && unsafe { bpf_skb_adjust_room(skb, -LAN_EGRESS_MIN_HEADROOM, mode, flags) } != 0
+    {
+        return Err(TC_ACT_SHOT);
+    }
+    Ok(())
+}
+
 // #[inline(never)]: standalone program, no deep call chain.
 #[inline(never)]
 fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
@@ -2064,6 +2108,9 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
     let dmac = entry.smac;
     let smac = entry.dmac;
     let from_wan = entry.from_wan;
+    if from_wan == 0 {
+        ensure_lan_egress_headroom(ctx, pkt.l4proto)?;
+    }
     unsafe {
         bpf_skb_store_bytes(
             raw_skb(ctx),

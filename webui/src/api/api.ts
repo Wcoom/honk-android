@@ -3,6 +3,7 @@ import type {
   ConfigRevision,
   ConfigRevisionDetail,
   ConfigRevisionList,
+  ConfigSection,
   Version,
   Capabilities,
   Runtime,
@@ -23,6 +24,7 @@ import type {
   NodeQuery,
   Group,
   GroupConfigDocument,
+  GroupCreate,
   GroupSummary,
   GroupSelectionRequest,
   GroupOverrideCleared,
@@ -109,6 +111,8 @@ export interface Api {
   selectGroup(groupId: string, selection: GroupSelectionRequest, signal?: AbortSignal): Promise<GroupSelectionResult>;
   clearGroupOverride(groupId: string, network: GroupSelectionRequest['network'], signal?: AbortSignal): Promise<GroupOverrideCleared>;
   patchGroup(groupId: string, ops: JsonPatch, ifMatch: string, signal?: AbortSignal): Promise<GroupConfigDocument | OperationAccepted>;
+  /** Creates a group in the main source from direct member ids; answers once it is active. */
+  createGroup(request: GroupCreate, signal?: AbortSignal): Promise<Group>;
   startProbe(request: ProbeRequest, signal?: AbortSignal): Promise<OperationAccepted>;
   connections(query?: ConnectionQuery, signal?: AbortSignal): Promise<ConnectionList>;
   flows(query?: FlowQuery, signal?: AbortSignal): Promise<FlowList>;
@@ -143,6 +147,8 @@ export interface Api {
   config(signal?: AbortSignal): Promise<EffectiveConfig>;
   validateConfig(request: ConfigValidationRequest, signal?: AbortSignal): Promise<ConfigValidationResult>;
   replaceConfigSource(sourceId: string, content: string, ifMatch: string, signal?: AbortSignal): Promise<OperationAccepted>;
+  /** Replaces one top-level section of a source, also where a listener secret keeps the source itself read-only. */
+  replaceConfigSection(sourceId: string, section: ConfigSection, content: string, ifMatch: string, signal?: AbortSignal): Promise<OperationAccepted>;
   /** A new source file at a path relative to the main source's directory that an include pattern matches. */
   createConfigSource(path: string, content: string, signal?: AbortSignal): Promise<OperationAccepted>;
   patchRuntimeSettings(patch: RuntimeSettingsPatch, signal?: AbortSignal): Promise<RuntimeSettings>;
