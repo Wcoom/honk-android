@@ -11,18 +11,12 @@
 - 修复 Android 热点 LAN 回复的包类型设置（关联 #10）：`dae0_ingress` 对 LAN 重定向恢复 `PACKET_OTHERHOST`（此前误设为 `PACKET_BROADCAST`），宿主发起并经 WAN 注入的回复保持 `PACKET_HOST`；在 OnePlus 13 上以独立探针、临时 kprobe 以及真实 SoftAP 热点客户端（DNS/TCP/HTTP）验证修复前基线与候选均通，候选热点接管无回归。该结论仅覆盖 OnePlus 13；Pixel 7 `bcmdhd4389` 的 #10 报告仍需目标设备实测，暂不能据此关闭 Issue。
 - 发布前审计修复：实例锁以 `O_NOFOLLOW|O_CLOEXEC` 和 0600 创建/打开并校验属主与文件类型；核心更新状态、能力与执行接口统一要求 `config_write && admin_authorized`；`admin_authorized()` 收紧为仅 credentialed，匿名回环不再授予 `config_write` 或 `--store db` 提升，并拒绝对配置内容、配置源/导出、节点、预览、分享链接与 provider 的匿名读取；默认配置模板与 skill 改为禁用的 `native_api` 占位 + 高熵静态 secret 指引，提醒现有 `honk.db` 活动 revision 需重新导入或重建；DNS `dial_mode: domain` 核验移除无约束的 `asis` 全缓存扫描与 `bootstrap` 回退，恢复 fail-closed（缺原始目的地址时 `Unavailable`）；compat-5x 事件环消费者仅在槽位 `seq` 匹配时推进游标（防止写者抢占/乱序造成永久丢事件），统计并告警溢出跳过，空闲/错误轮询从 50ms 退避至 250ms；核心更新卡片在刷新中止后仍复位 `applying`；Lite 版注入根包版本消除 `vundefined`；存在本地 `webui/` 时忽略 `FETCH_DOONA=1` 以免替换为缺少 Android 核心更新入口的旧上游前端；eBPF 收据输入纳入 `crates/honk-ebpf/build.rs`；Clash 1 Hz 流量采样改用无分配累计（溢出时回退原快照）；`.gitattributes` 约束 `toolchain/rustc-remap-wrapper` 使用 LF。`crates/honk-ebpf/` 与 `crates/honk-core/src/ebpf/` 内修改依上游 `CONTRIBUTING.md` §2/§6 仍需人类维护者或 §11 领域专家复审。
 
-### 验证说明
+### 验证与升级说明
 
-- 核心单元测试 3,402 项通过；标准版与 Lite 版隔离冒烟（内嵌前端、配置校验、413 体积限制、正式代理 PID 不变）通过；OnePlus 13 真实热点 A/B 验证（基线/候选 DNS、TCP、HTTP、手机自测与官方代理恢复）通过；Pixel 7 的 #10 仍需目标设备复测，因此未关闭 Issue。
-- 按用户决定，本次跳过耗时较长的性能/功耗对照（normal / peak）并将其移出本次发布门禁；此前受设备屏幕熄灭或温控状态影响的长窗均保留为 `HOLD` 记录，未作为「通过」依据。
+- `honk-core` 单元测试：3,402 通过 / 0 失败 / 256 忽略（需本机 `geosite.dat` 资产的 4 项路由用例在提供资产后通过）；native-api 配置/安全测试与 OnePlus 13 隔离回环 smoke（标准版与 Lite 版）通过。
+- OnePlus 13（PJZ110，Android 17）真实 SoftAP 热点 A/B：基线与最终候选均绑定 `wlan2`，电脑 Wi-Fi 客户端 DNS/TCP/HTTP 及手机自测通过，候选无回归；官方 BoxProxy 已恢复且原配置校验一致。Pixel 7 的 `#10` 仍需目标设备复测，因此未关闭该 Issue。
+- 按用户决定，本次跳过耗时较长的性能/功耗对照（normal / peak）并将其移出本次发布门禁；此前长窗受设备屏幕熄灭或温控状态影响均保留为 `HOLD` 记录，不作为通过依据。`crates/honk-ebpf/` 与 `crates/honk-core/src/ebpf/` 的数据面修改仍需人类维护者/领域专家复审。
 - **升级前请备份**：`allow_anonymous_loopback: true` 与 `config_write: true` 同时启用现在会在校验阶段被拒绝；若现有配置使用该组合，请先备份并在 `native_api` 中生成高熵静态 `secret` 后重新导入活动配置（或按 troubleshooting 指引重建 `honk.db`）。
-
-### 本版验证
-
-- `honk-core` 单元测试：3402 通过 / 0 失败 / 256 忽略（需本机 `geosite.dat` 资产的路由用例已通过）；native-api 配置/安全测试与 OnePlus 13 隔离回环 smoke（标准版与 Lite 版）通过。
-- OnePlus 13（PJZ110，Android 17）真实 SoftAP 热点 A/B：基线与最终候选均绑定 `wlan2`，电脑 Wi-Fi 客户端 DNS/TCP/HTTP 及手机自测通过，候选无回归；官方 BoxProxy 已恢复且原配置校验一致。Pixel 7 的 `#10` 仍需目标设备复测，本版不关闭该 Issue。
-- 长窗功耗/并发对照未完成：按 2026-12-24 决定停止性能长测；此前首轮与固定亮屏窗口均因显示状态变化或温控标记触发预注册 HOLD，本地留档而不作为通过依据。`crates/honk-ebpf/` 与 `crates/honk-core/src/ebpf/` 的数据面改动仍缺人类领域专家复审。
-
 
 ## v1.0.18 (2026-12-21)
 
