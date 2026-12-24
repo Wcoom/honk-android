@@ -1,0 +1,10 @@
+#!/bin/sh
+# Preserve Cargo's pinned BPF flags while remapping paths in BTF/DWARF output.
+set -eu
+rustc=${1:?expected rustc path}
+shift
+home=${HOME:?HOME must be set for path remapping}
+source_root=${HONK_EBPF_SOURCE_ROOT:?HONK_EBPF_SOURCE_ROOT must be set for path remapping}
+exec "$rustc" "$@" \
+    "--remap-path-prefix=${source_root}=/src" \
+    "--remap-path-prefix=${home}=/build"

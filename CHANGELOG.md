@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.0.19 (2026-12-24)
+
+### 同步上游并修复发布前审计问题
+
+- 同步 [daeuniverse/honk `9bbd3fce..b088f031`](https://github.com/daeuniverse/honk/compare/9bbd3fce...b088f031) 的 9 个提交。Hysteria2 在认证时按服务端 `Hysteria-CC-RX` 协商上传速率，遵守 `auto` 和服务端上限；Brutal 对丢包的额外补偿最多 25%，ACK 延迟导致 QUIC 发送预算用尽时暂停发送，不再直接断开连接。路由表达式括号诊断定位到对应行，并同步配置示例和迁移说明。
+- 新增可选固定点 BBRv3（TUN、XDP、WireGuard；默认仍为 CUBIC）。Native API `POST /api/v1/config/validate` 的 JSON 请求体上限由 64 KiB 提高到 1 MiB（其他路由上限不变）；支持通过 `DELETE /api/v1/groups/{group_id}` 删除未被引用的分组；修复 Android CI 的 BoringSSL 配置。
+- 同步 [Zakkaus/doona `6e4aef1..589b12ede`](https://github.com/Zakkaus/doona/compare/6e4aef1...589b12ede) 的 89 个提交，版本 `0.1.0-rc.9`。标准版与 Lite 版保留 Android 核心更新入口；面板接入 DNS 统计和上游列表、节点链接预览、WireGuard 节点管理、配置修订命名与条件切换和界面修复。
+- 标准版核心更新卡片改用上游 `rp-snippet` 样式，移除 Effect 内同步状态调用并修正模拟变量声明，使标准版和 Lite 版完整检查通过。
+- 修复 Android 热点 LAN 回复的包类型设置（关联 #10）：`dae0_ingress` 对 LAN 重定向恢复 `PACKET_OTHERHOST`（此前误设为 `PACKET_BROADCAST`），宿主发起并经 WAN 注入的回复保持 `PACKET_HOST`；在 OnePlus 13 上以独立探针、临时 kprobe 以及真实 SoftAP 热点客户端（DNS/TCP/HTTP）验证修复前基线与候选均通，候选热点接管无回归。该结论仅覆盖 OnePlus 13；Pixel 7 `bcmdhd4389` 的 #10 报告仍需目标设备实测，暂不能据此关闭 Issue。
+- 发布前审计修复：实例锁以 `O_NOFOLLOW|O_CLOEXEC` 和 0600 创建/打开并校验属主与文件类型；核心更新状态、能力与执行接口统一要求 `config_write && admin_authorized`；`admin_authorized()` 收紧为仅 credentialed，匿名回环不再授予 `config_write` 或 `--store db` 提升，并拒绝对配置内容、配置源/导出、节点、预览、分享链接与 provider 的匿名读取；默认配置模板与 skill 改为禁用的 `native_api` 占位 + 高熵静态 secret 指引，提醒现有 `honk.db` 活动 revision 需重新导入或重建；DNS `dial_mode: domain` 核验移除无约束的 `asis` 全缓存扫描与 `bootstrap` 回退，恢复 fail-closed（缺原始目的地址时 `Unavailable`）；compat-5x 事件环消费者仅在槽位 `seq` 匹配时推进游标（防止写者抢占/乱序造成永久丢事件），统计并告警溢出跳过，空闲/错误轮询从 50ms 退避至 250ms；核心更新卡片在刷新中止后仍复位 `applying`；Lite 版注入根包版本消除 `vundefined`；存在本地 `webui/` 时忽略 `FETCH_DOONA=1` 以免替换为缺少 Android 核心更新入口的旧上游前端；eBPF 收据输入纳入 `crates/honk-ebpf/build.rs`；Clash 1 Hz 流量采样改用无分配累计（溢出时回退原快照）；`.gitattributes` 约束 `toolchain/rustc-remap-wrapper` 使用 LF。`crates/honk-ebpf/` 与 `crates/honk-core/src/ebpf/` 内修改依上游 `CONTRIBUTING.md` §2/§6 仍需人类维护者或 §11 领域专家复审。
+
+### 验证说明
+
+- 核心单元测试 3,402 项通过；标准版与 Lite 版隔离冒烟（内嵌前端、配置校验、413 体积限制、正式代理 PID 不变）通过；OnePlus 13 真实热点 A/B 验证（基线/候选 DNS、TCP、HTTP、手机自测与官方代理恢复）通过；Pixel 7 的 #10 仍需目标设备复测，因此未关闭 Issue。
+- 按用户决定，本次跳过耗时较长的性能/功耗对照（normal / peak）并将其移出本次发布门禁；此前受设备屏幕熄灭或温控状态影响的长窗均保留为 `HOLD` 记录，未作为「通过」依据。
+- **升级前请备份**：`allow_anonymous_loopback: true` 与 `config_write: true` 同时启用现在会在校验阶段被拒绝；若现有配置使用该组合，请先备份并在 `native_api` 中生成高熵静态 `secret` 后重新导入活动配置（或按 troubleshooting 指引重建 `honk.db`）。
+
+### 本版验证
+
+- `honk-core` 单元测试：3402 通过 / 0 失败 / 256 忽略（需本机 `geosite.dat` 资产的路由用例已通过）；native-api 配置/安全测试与 OnePlus 13 隔离回环 smoke（标准版与 Lite 版）通过。
+- OnePlus 13（PJZ110，Android 17）真实 SoftAP 热点 A/B：基线与最终候选均绑定 `wlan2`，电脑 Wi-Fi 客户端 DNS/TCP/HTTP 及手机自测通过，候选无回归；官方 BoxProxy 已恢复且原配置校验一致。Pixel 7 的 `#10` 仍需目标设备复测，本版不关闭该 Issue。
+- 长窗功耗/并发对照未完成：按 2026-12-24 决定停止性能长测；此前首轮与固定亮屏窗口均因显示状态变化或温控标记触发预注册 HOLD，本地留档而不作为通过依据。`crates/honk-ebpf/` 与 `crates/honk-core/src/ebpf/` 的数据面改动仍缺人类领域专家复审。
+
+
 ## v1.0.18 (2026-12-21)
 
 ### 同步 honk 主线，保留 Android 与官方 BoxProxy 适配
@@ -120,7 +144,7 @@
   - **保留高通 QoS 标记与下游 TCX 钩子**：`do_tproxy_wan_egress_tcp` 与 `fast_path_decision` 对 `OUTBOUND_DIRECT && mark == 0 && (!dns || must)` 移除 `ctx.set_mark(0)` 并改返 `TC_ACT_UNSPEC`，不再抹除 `qcom_qos_filter_POSTROUTING` 标记或短路下游 TC 链；
   - **消除 `direct(must)` UDP 120s–180s 丢包窗口**：在 `ConnLifecycle` 暴露 `is_offload`，并在 `egress.rs` 与 `reverse_udp_available()` 中对无代理状态的已过期 `ROUTING_META_FLAG_OFFLOAD` UDP 条目直接放行（代理/切换中流仍维持 fail-closed），消除空闲 120s 后长达 60s 的丢包卡顿。
 - **直连 SNI 核验、DNS 重传与 DoH / Bootstrap 韧性加固（`crates/honk-core`、`crates/honk-outbound`）**：
-  - **彻底消除 `asis` 域名的 `0ms SERVFAIL` 核验风暴**：新增 `DnsCacheService::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()` 供 `dial_mode: domain` 的 `verify_domain_reality()`（TCP 与 UDP/QUIC）使用，命中 `asis` 规则时优先复用新鲜正缓存并回退至 `bootstrap_resolver` / `fallback_resolver`（保持 `resolve_for_source()` 严格语义不变，实机实测 `0ms SERVFAIL` 占比从 `55.1%` 降至 **`0%`**）；
+  - 早期曾通过 `lookup_asis_ips` 跨源扫描 `asis` 正缓存并回退 `bootstrap` 缓解 `0ms SERVFAIL` 核验风暴；该路径绕过路由策略与来源约束且违反 fail-closed 契约，已在后续安全修复中移除（仅保留严格 `verification_answers`，缺失原始目的地址时返回 `Unavailable`）；
   - **`query_asis_udp()` 阶梯重传**：新增 `400ms` / `1200ms` 自动重传（受 `query_timeout` 约束），消除运营商 DNS 单包丢包导致的 2000ms 硬卡顿；
   - **DoH HTTP/2 PING 心跳保活**：为 `DohClient::spawn_h2()` 启用 `25s` 间隔 / `5s` 超时 PING 保活，主动淘汰蜂窝 CGNAT 静默半开连接；
   - **Bootstrap `fallback_resolver` 预算防饥饿**：`resolve_records_with_admission()` 在有界 deadline（`>600ms`）下为 `fallback_resolver` 预留约 `40%` 时间预算，修复 2s–3s 超时下备选解析器 100% 饥饿的问题。

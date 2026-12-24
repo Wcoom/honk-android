@@ -177,7 +177,7 @@ impl CoreUpdateService {
     }
 
     fn status_json(&self, state: &NativeState) -> Value {
-        let admin = state.settings.admin_authorized();
+        let admin = super::AdmissionProfile::Daemon.can_write(&state.settings);
         let (exe_path, can_apply, cannot_apply_reason) = self.inspect_target(admin);
         let applying = self.applying.load(Ordering::Acquire);
         let cache = self.cache.lock();
@@ -275,11 +275,12 @@ pub(super) async fn apply(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(request.uri(), &[], id)?;
-    if !state.settings.admin_authorized() {
+    let admin = super::AdmissionProfile::Daemon.can_write(&state.settings);
+    if !admin {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             ErrorCode::PermissionDenied,
-            "Core updates require administrative authorization",
+            "Core updates require administrative write authorization",
             None,
         ));
     }
@@ -298,7 +299,7 @@ pub(super) async fn apply(
     };
 
     let (exe_path, can_apply, cannot_apply_reason) =
-        state.core_update.inspect_target(state.settings.admin_authorized());
+        state.core_update.inspect_target(admin);
     let Some(exe_path) = exe_path.filter(|_| can_apply) else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,

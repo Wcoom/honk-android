@@ -8,18 +8,18 @@ import {
   outboundTraffic,
   preferredHealth,
   probeKinds,
+  providerUsage,
   pseudoOwner,
   pseudoOwnerId,
+  tcpDataHealth,
   type PseudoOwner
 } from '../../api/selectors';
-import {healthOf, stabilityOf} from '../../api/embedv2';
 import type {TableSort} from '../../ui/ui';
 import type {SearchItem} from '../../ui/SearchSelect';
 import {completeSubscriptionUrl, isSubscriptionUrl, urlHost, type SubscriptionOption, type SubscriptionText} from '../../dae/subscriptions';
 import {formatList, formatNumber, type Lang, type Translator} from '../../i18n';
 import type {Key} from '../../i18n';
 import type {OutboundNames} from '../../api/selectors';
-import {addU64, pctU64} from '../../api/u64';
 import {compareNames, localMinute, localTime, formatBytes, formatBytesFraction, formatLatency} from '../../i18n/format';
 import {backendCode, backendMessage, knownCode, oneLine} from '../../i18n/backend';
 import {latencyTone} from '../../ui/ui';
@@ -38,9 +38,9 @@ import {
 import {
   addNodesToGroup,
   citingGroups,
-  describeFilters,
   exactTokens,
   groupsNamingTag,
+  includesEveryNode,
   isWritableName,
   namedInExpression,
   noNodes,
@@ -69,7 +69,7 @@ export function protocolText(node: Pick<Node, 'protocol' | 'stream_transport'>, 
 
 // How many of the last probes answered, from the health row the details card reads; undefined for a node without one.
 function nodeStability(node: Node) {
-  const stability = stabilityOf(healthOf(node)?.find(health => health.transport === 'tcp' && health.purpose !== 'dns'));
+  const stability = tcpDataHealth(node)?.stability;
   return stability?.attempts ? stability : undefined;
 }
 export const reportsStability = (nodes: readonly Node[]) => nodes.some(node => nodeStability(node));
@@ -444,9 +444,8 @@ export function providerRowView(item: ProviderRow, seconds: number | null | unde
   const pseudo = item.kind === 'builtin' || item.kind === 'unattributed';
   // stale also covers a subscription that holds nothing yet: never loaded, and no failure to say why.
   const never = item.kind === 'subscription' && item.status === 'stale' && item.updated_at === null && item.last_error === null;
-  const used = item.traffic ? addU64(item.traffic.upload_bytes, item.traffic.download_bytes) : null;
-  // The share of the allowance used, for a meter; none without a reported, non-zero allowance.
-  const share = used !== null && item.traffic?.total_bytes && item.traffic.total_bytes !== '0' ? pctU64(used, item.traffic.total_bytes) : null;
+  // The share of the allowance used, for a meter.
+  const {used, share} = providerUsage(item.traffic);
   // undefined: no configuration entry to write; null: an entry without an interval, which can still get one.
   const interval = item.kind === 'subscription' ? seconds : undefined;
   const name = item.displayName ?? item.name;
@@ -460,6 +459,8 @@ export function providerRowView(item: ProviderRow, seconds: number | null | unde
     usage: used === null ? '—' : item.traffic?.total_bytes ? formatBytesFraction(used, item.traffic.total_bytes, locale, t) : formatBytes(used, locale),
     updatedAt: pseudo ? null : item.updated_at,
     expires: item.expires_at ? localTime(item.expires_at, locale) : '—',
+    // The date a subscription runs out, which its card tones as it nears.
+    expiresAt: item.kind === 'subscription' ? item.expires_at : null,
     // To the minute, for a card too narrow for the seconds; `expires` is its full form.
     expiresShort: item.expires_at ? localMinute(item.expires_at, locale) : '—',
     quota: share === null ? null : {pct: share, tone: memoryTone(share)},
@@ -527,10 +528,6 @@ export function joinableOwners(
     owner !== 'ambiguous' && owner.origin.writable && isComplete(owner.origin) === true && !isBusy(owner.origin) ? [owner] : []
   );
 }
-export const joinableGroups = (...args: Parameters<typeof joinableOwners>): GroupEntry[] => joinableOwners(...args).map(owner => owner.entry);
-
-// A group without a filter line, or with one that takes every node, holds a new node already; a name filter would narrow it.
-export const holdsEveryNode = (entry: Pick<GroupEntry, 'filters'>) => !entry.filters.some(filter => filter.trim()) || describeFilters(entry.filters).everyNode;
 
 // A custom group lists its nodes by exact name, or holds the empty placeholder; any other filter (subscription, region,
 // keyword, regex, nested group) selects by a rule that a node name does not belong in.
@@ -546,7 +543,7 @@ export function joinNodesToGroups(text: string, groups: string[], names: string[
       .filter(item => item.name === group)
       .at(-1);
     if (!entry) return null;
-    if (holdsEveryNode(entry)) continue;
+    if (includesEveryNode(entry.filters)) continue;
     // The placeholder says the group is empty; it goes once the group names a node.
     if (entry.filters.some(filter => filter.trim() === noNodes))
       out = writeGroupEntry(out, group, {filters: entry.filters.filter(filter => filter.trim() !== noNodes), policy: entry.policy});

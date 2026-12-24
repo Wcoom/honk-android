@@ -2128,6 +2128,7 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
                 "dns_projection",
                 "poll_mode",
                 "busy_poll",
+                "tcp_congestion_control",
             ],
             "tun" => &[
                 "name",
@@ -2139,6 +2140,7 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
                 "queues",
                 "host_facts",
                 "capture",
+                "tcp_congestion_control",
             ],
             _ => &[],
         };

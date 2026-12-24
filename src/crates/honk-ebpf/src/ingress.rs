@@ -2081,7 +2081,7 @@ fn do_tproxy_dae0_ingress(ctx: &TcContext) -> Verdict {
         );
     }
 
-    let pkt_type: u32 = if from_wan != 0 { 0 } else { 1 }; // PACKET_HOST : PACKET_OTHERHOST
+    let pkt_type: u32 = if from_wan != 0 { 0 } else { 3 }; // PACKET_HOST : PACKET_OTHERHOST
     let flags: u64 = if from_wan != 0 { 1 } else { 0 }; // BPF_F_INGRESS
     let _ = ctx.skb.change_type(pkt_type);
     Ok(unsafe { bpf_redirect(entry.ifindex, flags) } as c_long)

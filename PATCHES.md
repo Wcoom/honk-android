@@ -1,6 +1,6 @@
 # honk-android：对上游 honk 的改动清单
 
-基线：`daeuniverse/honk` `main` 分支 [9bbd3fce](https://github.com/daeuniverse/honk/commit/9bbd3fcefb6cfc8864bd629a047c835488519af2)。`patches/honk-android.patch` 以该提交为基准，文件路径相对于 `src/`，不包含被忽略的 `AGENTS.md` 和 Python 字节码。
+基线：`daeuniverse/honk` `main` 分支 [b088f031](https://github.com/daeuniverse/honk/commit/b088f031e839b2e75dae31a93a327c04b8d4a1ae)。`patches/honk-android.patch` 以该提交为基准，文件路径相对于 `src/`，不包含被忽略的 `AGENTS.md` 和 Python 字节码。
 
 ## 1. eBPF 数据面：适配 Android GKI 6.1+ / 6.6+ Verifier（1M 指令上限 + 512B 栈上限）
 
@@ -59,26 +59,27 @@
 ## 6. 原生 Doona 面板全功能解锁、双 API 共存与核心在线更新
 
 - `crates/honk-config/src/experimental.rs`、`crates/honk-core/src/native_api/{config.rs,settings.rs,store/startup.rs}`、`crates/honk-core/src/lib.rs`：
-  - 新增 `NativeApiConfig::admin_authorized()`：允许仅监听本机回环且开启 `allow_anonymous_loopback: true` 的实例直接启用 `config_write: true` 与 `--store db`，在手机内置 WebView 免登录即可使用配置编辑、导入、节点/规则/订阅管理、修订历史与地理数据更新。
+  - 保留 `NativeApiConfig::admin_authorized()` 统一管理写授权判定；自安全审计起仅对 bearer `secret` 或密码登录返回 true，`allow_anonymous_loopback` 仅提供受限只读访问，永不授予 `config_write: true`、`--store db` 提升或管理写权限。
   - 允许守护进程 `--store db` 与本机回环 `clash_api`（`127.0.0.1:9090`）共存，同时驱动官方 BoxProxy 原生「面板」与「WebUI（Doona）」。
   - DB 守护进程的首次导入、再次打开、在线校验、保存、热重载和地理数据更新均用 `--data-dir` 补全默认目录，避免省略路径时误报 403。首次导入先核对原配置与去密副本，显式冲突仍拒绝。嵌入式 TUN 保留上游目录和 Clash API 限制。
   - `native_api/dns/cache.rs` 如实上报 `coverage.persistent`（改为读取 `state.dns.persistence().is_some()` 而非硬编码 `false`），使 Doona 准确显示 DNS 持久化缓存状态。
-  - 官方 BoxProxy 的 `startup-config.dae` 仅在匹配真实用户源文件、显式授权写入且目录兼容时自动提升为 `--store db`。不满足条件则保持原有只读或文件模式。默认按需记录。匿名回环的配置编辑权限不等于凭据认证，不能据此导出含监听密钥的归档或修改要求认证的持久设置。
+  - 官方 BoxProxy 的 `startup-config.dae` 仅在匹配真实用户源文件、显式 credentialed `config_write: true` 且目录兼容时自动提升为 `--store db`。不满足条件则保持原有只读或文件模式。默认按需记录。匿名回环永不授予配置写权限；即使为只读仪表盘保留匿名回环，配置源/导出、节点/预览/分享链接与 provider 等含凭据或敏感内容的端点仍要求认证，且不能据此修改要求认证的持久设置。
 - `crates/honk-core/src/lib.rs`（`ensure_dedicated_cgroup()`）、`crates/honk-core/src/native_api/telemetry.rs`：
   - 当 `honk-core` 运行于 Android 根 cgroup 时，自动开启 `cgroup.subtree_control` `+memory` 并迁入独立叶子 cgroup `/sys/fs/cgroup/honk`（无 cgroup v2 memory 时回退 cgroup v1 memory 挂载点），同时声明 `cgroup.limit_bytes` 使 Doona 完整显示内存板块全部指标。
 - `crates/honk-core/src/native_api/{core_update.rs,types.rs}`、`crates/honk-core/src/{main.rs,native_api.rs}` 与 `webui/`：
-  - 同步 `Zakkaus/doona` 主线至 `6e4aef1`（接入上游原生 `/api/v1/x-honk/runtime/mode` 出站模式切换与新版总览/小组件架构），保留 `GET/POST /api/v1/x-honk/core/update` 核心在线更新与 Doona 标准版/Lite 版核心更新卡片，并通过 [`build.sh`](./build.sh) 自动内嵌构建。
+  - 同步 `Zakkaus/doona` 主线至 `589b12ede`（`0.1.0-rc.9`；接入 DNS 统计/上游列表、节点链接预览、WireGuard 节点管理、配置修订命名与条件切换及界面修复），保留 `GET/POST /api/v1/x-honk/core/update` 核心在线更新与 Doona 标准版/Lite 版核心更新卡片，并通过 [`build.sh`](./build.sh) 自动内嵌构建。
 
 ## 7. 高通蜂窝数据面旁路、直连 DNS/核验可靠性与 Android 切网修复
 
 - `crates/honk-ebpf/src/{routing.rs,egress.rs,ingress.rs,flow.rs,contrack.rs,contrack/udp.rs}`：
+  - 修复 `do_tproxy_dae0_ingress` 的 LAN 重定向包类型（关联 `#10`）：`from_wan == 0` 传 `PACKET_OTHERHOST (3)` 而非 `PACKET_BROADCAST (1)`，`from_wan != 0` 保持 `PACKET_HOST (0)` 与 `BPF_F_INGRESS`。OnePlus 13 上用 `BPF_PROG_TEST_RUN` 与临时 kprobe 观测 `bpf_skb_change_type` 参数，修复前为 `1/0`、修复后为 `3/0`；`BPF_PROG_TEST_RUN` 的 `ctx_out` 不回传 `pkt_type`，因此回归断言放在独立外部探针中，未修改数据面集成测试。真实热点客户端转发已在 OnePlus 13 上完成 A/B 验证：临时停用官方代理后，以隔离 staging 分别运行基线与最终候选并绑定 `wlan2`，电脑 Wi-Fi 客户端 DNS/TCP/HTTP、手机自测均通过且候选无回归；该结论仅覆盖 OnePlus 13，Pixel 7 `bcmdhd4389` 的 #10 报告仍需目标设备复测，暂不能据此关闭 Issue。
   - 新增 `bpf_sock_is_honk_bypass(sk)` 检查源 socket `sk->sk_mark`（不被高通 `qcom_qos_reset_POSTROUTING` 抹除），并在 `do_tproxy_wan_egress` 前置结合 `control_plane_pid` 放行 `honk` 自身出站 TCP/UDP；
   - `do_tproxy_wan_ingress` 新增 `wan_ingress_udp_is_honk_socket()`（`#[inline(never)]`，`BPF_F_CURRENT_NETNS`）防止反向污染 `CONN_STATE_MAP`；
   - `do_tproxy_wan_egress_tcp` 与 `fast_path_decision` 对 `OUTBOUND_DIRECT && mark == 0 && (!dns || must)` 不抹除 mark 且返回 `TC_ACT_UNSPEC`；
   - 在 `ConnLifecycle` 中暴露 `is_native_direct`，对无用户态代理状态的已过期原生直连 UDP 条目重新按现行策略放行，消除 WAN/LAN 120s 空闲过期后长达 60s 的 `TC_ACT_SHOT` 丢包窗口；
   - 修复 `route.rs` `honk_normalize_process_name()` 中 `MaybeUninit::uninit().assume_init()` 未定义行为。
 - `crates/honk-dns/src/cache.rs`、`crates/honk-core/src/dns/{service/name_resolution.rs,resolver.rs,upstream_pool/asis.rs,transport/doh.rs}`、`crates/honk-core/src/control/connection/routing.rs`：
-  - 新增 `DnsCache::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()`，供 `dial_mode: domain` 的 `verify_domain_reality()` 复用新鲜正缓存并回退至 `bootstrap`/`fallback`，消除 `asis` 域名的 `0ms SERVFAIL` 核验风暴；
+  - 移除曾添加的 `DnsCache::lookup_asis_ips()` 与 `DnsResolver::resolve_for_verification()` 放宽路径（`asis` 跨源缓存扫描和 `bootstrap` 回退）：它们绕过路由策略/来源边界且违反 fail-closed 契约。`verification_answers()` 恢复为严格 `lookup_name()` 核验，`dial_mode: domain` 在缺少原始目的地址时返回 `Unavailable`，并新增 `verification_with_asis_fallback_fails_closed_without_bootstrap` 回归测试；
   - `upstream_pool/asis.rs` 新增 `400ms`/`1200ms` 阶梯 UDP 重传；
   - `DohClient::spawn_h2()` 启用 `25s`/`5s` HTTP/2 PING 心跳保活，主动淘汰蜂窝 CGNAT 静默半开连接；
   - `iface_watch.rs` 的 `RTMGRP_NETWORK_MASK` 补齐 `RTMGRP_IPV4_RULE (0x80)` 与 `RTMGRP_IPV6_RULE (0x40000)`，并将 `has_link_message` 扩展为 `has_network_message`（覆盖链路、地址 `20/21`、路由 `24/25` 与策略规则 `32/33` 事件），确保 Android 5G 蜂窝 / Wi-Fi 默认网络切换即时触发 eBPF 接管核验。
@@ -124,3 +125,16 @@
   - 将 `compat-5x` 进程名匹配展开上限限定为 `TASK_COMM_LEN`（16 字节），新增 `plan_tailcall_routing_chunks` / `emit_tailcall_routing_chunks` 将大策略拆分为 `1..=24` 个 `SCHED_CLS` 尾调用分片（默认 `3,500` insns/片，遇 ARM64 `< 6.1` `kcalloc` 引发的 `ENOTSUPP(524)` 自动回退至 `960` insns/片），规避 `order:4` 连续页分配失败；同时修正诊断重试 `log_level=2` 触发 `ENOSPC(28)` 时降级为 `log_level=1`。
 - **修复 `#9` 连接链路与规则归属丢失（`crates/honk-core/src/{connection_tracker,control/connection,control/dns_control,control/udp_endpoint,dns/projection,native_api,observe/flows}.rs`）**：
   - 在 `ConnectionOwner` 准入阶段冻结 `NativeAttribution`（`chain`、`chain_source`、`rule_id`、`rule_expression`、`rule_source`），并为内核路由连接增加无锁 `cached_domain_bitmap` 补算，同步覆盖 Native API `/api/v1/connections` 与 Clash API `/connections`。
+
+## 11. 发布前审计修复
+
+- `crates/honk-core/src/native_api/{security.rs,native_api_test/security.rs}`：匿名回环（`allow_anonymous_loopback`）新增敏感端点拒绝（配置/配置源/导出、节点/预览/分享链接、provider），禁止仅关 `config_write` 仍泄漏节点凭据、分享链接与订阅 URL。
+- `crates/honk-config/src/experimental.rs`、`config/config.example.dae`、`skill/honk-android/`：`admin_authorized()` 收紧为仅 credentialed，拒绝 `allow_anonymous_loopback + config_write`；模板改为默认禁用并指导生成高熵静态 `secret` 后启用，现有 `honk.db` 活动 revision 需重新导入或在备份后重建。
+- `crates/honk-core/src/ebpf/real/events.rs`：compat-5x 事件环消费者仅在槽位 `seq` 命中时推进游标（写者抢占/乱序时重试而非永久丢事件），溢出跳过计数告警，空闲/查询失败自适应退避 50ms→250ms；新增 6 项确定性环状态机测试。该文件属上游 `CONTRIBUTING.md` §2 数据面路径，需人类维护者/领域专家复审。
+- `crates/honk-core/src/native_api/{core_update.rs,core_update/tests.rs,types.rs}`：核心更新能力、状态与 `POST /api/v1/x-honk/core/update` 统一改用 `AdmissionProfile::Daemon.can_write(&state.settings)`（要求 `config_write && admin_authorized`），避免仅 `allow_anonymous_loopback` 的只读配置触发守护进程二进制替换；既有测试夹具显式启用 `config_write`，无授权路径仍返回 403。
+- `crates/honk-core/src/lib.rs`：`acquire_instance_lock` 以 `O_NOFOLLOW|O_CLOEXEC` 和 0600 创建/打开实例锁，并校验是当前有效用户属主的常规文件，阻止符号链接覆盖与跨用户文件接管。
+- `crates/honk-core/src/clash_api.rs`：Clash 1 Hz 流量采样改用无分配 `StatsManager::traffic_totals()`（溢出时回退原 `snapshot()` 累加），避免每秒复制全部分组/节点统计。
+- `webui/src/features/settings/CoreUpdateCard.tsx`、`webui/apps/lite/vite.config.ts`：核心更新卡片在刷新中止后仍复位 `applying`；Lite 版通过 Vite `define` 注入根 `package.json` 版本，避免界面显示 `vundefined`。
+- `build.sh`：仅当本地不存在 `webui/package.json` 且显式 `FETCH_DOONA=1` 时获取上游前端，存在本地 Doona 时始终本地构建以保留 Android 核心更新入口。
+- `ci/ebpf-objects.sh`：eBPF 收据输入清单加入 `crates/honk-ebpf/build.rs`，避免其变更后继续复用陈旧对象。
+- `toolchain/rustc-remap-wrapper`、`.gitattributes`：新增 eBPF 路径重映射包装器并约束 LF；该包装器已随发布提交纳入版本库。

@@ -27,6 +27,7 @@ use super::types::{Admitted, ApiError, ErrorCode, RequestId, WriteRefusal};
 pub(super) const MAX_TARGET_BYTES: usize = 4096;
 pub(super) const MAX_HEADER_BYTES: usize = 16384;
 pub(super) const MAX_BODY_BYTES: usize = 65536;
+pub(super) const MAX_VALIDATION_BODY_BYTES: usize = 1048576;
 const ALLOW_HEADERS: &str =
     "Authorization, Last-Event-ID, Content-Type, If-Match, Idempotency-Key, Accept";
 
@@ -250,6 +251,23 @@ fn query_credential(request: &Request) -> Option<bool> {
     )
 }
 
+/// Credential-bearing configuration, node, provider, share-link and export reads
+/// stay authenticated even when the loopback listener has `allow_anonymous_loopback`.
+fn anonymous_loopback_denied(path: &str) -> bool {
+    const DENIED: &[&str] = &[
+        "/api/v1/config",
+        "/api/v1/x-honk/config",
+        "/api/v1/nodes",
+        "/api/v1/x-honk/nodes",
+        "/api/v1/providers",
+        "/api/v1/x-honk/providers",
+    ];
+    DENIED
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
+        || path.ends_with("/share-link")
+}
+
 /// An Authorization header, a token query parameter or a query too malformed to rule one out.
 fn carries_credential(request: &Request) -> bool {
     request
@@ -268,13 +286,22 @@ fn public_route(method: &Method, path: &str) -> bool {
     }
 }
 
+fn body_limit(request: &Request) -> usize {
+    if request.method() == Method::POST && request.uri().path() == "/api/v1/config/validate" {
+        MAX_VALIDATION_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
 async fn bounded_body(
     request: Request,
     header_bytes: usize,
     request_id: &str,
 ) -> Result<Request, ApiError> {
+    let limit = body_limit(&request);
     let (parts, body) = request.into_parts();
-    let bytes = read_body(body, header_bytes, request_id).await?;
+    let bytes = read_body(body, header_bytes, limit, request_id).await?;
     if matches!(parts.method, Method::GET | Method::HEAD) && !bytes.is_empty() {
         return Err(invalid_request(
             request_id,
@@ -313,6 +340,8 @@ pub(super) async fn boundary(
     let public = public_route(&method, path);
     let is_api = path == "/api" || path.starts_with("/api/");
     let is_ui = state.ui.is_some() && (matches!(path, "/" | "/ui") || path.starts_with("/ui/"));
+    let anonymous_loopback_sensitive =
+        state.security.anonymous_loopback && anonymous_loopback_denied(path);
     let route = request.extensions().get::<MatchedPath>().cloned();
     let template = route.as_ref().map_or("unmatched", MatchedPath::as_str);
     request
@@ -340,6 +369,9 @@ pub(super) async fn boundary(
                 &request_id,
             ) {
                 Ok(session) => {
+                    if anonymous_loopback_sensitive && !carries_credential(&request) {
+                        return Err(unauthorized(&request_id));
+                    }
                     lease = session;
                     request.extensions_mut().insert(Admitted);
                 }
@@ -522,7 +554,7 @@ fn check_bounds(request: &Request, request_id: &str) -> Result<usize, ApiError> 
         }
         if length
             .parse::<u64>()
-            .map_or(true, |length| length > MAX_BODY_BYTES as u64)
+            .map_or(true, |length| length > body_limit(request) as u64)
         {
             return Err(too_large(request_id).with_details(super::body::too_large()));
         }
@@ -539,6 +571,7 @@ fn check_bounds(request: &Request, request_id: &str) -> Result<usize, ApiError> 
 async fn read_body(
     mut body: Body,
     mut headers_size: usize,
+    limit: usize,
     request_id: &str,
 ) -> Result<BytesMut, ApiError> {
     let mut bytes = BytesMut::new();
@@ -547,7 +580,7 @@ async fn read_body(
             .map_err(|_| invalid_request(request_id, json!({"field":"body","kind":"malformed"})))?;
         match frame.into_data() {
             Ok(data) => {
-                if data.len() > MAX_BODY_BYTES - bytes.len() {
+                if data.len() > limit - bytes.len() {
                     return Err(too_large(request_id).with_details(super::body::too_large()));
                 }
                 bytes.extend_from_slice(&data);

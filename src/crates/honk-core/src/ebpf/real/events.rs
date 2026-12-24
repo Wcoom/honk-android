@@ -148,6 +148,69 @@ pub async fn consume_dae_events(
     }
 }
 
+/// Idle polling bounds for the compat event ring. Active writers are drained at the
+/// base cadence; idle or failing lookups back off to the cap to avoid 20 wakeups/s.
+const COMPAT_EVENT_POLL_BASE: std::time::Duration = std::time::Duration::from_millis(50);
+const COMPAT_EVENT_POLL_CAP: std::time::Duration = std::time::Duration::from_millis(250);
+const COMPAT_EVENT_STALL_WARN: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn next_compat_poll_delay(current: std::time::Duration) -> std::time::Duration {
+    current.saturating_mul(2).min(COMPAT_EVENT_POLL_CAP)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CompatDrainResult {
+    events: u32,
+    skipped: u64,
+    pending: bool,
+}
+
+/// Advance the consumer cursor only across slots that are visibly published for
+/// their sequence. An in-flight writer (head advanced, slot not yet written) or a
+/// transient slot lookup failure leaves `read_seq` unchanged so the event is retried
+/// on the next tick instead of being skipped permanently.
+fn drain_compat_ring(
+    read_seq: &mut u32,
+    write_seq: u32,
+    mut read_slot: impl FnMut(u32) -> Option<(u32, DaeEvent)>,
+    mut on_event: impl FnMut(&DaeEvent),
+) -> CompatDrainResult {
+    let mut result = CompatDrainResult::default();
+    if write_seq == *read_seq {
+        return result;
+    }
+    let pending = write_seq.wrapping_sub(*read_seq);
+    if pending > COMPAT_EVENT_RING_SIZE {
+        let skipped = pending - COMPAT_EVENT_RING_SIZE;
+        *read_seq = write_seq.wrapping_sub(COMPAT_EVENT_RING_SIZE);
+        result.skipped = u64::from(skipped);
+    }
+    let mut attempts = 0u32;
+    while *read_seq != write_seq && attempts <= COMPAT_EVENT_RING_SIZE {
+        attempts += 1;
+        let mut next_seq = read_seq.wrapping_add(1);
+        if next_seq == 0 {
+            next_seq = 1;
+        }
+        let idx = next_seq & COMPAT_EVENT_RING_MASK;
+        match read_slot(idx) {
+            Some((seq, event)) if seq == next_seq => {
+                on_event(&event);
+                *read_seq = next_seq;
+                result.events += 1;
+            }
+            Some(_) | None => {
+                result.pending = true;
+                break;
+            }
+        }
+    }
+    if *read_seq != write_seq {
+        result.pending = true;
+    }
+    result
+}
+
 /// Poll the spin-locked compat event ring (`EVENT_COMPAT_HEAD` + `EVENT_COMPAT_SLOTS`)
 /// on Linux 5.4 / 5.10 kernels that lack `BPF_MAP_TYPE_RINGBUF`.
 pub async fn consume_compat_dae_events(
@@ -160,44 +223,64 @@ pub async fn consume_compat_dae_events(
     let mut window = std::time::Instant::now();
     let mut emitted: u32 = 0;
     let mut suppressed: u64 = 0;
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(50));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut delay = COMPAT_EVENT_POLL_BASE;
+    let mut stalled_since: Option<std::time::Instant> = None;
     loop {
-        ticker.tick().await;
+        tokio::time::sleep(delay).await;
         let write_seq = match head.get(&0, lock_flag) {
             Ok(h) => h.write_seq,
             Err(error) => {
                 debug!("Compat DaeEvent head lookup failed: {}", error);
+                delay = next_compat_poll_delay(delay);
                 continue;
             }
         };
         if write_seq == read_seq {
+            stalled_since = None;
+            delay = next_compat_poll_delay(delay);
             continue;
         }
-        let pending = write_seq.wrapping_sub(read_seq);
-        if pending > COMPAT_EVENT_RING_SIZE {
-            read_seq = write_seq.wrapping_sub(COMPAT_EVENT_RING_SIZE);
-        }
-        let mut drained = 0u32;
-        while read_seq != write_seq && drained < COMPAT_EVENT_RING_SIZE {
-            let mut next_seq = read_seq.wrapping_add(1);
-            if next_seq == 0 {
-                next_seq = 1;
-            }
-            let idx = next_seq & COMPAT_EVENT_RING_MASK;
-            if let Ok(slot) = slots.get(&idx, lock_flag)
-                && slot.seq == next_seq
-            {
+        let result = drain_compat_ring(
+            &mut read_seq,
+            write_seq,
+            |idx| {
+                slots
+                    .get(&idx, lock_flag)
+                    .ok()
+                    .map(|slot| (slot.seq, slot.event))
+            },
+            |event| {
                 handle_dae_event(
-                    &slot.event,
+                    event,
                     &expiry_hints,
                     &mut window,
                     &mut emitted,
                     &mut suppressed,
+                )
+            },
+        );
+        if result.skipped > 0 {
+            warn!(
+                "Compat DaeEvent ring overflow: skipped {} unpublished events",
+                result.skipped
+            );
+        }
+        if result.events > 0 {
+            stalled_since = None;
+            delay = COMPAT_EVENT_POLL_BASE;
+        } else if result.pending {
+            delay = COMPAT_EVENT_POLL_BASE;
+            let since = stalled_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= COMPAT_EVENT_STALL_WARN {
+                warn!(
+                    read_seq,
+                    write_seq,
+                    "Compat DaeEvent ring stalled waiting for slot publication"
                 );
+                *since = std::time::Instant::now();
             }
-            read_seq = next_seq;
-            drained += 1;
+        } else {
+            delay = next_compat_poll_delay(delay);
         }
     }
 }
@@ -256,5 +339,156 @@ mod tests {
             rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+
+    fn event_for(seq: u32) -> DaeEvent {
+        let mut event: DaeEvent = unsafe { core::mem::zeroed() };
+        event.pid = seq;
+        event
+    }
+
+    #[test]
+    fn preempted_writer_slot_is_retried_not_skipped() {
+        let mut read_seq = 0;
+        let mut slots: [Option<(u32, DaeEvent)>; 256] = [None; 256];
+        let mut seen = Vec::new();
+        let pending = drain_compat_ring(&mut read_seq, 1, |idx| slots[idx as usize], |ev| {
+            seen.push(ev.pid)
+        });
+        assert_eq!(
+            pending,
+            CompatDrainResult {
+                events: 0,
+                skipped: 0,
+                pending: true,
+            }
+        );
+        assert_eq!(read_seq, 0);
+        assert!(seen.is_empty());
+
+        slots[1] = Some((1, event_for(1)));
+        let drained = drain_compat_ring(&mut read_seq, 1, |idx| slots[idx as usize], |ev| {
+            seen.push(ev.pid)
+        });
+        assert_eq!(
+            drained,
+            CompatDrainResult {
+                events: 1,
+                skipped: 0,
+                pending: false,
+            }
+        );
+        assert_eq!(read_seq, 1);
+        assert_eq!(seen, [1]);
+    }
+
+    #[test]
+    fn out_of_order_slots_and_lookup_failures_hold_the_cursor() {
+        let mut read_seq = 0;
+        let mut slots: [Option<(u32, DaeEvent)>; 256] = [None; 256];
+        slots[2] = Some((2, event_for(2)));
+        let mut seen = Vec::new();
+        let first = drain_compat_ring(&mut read_seq, 2, |idx| slots[idx as usize], |ev| {
+            seen.push(ev.pid)
+        });
+        assert_eq!(first.events, 0);
+        assert!(first.pending);
+        assert_eq!(read_seq, 0);
+
+        // A transient lookup error for the next slot also leaves the cursor in place.
+        slots[1] = Some((1, event_for(1)));
+        let error = drain_compat_ring(&mut read_seq, 2, |_| None, |ev| seen.push(ev.pid));
+        assert_eq!(error.events, 0);
+        assert!(error.pending);
+        assert_eq!(read_seq, 0);
+
+        let drained = drain_compat_ring(&mut read_seq, 2, |idx| slots[idx as usize], |ev| {
+            seen.push(ev.pid)
+        });
+        assert_eq!(drained.events, 2);
+        assert!(!drained.pending);
+        assert_eq!(read_seq, 2);
+        assert_eq!(seen, [1, 2]);
+    }
+
+    #[test]
+    fn overflow_counts_skipped_events_and_drains_the_ring_window() {
+        let mut read_seq = 0;
+        let mut slots: [Option<(u32, DaeEvent)>; 256] = [None; 256];
+        for seq in 45..=300u32 {
+            slots[(seq & COMPAT_EVENT_RING_MASK) as usize] = Some((seq, event_for(seq)));
+        }
+        let mut seen = Vec::new();
+        let drained = drain_compat_ring(&mut read_seq, 300, |idx| slots[idx as usize], |ev| {
+            seen.push(ev.pid)
+        });
+        assert_eq!(
+            drained,
+            CompatDrainResult {
+                events: 256,
+                skipped: 44,
+                pending: false,
+            }
+        );
+        assert_eq!(read_seq, 300);
+        assert_eq!(seen.len(), 256);
+        assert_eq!(seen.first(), Some(&45));
+        assert_eq!(seen.last(), Some(&300));
+    }
+
+    #[test]
+    fn sequence_wrap_skips_zero() {
+        let mut read_seq = u32::MAX - 1;
+        let mut slots: [Option<(u32, DaeEvent)>; 256] = [None; 256];
+        slots[(u32::MAX & COMPAT_EVENT_RING_MASK) as usize] = Some((u32::MAX, event_for(9)));
+        slots[1] = Some((1, event_for(10)));
+        let mut seen = Vec::new();
+        let drained = drain_compat_ring(&mut read_seq, 1, |idx| slots[idx as usize], |ev| {
+            seen.push(ev.pid)
+        });
+        assert_eq!(
+            drained,
+            CompatDrainResult {
+                events: 2,
+                skipped: 0,
+                pending: false,
+            }
+        );
+        assert_eq!(read_seq, 1);
+        assert_eq!(seen, [9, 10]);
+    }
+
+    #[test]
+    fn polling_backoff_doubles_to_cap_and_resets() {
+        let mut delay = COMPAT_EVENT_POLL_BASE;
+        for expected in [100, 200, 250, 250].map(std::time::Duration::from_millis) {
+            delay = next_compat_poll_delay(delay);
+            assert_eq!(delay, expected);
+        }
+        delay = COMPAT_EVENT_POLL_BASE;
+        assert_eq!(delay, std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn repeated_batches_deliver_every_event_once() {
+        let mut read_seq = 0;
+        let mut seen = Vec::new();
+        for batch in 0..64u32 {
+            let start = batch * 16 + 1;
+            let mut slots: [Option<(u32, DaeEvent)>; 256] = [None; 256];
+            for seq in start..start + 16 {
+                slots[(seq & COMPAT_EVENT_RING_MASK) as usize] = Some((seq, event_for(seq)));
+            }
+            let drained = drain_compat_ring(
+                &mut read_seq,
+                start + 15,
+                |idx| slots[idx as usize],
+                |ev| seen.push(ev.pid),
+            );
+            assert_eq!(drained.events, 16, "batch {batch}");
+            assert!(!drained.pending);
+            assert_eq!(drained.skipped, 0);
+        }
+        assert_eq!(seen, (1..=1024).collect::<Vec<_>>());
     }
 }

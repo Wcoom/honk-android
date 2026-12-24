@@ -30,6 +30,48 @@ async fn metadata_defaults_and_anonymous_never_grant_source_authority() {
             crate::configuration::MAX_SOURCE_BYTES
         );
         assert_eq!(capabilities["resources"]["groups"]["config_patch"], false);
+        if matches!(access, Access::Anonymous) {
+            // The anonymous loopback listener keeps discovery and runtime monitoring,
+            // but credential-bearing configuration and provider reads require a token.
+            for path in [
+                "/api/v1/geodata",
+                "/api/v1/connections",
+                "/api/v1/rules",
+                "/api/v1/flows",
+            ] {
+                fixture.get(path).await;
+            }
+            for path in [
+                "/api/v1/providers",
+                "/api/v1/providers/inline",
+                "/api/v1/config",
+                "/api/v1/x-honk/config/export",
+            ] {
+                error(
+                    fixture.request(Method::GET, path).send().await.unwrap(),
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_required",
+                )
+                .await;
+            }
+            let before = disk(fixture.directory.path());
+            error(
+                fixture
+                    .request(Method::PUT, "/api/v1/config/sources/unknown")
+                    .header("if-match", "\"unknown\"")
+                    .json(&json!({"content":"# denied\n"}))
+                    .send()
+                    .await
+                    .unwrap(),
+                StatusCode::UNAUTHORIZED,
+                "authentication_required",
+            )
+            .await;
+            assert_eq!(disk(fixture.directory.path()), before);
+            assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+            fixture.shutdown().await;
+            continue;
+        }
         for resource in [
             "providers",
             "geodata",

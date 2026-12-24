@@ -4,18 +4,37 @@ import {astryxStylex} from '@astryxdesign/build/vite';
 import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 import {cataloguePart} from '../../tools/catalogue-parts.mjs';
 import {bundledPackagesPlugin} from '../../tools/bundled-packages.mjs';
 
 const editorRequire = createRequire(createRequire(import.meta.url).resolve('@codemirror/language'));
+const packageVersion = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version as string;
 
 export default defineConfig({
   base: './',
+  define: {
+    'import.meta.env.VITE_DOONA_VERSION': JSON.stringify(packageVersion)
+  },
   build: {manifest: true},
   plugins: [
     bundledPackagesPlugin(['vite', 'rolldown']),
     ...astryxStylex(),
     react(),
+    {
+      // The content policy allows the one inline script, which stamps the stored theme and language, by its hash. The
+      // development server adds inline scripts of its own, so there it allows them all.
+      name: 'boot-script-hash',
+      transformIndexHtml: {
+        order: 'post',
+        handler(html, {server}) {
+          const digest = createHash('sha256')
+            .update(/<script>([\s\S]*?)<\/script>/.exec(html)![1])
+            .digest('base64');
+          return html.replace("default-src 'self';", `default-src 'self'; script-src 'self' ${server ? "'unsafe-inline'" : `'sha256-${digest}'`};`);
+        }
+      }
+    },
     {
       name: 'lite-boundary',
       enforce: 'pre',

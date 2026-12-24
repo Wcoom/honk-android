@@ -408,14 +408,15 @@ async fn archive_restores_effective_secrets_and_portable_matches_default() {
 
     let fixture = Fixture::new(Access::Anonymous, false).await;
     let get = |suffix: &str| fixture.request(Method::GET, &format!("{EXPORT}{suffix}"));
-    let archive = download_export(get("?kind=archive"), "honk.dae").await;
-    assert!(archive == download_export(get(""), "honk.dae").await);
-    assert!(!archive.0.contains("secret:"));
-    let restored = honk_config::parser::parse_dae_config(&archive.0).unwrap();
-    assert!(
-        restored.experimental.native_api.secret.is_empty()
-            && restored.experimental.clash_api.secret.is_empty()
-    );
+    for suffix in ["?kind=archive", ""] {
+        let refused = error(
+            get(suffix).send().await.unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        )
+        .await;
+        assert!(!refused.to_string().contains("secret:"));
+    }
     fixture.shutdown().await;
 }
 
@@ -431,8 +432,8 @@ async fn archive_requires_credentials_for_effective_and_shadowed_listener_secret
         .await;
         let refused = error(
             fixture.request(Method::GET, &path).send().await.unwrap(),
-            StatusCode::FORBIDDEN,
-            "permission_denied",
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
         )
         .await;
         assert!(

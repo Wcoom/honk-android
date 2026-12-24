@@ -841,13 +841,31 @@ fn acquire_instance_lock(
     wait: std::time::Duration,
 ) -> anyhow::Result<nix::fcntl::Flock<std::fs::File>> {
     use nix::fcntl::{Flock, FlockArg};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     let mut file = std::fs::File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| anyhow::anyhow!("open instance lock {}: {}", path.display(), e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("inspect instance lock {}: {}", path.display(), e))?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_file() || metadata.uid() != euid {
+        anyhow::bail!(
+            "refusing unsafe instance lock {} (mode {:o}, uid {}, expected regular file owned by {})",
+            path.display(),
+            metadata.mode(),
+            metadata.uid(),
+            euid
+        );
+    }
     let deadline = std::time::Instant::now() + wait;
     let holder =
         || running_instance_pid(path).map_or_else(|_| String::new(), |pid| format!(" (PID {pid})"));
@@ -2763,7 +2781,7 @@ trojan://PASSWORD@example.com:443?pinSHA256=invalid#bad\n";
 
         let user_cfg = honk_dir.join("config.dae");
         let user_text = format!(
-            "global {{\n  data_dir: '{}'\n}}\nexperimental {{\n  native_api {{\n    enabled: true\n    listen: '127.0.0.1:9527'\n    allow_anonymous_loopback: true\n    config_write: true\n  }}\n}}\nrouting {{ fallback: direct }}\n",
+            "global {{\n  data_dir: '{}'\n}}\nexperimental {{\n  native_api {{\n    enabled: true\n    listen: '127.0.0.1:9527'\n    secret: 'test-token'\n    config_write: true\n  }}\n}}\nrouting {{ fallback: direct }}\n",
             data_dir.display()
         );
         std::fs::write(&user_cfg, &user_text).unwrap();
@@ -2811,6 +2829,31 @@ trojan://PASSWORD@example.com:443?pinSHA256=invalid#bad\n";
         super::maybe_upgrade_android_store(&mut cli_ro);
         assert_eq!(cli_ro.store, super::ConfigStore::File);
         assert_eq!(cli_ro.config, startup_cfg);
+
+        // Anonymous loopback never authorizes config_write or database promotion.
+        let anonymous_user = user_text.replace(
+            "secret: 'test-token'",
+            "allow_anonymous_loopback: true",
+        );
+        let anonymous_startup = format!(
+            "{anonymous_user}\n\nglobal {{\n    data_dir: '{}'\n}}\nexperimental {{\n    native_api {{\n        config_write: false\n    }}\n}}\n",
+            data_dir.display()
+        );
+        std::fs::write(&user_cfg, &anonymous_user).unwrap();
+        std::fs::write(&startup_cfg, &anonymous_startup).unwrap();
+        let mut cli_anonymous = Cli::try_parse_from([
+            "honk-core",
+            "-c",
+            startup_cfg.to_str().unwrap(),
+            "-d",
+            data_dir.to_str().unwrap(),
+            "--store",
+            "file",
+        ])
+        .unwrap();
+        super::maybe_upgrade_android_store(&mut cli_anonymous);
+        assert_eq!(cli_anonymous.store, super::ConfigStore::File);
+        assert_eq!(cli_anonymous.config, startup_cfg);
 
         // Explicit mismatched `data_dir` stays fail-safe in file store.
         let bad_user = user_text.replace(&data_dir.display().to_string(), "/tmp/other-honk-data");

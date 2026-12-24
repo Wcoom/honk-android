@@ -19,7 +19,7 @@ trap 'exit 1' HUP INT TERM
 # Each row selects both the producer's Cargo bin and the consumer's include_bytes! binding.
 objects='honk-host:HONK_HOST_EBPF_OBJECT honk-tun:HONK_TUN_EBPF_OBJECT'
 if [ "$profile" = legacy-tc ]; then objects="honk-ebpf:HONK_EBPF_OBJECT honk-ebpf-compat:HONK_EBPF_COMPAT_OBJECT $objects"; fi
-inputs="$ebpf/src $ebpf/.cargo/config.toml $ebpf/Cargo.toml $ebpf/Cargo.lock $ebpf/rust-toolchain.toml crates/honk-ebpf-common/src crates/honk-ebpf-common/Cargo.toml Cargo.toml crates/honk-core/build.rs ci/ebpf-objects.sh"
+inputs="$ebpf/src $ebpf/.cargo/config.toml $ebpf/Cargo.toml $ebpf/Cargo.lock $ebpf/rust-toolchain.toml $ebpf/build.rs crates/honk-ebpf-common/src crates/honk-ebpf-common/Cargo.toml Cargo.toml crates/honk-core/build.rs ci/ebpf-objects.sh"
 # Relative names and content survive artifact downloads, checkout paths and mtime changes.
 find $inputs -type f -exec sha256sum '{}' + > "$work/input-files"
 LC_ALL=C sort "$work/input-files" > "$work/input-hashes"

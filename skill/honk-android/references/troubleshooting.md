@@ -3,9 +3,9 @@
 ## 1. Config Store (`honk.db` vs `config.dae`)
 
 - **Why direct edits to `config.dae` do not immediately appear in Doona**:
-  - When `native_api.config_write: true` and `allow_anonymous_loopback: true` (loopback listen) are active on Android, `honk` runs in `db` store mode (`$BOX/honk/data/honk.db`) to unlock Doona's revision history, config import, and live node/rule/group editing.
-  - Official BoxProxy (`boxctl`) launches `honk` with a generated wrapper (`run/state/config/startup-config.dae` appending `config_write: false`) plus `--store file`. Since `v1.0.15`, `honk-core` automatically detects this unmodified wrapper, locates the matching user `.dae` file in `$BOX/honk/`, and promotes back to `--store db` whenever the user's source config explicitly sets `config_write: true` and passes loopback admin authorization.
-  - On first startup (when `honk.db` has no stored config revision), `honk` imports `config.dae` automatically.
+  - When `native_api.config_write: true` is authorized by a bearer `secret` or password login on Android, `honk` runs in `db` store mode (`$BOX/honk/data/honk.db`) to unlock Doona's revision history, config import, and live node/rule/group editing. `allow_anonymous_loopback: true` is read-only and never grants administrative writes.
+  - Official BoxProxy (`boxctl`) launches `honk` with a generated wrapper (`run/state/config/startup-config.dae` appending `config_write: false`) plus `--store file`. Since `v1.0.15`, `honk-core` automatically detects this unmodified wrapper, locates the matching user `.dae` file in `$BOX/honk/`, and promotes back to `--store db` whenever the user's source config explicitly sets `config_write: true` with a bearer `secret` or password login.
+  - On first startup (when `honk.db` has no stored config revision), `honk` imports `config.dae` automatically. Credential-bearing `native_api` endpoints reject anonymous requests; when migrating an existing install, update the active revision (or back up and remove `honk.db` to re-import) and verify unauthenticated API requests return `401`.
   - To re-import an updated `config.dae`: either use Doona's **Import** button in the UI, call `POST http://127.0.0.1:9527/api/v1/config/import`, or stop `honk`, remove `$BOX/honk/data/honk.db`, and start `honk` again.
 
 ## 2. Config Validation Failures (`honk -t`)
@@ -24,8 +24,8 @@
   - Ensure `$BOX/honk/config.dae` contains `experimental.clash_api.external_controller: '127.0.0.1:9090'` so BoxProxy's built-in Panel tab can connect.
   - Grant Root access to `BoxProxy` (`com.boxproxy.box`) in KernelSU / Magisk / APatch Manager so the UI can query `boxctl`.
 - **BoxProxy `WebUI` fails to load Doona**:
-  - Confirm `experimental.native_api.enabled: true`, `listen: '127.0.0.1:9527'`, `allow_anonymous_loopback: true`, `ui: 'embedded'`.
-  - Test `curl -sI http://127.0.0.1:9527/ui/` directly in root shell (must return `HTTP/1.1 200 OK`).
+  - Confirm `experimental.native_api.enabled: true`, `listen: '127.0.0.1:9527'`, a non-empty high-entropy `secret` (or `password_auth: true`), and `ui: 'embedded'`. Paste the token on Doona's login page; do not use `allow_anonymous_loopback: true` for writable panels.
+  - Test `curl -sI http://127.0.0.1:9527/ui/` directly in root shell (must return `HTTP/1.1 200 OK`), and confirm an unauthenticated API request such as `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9527/api/v1/config` returns `401`.
 - **Crash or permission error after reinstalling APK**:
   - Collect stacktrace via `adb shell su -c 'logcat -b crash -d'`.
   - Confirm `chown -R "$(stat -c '%u:%g' "$BOX")" "$BOX"` was run after any uninstall/reinstall (Android assigns a new app UID on fresh install).

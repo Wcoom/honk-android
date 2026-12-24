@@ -32,7 +32,11 @@ export type TrafficHistory = Schema['TrafficHistory'];
 export type TrafficHistoryQuery = operations['getTrafficHistory']['parameters']['query'];
 export type MemoryHistory = Schema['MemoryHistory'];
 // honk's traffic by UTC hour, summed by local hour or day.
-export type HonkUsage = Schema['HonkUsage'];
+// `connections`, the ones opened in the bucket, is not in the contract yet.
+export type HonkUsage = Omit<Schema['HonkUsage'], 'buckets'> & {buckets: Array<Schema['HonkUsage']['buckets'][number] & {connections?: string}>};
+export type HonkExitIpRequest = operations['queryHonkExitIp']['requestBody']['content']['application/json'];
+export type HonkExitIpRow = Schema['HonkExitIpRow'];
+export type HonkExitIpResult = Schema['HonkExitIpResult'];
 // honk's pasted-link preview, its DNS counters and its effective DNS upstreams (embed-v2).
 export type HonkNodeLinkPreview = Schema['HonkNodeLinkPreview'];
 export type HonkDnsStats = Schema['HonkDnsStats'];
@@ -40,6 +44,14 @@ export type HonkDnsUpstreams = Schema['HonkDnsUpstreams'];
 export type HonkUsageQuery = NonNullable<operations['getHonkTrafficUsage']['parameters']['query']>;
 export type MemoryHistoryQuery = operations['getMemoryHistory']['parameters']['query'];
 export type Datapath = Schema['Datapath'];
+// The part of honk's XDP diagnostics (`x-honk.xdp` of the datapath) that is shown. The contract leaves the object open,
+// and counters are decimal strings.
+export type HonkXdp = {
+  state?: string;
+  queue_count?: number;
+  direct_attach_fallback_failed?: string;
+  dns_projection_state?: string;
+};
 export type DatapathDetail = components['parameters']['Detail'];
 export type RuntimeMemory = Schema['RuntimeMemory'];
 export type Node = Schema['Node'];

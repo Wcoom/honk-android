@@ -429,12 +429,14 @@ experimental {
     secret: ''
     default_mode: Rule
   }
-  # 供 BoxProxy「WebUI」直接打开 honk 原生 Doona 面板（已内嵌至二进制，无需额外前端文件）
+  # 供 BoxProxy「WebUI」直接打开 honk 原生 Doona 面板（已内嵌至二进制，无需额外前端文件）。
+  # 启用前先生成高熵 token（如 `openssl rand -hex 32`），填入 secret 并设 config_write: true；
+  # Android 回环不按 UID 隔离，禁止使用 allow_anonymous_loopback 授予写权限。
   native_api {
-    enabled: true
+    enabled: false
     listen: '127.0.0.1:9527'
-    allow_anonymous_loopback: true
-    config_write: true
+    secret: ''
+    config_write: false
     ui: 'embedded'
   }
   cache_file {

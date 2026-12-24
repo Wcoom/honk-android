@@ -158,15 +158,10 @@ impl NativeApiConfig {
     }
 
     /// Whether administrative operations (`config_write`, `--store db`, geodata sources)
-    /// are authorized on this listener: either protected by a credential, or explicitly
-    /// bound to a loopback address with `allow_anonymous_loopback: true`.
+    /// are authorized on this listener. Anonymous loopback listeners are read-only:
+    /// they never grant `config_write` or database administration.
     pub fn admin_authorized(&self) -> bool {
         self.credentialed()
-            || (self.allow_anonymous_loopback
-                && self
-                    .listen
-                    .parse::<std::net::SocketAddr>()
-                    .is_ok_and(|addr| addr.ip().is_loopback()))
     }
 
     pub(crate) fn validate_detailed(
@@ -193,7 +188,7 @@ impl NativeApiConfig {
         if self.config_write && !self.admin_authorized() {
             return Err(invalid(
                 "secret",
-                "configuration administration requires a bearer secret, password login, or loopback allow_anonymous_loopback",
+                "configuration administration requires a bearer secret or password login; anonymous loopback is read-only",
             ));
         }
         if self.password_auth && !self.secret.is_empty() {

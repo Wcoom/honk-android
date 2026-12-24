@@ -333,3 +333,57 @@ async fn verification_privacy_and_family_priority_drive_wire_actions() -> anyhow
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn verification_with_asis_fallback_fails_closed_without_bootstrap() -> anyhow::Result<()> {
+    use honk_config::dns::{DnsConfig, DnsRequestAction as A};
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Peer(AtomicUsize);
+    #[async_trait::async_trait]
+    impl crate::dns::fixtures::WireFixture for Peer {
+        async fn answer(&self, _name: &str, _wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("AsIs verification fallback must not dispatch upstream")
+        }
+    }
+    let Some(bootstrap) = crate::dns::fixtures::bootstrap_peer().await else {
+        return Ok(());
+    };
+    let config = Config::default();
+    let mut handle = crate::control::tests::support::control_plane(config.clone()).spawn_handle();
+    let dns = DnsConfig {
+        routing: honk_config::dns::DnsRouting {
+            request: honk_config::dns::DnsRequestRouting {
+                rules: Vec::new(),
+                fallback: A::AsIs,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let peer = Arc::new(Peer(AtomicUsize::new(0)));
+    let resources = crate::dns::fixtures::scripted(dns, peer.clone());
+    handle.dns_resolver = Arc::new(crate::dns::DnsResolver::with_service(
+        crate::dns::DnsService::standalone(resources),
+    ));
+    let expected = IpAddr::from([198, 51, 100, 7]);
+    let (name, verified, label) = handle
+        .apply_domain_reality_check(
+            &config,
+            DialMode::Domain,
+            Some("asis-fallback.test".into()),
+            expected,
+            "192.0.2.1:1234".parse()?,
+        )
+        .await;
+    assert_eq!(label, "unavailable");
+    assert!(!verified);
+    assert_eq!(name, None);
+    assert_eq!(peer.0.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        bootstrap.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}

@@ -44,7 +44,10 @@ cd "$SRC"
 if [ -x "$SRC/ci/ebpf-objects.sh" ] || [ -f "$SRC/ci/ebpf-objects.sh" ]; then
     if ! sh "$SRC/ci/ebpf-objects.sh" verify legacy-tc >/dev/null 2>&1; then
         echo "[build.sh] 构建 eBPF 对象（honk-ebpf / honk-host / honk-tun）..."
-        sh "$SRC/ci/ebpf-objects.sh" build legacy-tc
+        # BPF BTF line-info otherwise embeds absolute source and Cargo registry paths.
+        RUSTC_WRAPPER="$TOOL/rustc-remap-wrapper" \
+        HONK_EBPF_SOURCE_ROOT="$SRC" \
+            sh "$SRC/ci/ebpf-objects.sh" build legacy-tc
     fi
 fi
 
@@ -52,9 +55,9 @@ fi
 # feature 组合照抄官方 release.yml：
 #   full 变体 = clash-api,native-ui，再拼 ebpf,rprx，静态目标加 jemalloc
 # 当 HONK_DOONA_DIR 未显式指定时，若 src/target/doona-* 已拉取则自动复用；
-# 若设置 FETCH_DOONA=1 则自动调用 ci/fetch-doona.sh 拉取官方预构建 Doona 资源。
+# 仓库自带 webui/ 时优先本地构建以保留 Android 核心更新入口；仅缺少本地 webui/ 且设置 FETCH_DOONA=1 时拉取上游预构建。
 if [ -z "${HONK_DOONA_DIR:-}" ]; then
-    if [ "${FETCH_DOONA:-0}" = "1" ] && [ -x "$SRC/ci/fetch-doona.sh" ]; then
+    if [ "${FETCH_DOONA:-0}" = "1" ] && [ ! -f "$(dirname "$SRC")/webui/package.json" ] && [ -x "$SRC/ci/fetch-doona.sh" ]; then
         HONK_DOONA_DIR="$("$SRC/ci/fetch-doona.sh")"
         export HONK_DOONA_DIR
     elif [ -f "$(dirname "$SRC")/webui/package.json" ]; then

@@ -1,6 +1,7 @@
 import {sourceForms} from './sourceForms';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {useT, useLang, LOCALE, formatNumber} from '../../i18n';
+import {validationBodyLimit} from '../../dae/fitsBody';
 import {useCapabilities, useConfig, useConfigEditor, useVersion, useRules, useDnsRules, useGroups} from '../../store';
 import {readGroupEntries} from '../../dae/groups';
 import {groupQuery} from '../shared/link';
@@ -10,7 +11,7 @@ import {downloadFile, isMac, toast, toastFailure, useLinked} from '../../ui/ui';
 import {allGroupNames, allUpstreamNames, fileName, restartRequired, restartSettings, unwrittenRestartSettings} from '../../dae/sources';
 import type {PageProps} from '../../shell/routes';
 import {buildHash, href, pickTab, tabQuery, within} from '../../shell/route';
-import {configMetadata, saveReason, saveView, validateReason, sourceView, sourceMarks, readOnlyBadge, reportedDiagnostics, listedCount} from './view';
+import {configMetadata, saveView, validateReason, sourceView, sourceMarks, readOnlyBadge, reportedDiagnostics, listedCount} from './view';
 import {diagnosticRows, type DiagnosticRow} from '../shared/diagnosticRows';
 import {diffRows} from '../shared/diff';
 import {configTabs} from './nav';
@@ -245,7 +246,7 @@ export function useSourceCard({
   );
   useEffect(() => editor.cancel, [editor.cancel, guard.revision]);
   const draftText = draft?.text;
-  const candidates = useValidationSources(sources, isComplete, {id: source.id, content: text}, discovery?.limits.max_json_body_bytes);
+  const candidates = useValidationSources(sources, isComplete, {id: source.id, content: text}, validationBodyLimit(discovery));
   useBackgroundValidation(canValidate && draftText !== undefined ? candidates : null, setFound);
   const checkedDraft = found !== null || saveErrors !== null;
   const pending = dirty && !checkedDraft;
@@ -407,7 +408,9 @@ export function useSourceCard({
         ? readOnly.note
         : editor.busy === 'validate'
           ? t('config.saveValidating')
-          : saveReason({busy: !!editor.busy, conflict: !!conflict}, t)
+          : !!conflict && !editor.busy
+            ? t('config.saveConflict')
+            : null
       : canValidate && !editor.busy
         ? validateReason(candidates, sources, isComplete, t)
         : null

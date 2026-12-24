@@ -153,6 +153,7 @@ async fn test_state_with_update_config(
     cfg.experimental.native_api.enabled = true;
     cfg.experimental.native_api.secret = secret.to_owned();
     cfg.experimental.native_api.allow_anonymous_loopback = secret.is_empty();
+    cfg.experimental.native_api.config_write = true;
     let dir = tempfile::tempdir().unwrap();
     cfg.global.data_dir = dir.path().to_string_lossy().into_owned();
 
@@ -322,7 +323,7 @@ async fn apply_falls_back_to_web_redirect_verifies_sha256_and_replaces_binary() 
             target_path_override: Some(target_bin.clone()),
             ..CoreUpdateConfig::default()
         },
-        "",
+        "secret-token",
     )
     .await;
 
@@ -333,6 +334,7 @@ async fn apply_falls_back_to_web_redirect_verifies_sha256_and_replaces_binary() 
                 .method(Method::POST)
                 .uri("/api/v1/x-honk/core/update")
                 .header("Host", "127.0.0.1:9527")
+                .header("Authorization", "Bearer secret-token")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -392,7 +394,7 @@ async fn apply_rejects_checksum_mismatch_without_touching_binary() {
             target_path_override: Some(target_bin.clone()),
             ..CoreUpdateConfig::default()
         },
-        "",
+        "secret-token",
     )
     .await;
 
@@ -403,6 +405,7 @@ async fn apply_rejects_checksum_mismatch_without_touching_binary() {
                 .method(Method::POST)
                 .uri("/api/v1/x-honk/core/update")
                 .header("Host", "127.0.0.1:9527")
+                .header("Authorization", "Bearer secret-token")
                 .body(Body::empty())
                 .unwrap(),
         )

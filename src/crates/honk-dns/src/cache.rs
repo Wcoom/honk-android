@@ -249,69 +249,6 @@ impl DnsCacheService {
         Some((answer.clone(), refresh))
     }
 
-    /// [honk-android] Scan fresh positive `AsIs` cache entries for `domain`.
-    /// Used during `dial_mode: domain` SNI reality verification so a domain
-    /// resolved via `asis` (e.g. ISP DNS for CDN) matches the exact cached IP
-    /// without failing with `MissingOriginalDestination` or diverging on another CDN IP.
-    pub fn lookup_asis_ips(
-        &self,
-        domain: &str,
-        now: Instant,
-    ) -> Option<(Vec<std::net::IpAddr>, Vec<std::net::IpAddr>, u32)> {
-        let domain = domain.trim_end_matches('.');
-        let mut ipv4 = Vec::new();
-        let mut ipv6 = Vec::new();
-        let mut min_ttl = u32::MAX;
-        for shard in &self.shards {
-            let shard = shard.lock();
-            for (key, slot) in shard.lru.iter() {
-                if key.asis_dst.is_none() {
-                    continue;
-                }
-                let Some(entry) = slot.positive.as_ref() else {
-                    continue;
-                };
-                if entry.answer.fresh.expires_at <= now {
-                    continue;
-                }
-                let Some((qname, qtype)) =
-                    crate::wire::parse_dns_question(key.identity.canonical_wire())
-                else {
-                    continue;
-                };
-                if (qtype != 1 && qtype != 28)
-                    || !qname.trim_end_matches('.').eq_ignore_ascii_case(domain)
-                {
-                    continue;
-                }
-                let ips =
-                    crate::wire::extract_ips_from_dns_response(entry.answer.template.bytes());
-                if !ips.is_empty() {
-                    let rem = entry
-                        .answer
-                        .fresh
-                        .expires_at
-                        .saturating_duration_since(now)
-                        .as_secs()
-                        .max(1) as u32;
-                    min_ttl = min_ttl.min(rem);
-                }
-                for ip in ips {
-                    match ip {
-                        std::net::IpAddr::V4(_) if !ipv4.contains(&ip) => ipv4.push(ip),
-                        std::net::IpAddr::V6(_) if !ipv6.contains(&ip) => ipv6.push(ip),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if ipv4.is_empty() && ipv6.is_empty() {
-            None
-        } else {
-            Some((ipv4, ipv6, if min_ttl == u32::MAX { 60 } else { min_ttl }))
-        }
-    }
-
     pub fn stale(&self, k: &CacheKey, now: Instant, retention: Duration) -> Option<FlightAnswer> {
         let shard = self.shards[self.shard_index(k)].lock();
         let p = &shard.lru.peek(k)?.positive.as_ref()?.answer;

@@ -767,6 +767,8 @@ mod native_api {
         for native in [
             serde_json::json!({"enabled":true}),
             serde_json::json!({"enabled":true,"listen":"0.0.0.0:9527","allow_anonymous_loopback":true}),
+            serde_json::json!({"enabled":true,"listen":"127.0.0.1:9527","allow_anonymous_loopback":true,"config_write":true}),
+            serde_json::json!({"enabled":false,"listen":"127.0.0.1:9527","allow_anonymous_loopback":true,"config_write":true}),
             serde_json::json!({"enabled":true,"listen":":9527","secret":"PRIVATE"}),
             serde_json::json!({"enabled":true,"listen":"localhost:9527","secret":"PRIVATE"}),
             serde_json::json!({"enabled":true,"listen":"127.0.0.1:0","secret":"PRIVATE"}),

@@ -20,3 +20,4 @@ NOTICE text eol=lf
 LICENSE text eol=lf
 toolchain/aarch64-linux-musl-* text eol=lf
 toolchain/zig-link text eol=lf
+toolchain/rustc-remap-wrapper text eol=lf

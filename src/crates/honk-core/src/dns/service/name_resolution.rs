@@ -83,84 +83,10 @@ impl DnsService {
         expected: IpAddr,
     ) -> anyhow::Result<(ResolvedAddr, bool)> {
         let canonical = expected.to_canonical();
-        // [honk-android] If the client already resolved this domain via `asis`
-        // (e.g. ISP DNS for local CDN) and `expected` is in the fresh `AsIs`
-        // positive cache, return it directly in 0ms without diverging onto a
-        // different CDN edge IP via fallback.
-        if verification_allowed(canonical)
-            && let Ok(normalized) = normalize_domain(domain)
-        {
-            let lease = self
-                .provider()
-                .map(|provider| provider.try_acquire())
-                .transpose()?;
-            let resources = lease.as_ref().map_or_else(
-                || self.resources(),
-                |lease| Arc::clone(lease.runtime().resources()),
-            );
-            if let Some((mut ipv4, mut ipv6, min_ttl)) = resources
-                .cache
-                .lookup_asis_ips(&normalized, tokio::time::Instant::now())
-            {
-                if resources.strategy == DnsStrategy::Ipv6Only {
-                    ipv4.clear();
-                }
-                if resources.strategy == DnsStrategy::Ipv4Only {
-                    ipv6.clear();
-                }
-                if ipv4.contains(&canonical) || ipv6.contains(&canonical) {
-                    debug!(
-                        lookup_kind = "verification_asis_cache",
-                        ipv4_present = !ipv4.is_empty(),
-                        ipv6_present = !ipv6.is_empty(),
-                        "DNS verified via cached asis answer"
-                    );
-                    return Ok((
-                        ResolvedAddr {
-                            ipv4,
-                            ipv6,
-                            min_ttl,
-                        },
-                        false,
-                    ));
-                }
-            }
-        }
-
         let used = AtomicBool::new(false);
-        let addresses = match self
+        let addresses = self
             .lookup_name(domain, Some(source), false, Some((canonical, &used)))
-            .await
-        {
-            Ok(addresses) => addresses,
-            Err(err)
-                if verification_allowed(canonical)
-                    && err.downcast_ref::<ExchangeError>()
-                        == Some(&ExchangeError::MissingOriginalDestination) =>
-            {
-                // [honk-android] When `request.fallback` is also `asis` (or
-                // cannot verify), fall back to the bootstrap resolver so SNI
-                // verification still succeeds instead of emitting 0ms SERVFAIL.
-                let normalized = normalize_domain(domain)?;
-                let strategy = self.resources().strategy.clone();
-                let resolved = bootstrap::resolve(&normalized).await.map_err(|source| {
-                    NameResolutionError::Bootstrap {
-                        domain: normalized.clone(),
-                        source: source.into(),
-                    }
-                })?;
-                let (ipv4, ipv6) = apply_strategy(&strategy, &normalized, resolved)?
-                    .into_iter()
-                    .partition(IpAddr::is_ipv4);
-                used.store(true, std::sync::atomic::Ordering::Relaxed);
-                ResolvedAddr {
-                    ipv4,
-                    ipv6,
-                    min_ttl: 60,
-                }
-            }
-            Err(err) => return Err(err),
-        };
+            .await?;
         Ok((addresses, used.into_inner()))
     }
 

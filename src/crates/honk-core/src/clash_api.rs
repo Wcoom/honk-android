@@ -1447,8 +1447,10 @@ async fn traffic_totals(s: &ClashState) -> (u64, u64) {
 }
 
 fn traffic_totals_stats(stats: &crate::stats::StatsManager) -> (u64, u64) {
-    stats.snapshot().values().fold((0, 0), |(up, down), value| {
-        (up + value.tx_bytes, down + value.rx_bytes)
+    stats.traffic_totals().unwrap_or_else(|| {
+        stats.snapshot().values().fold((0, 0), |(up, down), value| {
+            (up + value.tx_bytes, down + value.rx_bytes)
+        })
     })
 }
 

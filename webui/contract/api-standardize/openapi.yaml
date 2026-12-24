@@ -760,7 +760,8 @@ paths:
         sum of UTF-8 configuration source bytes and max_sources over the source count,
         including locally resolved source text in full mode; exceeding either returns
         413. Geodata assets do not count toward the byte limit.
-        The shared max_json_body_bytes limit applies independently to the HTTP body.
+        resources.config_validate.x-honk.max_body_bytes limits the HTTP body here, in
+        place of limits.max_json_body_bytes.
         Never echo candidate text or listener secrets in diagnostics or errors.
       x-permission: control
       security:
@@ -8542,6 +8543,7 @@ components:
                 x-honk:
                   type: object
                   properties:
+                    max_body_bytes: {const: 1048576, description: Maximum JSON request body of this endpoint.}
                     compatibility: {const: true}
                     max_compatibility_items: {const: 128}
                 modes:
@@ -8553,7 +8555,7 @@ components:
                 max_bytes:
                   $ref: '#/components/schemas/SafeUInt'
                   minimum: 1
-                  description: Maximum total UTF-8 configuration source bytes, including locally resolved source text in full mode. Geodata assets do not count toward this limit. The shared JSON body limit applies separately.
+                  description: Maximum total UTF-8 configuration source bytes, including locally resolved source text in full mode. Geodata assets do not count toward this limit. x-honk.max_body_bytes limits the JSON body separately.
                 max_sources:
                   $ref: '#/components/schemas/SafeUInt'
                   minimum: 1
@@ -10238,6 +10240,26 @@ components:
         x-honk:
           type: object
           properties:
+            tcp_admission:
+              description: Plane-lifetime terminal TCP admission failures on embedded bare TUN only.
+              type: object
+              additionalProperties: false
+              required:
+                - pre_accept_capacity_drops
+                - post_accept_budget_aborts
+              properties:
+                pre_accept_capacity_drops:
+                  $ref: '#/components/schemas/UInt64'
+                post_accept_budget_aborts:
+                  $ref: '#/components/schemas/UInt64'
+            tun_write_pressure_drops:
+              $ref: '#/components/schemas/UInt64'
+              description: Cumulative TUN output writes dropped under write pressure when TUN or bare TUN is active.
+            xdp:
+              oneOf:
+                - type: 'null'
+                - type: object
+              description: XDP capture and queue diagnostics when the XDP datapath is active.
             routing:
               description: Routing policy observed by the userspace packet backend.
               $ref: '#/components/schemas/EbpfRoutingSummary'

@@ -106,9 +106,22 @@ export function CoreUpdateCard() {
 
   useEffect(() => {
     if (!available) return;
-    void load(false);
-    // Initial read once when capability becomes available or api changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    api.coreUpdateStatus(false, controller.signal).then(
+      next => {
+        if (!mounted.current || controller.signal.aborted) return;
+        setStatus(next);
+        setLoading(false);
+      },
+      failure => {
+        if (!mounted.current || controller.signal.aborted) return;
+        setError(failure instanceof Error ? failure : new Error(String(failure)));
+        setLoading(false);
+      }
+    );
+    return () => controller.abort();
   }, [available, api]);
 
   if (!available) return null;
@@ -167,16 +180,12 @@ export function CoreUpdateCard() {
       setError(failure instanceof Error ? failure : new Error(String(failure)));
       toast('negative', t('settings.coreUpdateApplyFailed'), toastErrorDetail(failure, t));
     } finally {
-      if (mounted.current && !controller.signal.aborted) setApplying(false);
+      if (mounted.current) setApplying(false);
     }
   };
 
   const sourceLabel =
-    status?.source === 'github_api'
-      ? t('settings.coreUpdateSourceApi')
-      : status?.source === 'github_web'
-        ? t('settings.coreUpdateSourceWeb')
-        : '—';
+    status?.source === 'github_api' ? t('settings.coreUpdateSourceApi') : status?.source === 'github_web' ? t('settings.coreUpdateSourceWeb') : '—';
 
   const currentDisplay = status ? [status.current_version, shortHash(status.current_revision)].filter(Boolean).join(' · ') : '—';
 
@@ -238,7 +247,7 @@ export function CoreUpdateCard() {
             )}
             {status.notes && (
               <Disclosure title={t('settings.coreUpdateNotes')}>
-                <pre className="rp-limit-snippet">{status.notes}</pre>
+                <pre className="rp-snippet">{status.notes}</pre>
               </Disclosure>
             )}
           </>
@@ -255,11 +264,7 @@ export function CoreUpdateCard() {
             isDisabled={busy || !canApply || !status?.latest_version}
             onPress={() => setConfirmOpen(true)}
           >
-            {applying
-              ? t('settings.coreUpdateApplying')
-              : forceReinstall
-                ? t('settings.coreUpdateReinstall')
-                : t('settings.coreUpdateApply')}
+            {applying ? t('settings.coreUpdateApplying') : forceReinstall ? t('settings.coreUpdateReinstall') : t('settings.coreUpdateApply')}
           </Button>
         </ActionHelp>
       </div>

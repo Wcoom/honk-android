@@ -196,6 +196,36 @@ async fn anonymous_loopback_does_not_forgive_credentials_or_cross_site_requests(
 }
 
 #[tokio::test]
+async fn anonymous_loopback_cannot_read_credential_bearing_resources() {
+    let app = TestApp::new(|config| {
+        config.experimental.native_api.secret.clear();
+        config.experimental.native_api.allow_anonymous_loopback = true;
+    })
+    .await;
+    for path in [
+        "/api/v1/config",
+        "/api/v1/config/sources",
+        "/api/v1/x-honk/config/export",
+        "/api/v1/nodes",
+        "/api/v1/x-honk/nodes/preview",
+        "/api/v1/x-honk/nodes/00000000-0000-0000-0000-000000000000/share-link",
+        "/api/v1/providers",
+    ] {
+        let response = app.client.get(app.url(path)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        error_response(
+            response,
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        )
+        .await;
+    }
+    // Non-sensitive observation endpoints remain available to an anonymous loopback listener.
+    response_json(app.client.get(app.url("/api/v1/runtime")).send().await.unwrap()).await;
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn host_origin_and_proxy_authorities_are_not_inferred_from_forwarded_headers() {
     let app = TestApp::new(|config| {
         config.experimental.native_api.allowed_hosts =

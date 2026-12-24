@@ -114,18 +114,12 @@
 .rp-input :is(.clear, .reveal)[data-hovered] {
   background: var(--rp-hl-med);
 }
-.rp-input .clear {
-  transition:
-    opacity var(--rp-duration) var(--rp-ease),
-    scale var(--rp-duration) var(--rp-ease-out),
-    background-color var(--rp-duration) var(--rp-ease);
-}
 /* A secret field's show or hide toggle sits at the field's end. */
 .rp-input .reveal {
   flex: none;
 }
 .rp-input .reveal[data-focus-visible] {
-  outline: 2px solid var(--rp-accent);
+  outline: var(--rp-focus-width) solid var(--rp-focus-color);
   outline-offset: -2px;
 }
 .rp-search-field[data-empty] .clear {

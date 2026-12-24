@@ -1,6 +1,6 @@
 Pin: honk ea7a33b93 fixture + group delete from honk #597
 
-SHA-256: 539255a281af935aa5c0a0b6ce284cc6b0f6d632459f369ce3a20c857dd40187
+SHA-256: 2543840da954e003adeb7a143da9b71a94bcca6e340514a9dc60775d45385f17
 
 openapi.yaml is `crates/honk-core/tests/fixtures/native_api_openapi.yaml` from
 daeuniverse/honk `main` at commit ea7a33b93, the merge of honk pull request 483
@@ -34,6 +34,13 @@ Deviations from the fixture:
 - ProbeResultItem.socket_error comes from the fixture on daeuniverse/honk
   `main`, where it is required; here it is optional, so a honk without it still
   conforms.
+- `resources.config_validate.x-honk.max_body_bytes` and the two descriptions that
+  name it come from the fixture on daeuniverse/honk `main` at c8fe93f9b (honk pull
+  request 647), where the field is required; here it is optional, so a honk
+  without it still conforms.
+- Datapath.x-honk.tcp_admission, tun_write_pressure_drops and xdp come from the
+  fixture on daeuniverse/honk `main` at c8fe93f9b; all are optional, so a honk without them
+  still conforms.
 - The other changes honk made to its fixture after ea7a33b93 are not taken.
 - HonkRevisionDetail.files inlines the `path` and `sha256` properties
   instead of a $ref into HonkRevision.sources.items, which openapi-typescript
