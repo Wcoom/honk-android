@@ -232,7 +232,7 @@ use logging::{
     resolved_log_file_path,
 };
 use state::startup::{claim_state, open_state_db};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -416,45 +416,49 @@ pub enum ConfigStore {
     Db,
 }
 
+fn config_path_str(path: &Path) -> anyhow::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        anyhow::anyhow!("configuration path is not valid UTF-8: {}", path.display())
+    })
+}
+
 pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
     cli.validate_object_option()?;
     use std::time::Duration;
 
-    let cmd = cli.command.as_ref().expect("subcommand required");
+    let cmd = cli
+        .command
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("subcommand required"))?;
     let read_config = || -> anyhow::Result<Config> {
-        anyhow::ensure!(
-            cli.store == ConfigStore::File,
-            "--store db needs the native-api feature"
-        );
-        Ok(Config::from_file(cli.config.to_str().unwrap())?)
+        match cli.store {
+            ConfigStore::File => Ok(Config::from_file(config_path_str(&cli.config)?)?),
+            #[cfg(feature = "native-api")]
+            ConfigStore::Db => {
+                let text = native_api::store::db::export(&cli.data_dir, true)
+                    .map_err(|error| anyhow::anyhow!("configuration db: {error}"))?;
+                Ok(honk_config::parser::parse_dae_config(&text)?)
+            }
+            #[cfg(not(feature = "native-api"))]
+            ConfigStore::Db => anyhow::bail!("--store db needs the native-api feature"),
+        }
     };
-    #[cfg(feature = "native-api")]
-    let read_config = {
-        if let ClashCommand::Config {
+    match cmd {
+        #[cfg(feature = "native-api")]
+        ClashCommand::Config {
             action:
                 ConfigCommand::Export {
                     out,
                     without_secrets,
                 },
-        } = cmd
-        {
+        } => {
             native_api::store::db::export_to(&cli.data_dir, out, !without_secrets)?;
             println!(
                 "Exported the active configuration revision to {}",
                 out.display()
             );
-            return Ok(());
         }
-        || {
-            if cli.store == ConfigStore::File {
-                return read_config();
-            }
-            let text = native_api::store::db::export(&cli.data_dir, true)
-                .map_err(|error| anyhow::anyhow!("configuration db: {error}"))?;
-            Ok(honk_config::parser::parse_dae_config(&text)?)
-        }
-    };
-    match cmd {
+        #[cfg(not(feature = "native-api"))]
         ClashCommand::Config { .. } => anyhow::bail!("config export needs the native-api feature"),
         ClashCommand::Admin {
             action: AdminCommand::Reset,
@@ -468,7 +472,7 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
             }
         }
         ClashCommand::Reload => {
-            let pid = request_reload(std::path::Path::new(instance_lock_path().as_str()))?;
+            let pid = request_reload(&instance_lock_path())?;
             println!("Reload requested for honk-core process {pid}");
         }
         ClashCommand::Mode { mode } => {
@@ -484,11 +488,11 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
                     valid_modes.join(", ")
                 );
             }
-            let config = Config::from_file(cli.config.to_str().unwrap())?;
-            let mut config = config;
-            config.experimental.clash_api.default_mode = mode.clone();
+            let path = config_path_str(&cli.config)?;
+            let mut config = Config::from_file(path)?;
+            config.experimental.clash_api.default_mode.clone_from(mode);
             config.validate()?;
-            config.to_file(cli.config.to_str().unwrap())?;
+            config.to_file(path)?;
             println!("Mode set to {}", mode);
         }
         ClashCommand::Proxy { group, node } => {
@@ -526,20 +530,22 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
                 .find(|n| n.name == *node)
                 .ok_or_else(|| anyhow::anyhow!("Node '{}' not found in configuration", node))?;
 
-            let addr = if let Some(u) = url {
-                u.clone()
+            let target;
+            let addr = if let Some(url) = url {
+                url.as_str()
             } else if target_node.chain_hops().is_some() {
                 anyhow::bail!(
                     "Node '{}' is a proxy chain with no address of its own; pass a URL",
                     node
                 );
             } else {
-                format!("{}:{}", target_node.host(), target_node.port)
+                target = format!("{}:{}", target_node.host(), target_node.port);
+                &target
             };
 
             let start = std::time::Instant::now();
             let timeout = Duration::from_secs(5);
-            match honk_outbound::util::connect_outbound(&addr, timeout).await {
+            match honk_outbound::util::connect_outbound(addr, timeout).await {
                 Ok(stream) => {
                     let elapsed = start.elapsed();
                     drop(stream);
@@ -554,49 +560,16 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// [honk-android] Android 没有 /run（根分区 erofs 只读），优先读 HONK_RUN_DIR；
-/// 若未设置且 /run 不可写，则自动回退到 /data/local/tmp。
-fn instance_lock_path() -> std::string::String {
+fn instance_lock_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("HONK_RUN_DIR") {
-        let mut p = std::path::PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&p);
-        p.push("honk-core.lock");
-        return p.to_string_lossy().into_owned();
+        return PathBuf::from(dir).join("honk-core.lock");
     }
-    if std::path::Path::new("/run").is_dir() {
-        return std::string::String::from("/run/honk-core.lock");
-    }
-    for candidate in ["/data/local/tmp", "/dev"] {
-        let p = std::path::Path::new(candidate);
-        if p.is_dir() {
-            return p.join("honk-core.lock").to_string_lossy().into_owned();
-        }
-    }
-    std::string::String::from("/run/honk-core.lock")
-}
-
-/// [honk-android] 自动设置 SSL_CERT_DIR 指向 Android 系统 CA 目录，
-/// 且避免把目录设进 SSL_CERT_FILE 触发 rustls "Is a directory" 警告。
-fn ensure_android_ca_certs_env() {
-    if let Some(file) = std::env::var_os("SSL_CERT_FILE")
-        && std::path::Path::new(&file).is_dir()
-    {
-        if std::env::var_os("SSL_CERT_DIR").is_none() {
-            unsafe { std::env::set_var("SSL_CERT_DIR", &file) };
-        }
-        unsafe { std::env::remove_var("SSL_CERT_FILE") };
-    }
-    if std::env::var_os("SSL_CERT_DIR").is_none() && std::env::var_os("SSL_CERT_FILE").is_none() {
-        for dir in [
-            "/apex/com.android.conscrypt/cacerts",
-            "/system/etc/security/cacerts",
-        ] {
-            if std::path::Path::new(dir).is_dir() {
-                unsafe { std::env::set_var("SSL_CERT_DIR", dir) };
-                break;
-            }
-        }
-    }
+    ["/run", "/data/local/tmp", "/dev"]
+        .into_iter()
+        .map(Path::new)
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| Path::new("/run"))
+        .join("honk-core.lock")
 }
 
 /// [honk-android] 当进程处于根 cgroup（Android 常见）时，自动开启 memory 子树控制并迁入独立叶子 cgroup，
@@ -636,7 +609,11 @@ fn unescape_proc_mount_path(value: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn find_root_mount_in_mountinfo(mountinfo: &str, fstype: &str, required_option: Option<&str>) -> Option<PathBuf> {
+fn find_root_mount_in_mountinfo(
+    mountinfo: &str,
+    fstype: &str,
+    required_option: Option<&str>,
+) -> Option<PathBuf> {
     mountinfo.lines().find_map(|line| {
         let (left, right) = line.split_once(" - ")?;
         let mut right_fields = right.split_whitespace();
@@ -653,109 +630,110 @@ fn find_root_mount_in_mountinfo(mountinfo: &str, fstype: &str, required_option: 
             }
         }
         let mut left_fields = left.split_whitespace();
-        let root = unescape_proc_mount_path(left_fields.nth(3)?)?;
-        let mount = unescape_proc_mount_path(left_fields.next()?)?;
-        (root == std::path::Path::new("/")).then_some(mount)
+        if left_fields.nth(3)? != "/" {
+            return None;
+        }
+        unescape_proc_mount_path(left_fields.next()?)
     })
 }
 
 #[cfg(target_os = "linux")]
-fn cgroup_dir_is_available_for_self(dir: &std::path::Path, pid: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            return false;
+fn prepare_leaf_cgroup(dir: &Path, pid: u32) -> std::io::Result<bool> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => return Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.file_type()?.is_dir() {
+            return Ok(false);
         }
     }
-    let Ok(procs) = std::fs::read_to_string(dir.join("cgroup.procs")) else {
-        return true;
-    };
+    let procs = std::fs::read_to_string(dir.join("cgroup.procs"))?;
     let pid_text = pid.to_string();
-    procs
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .all(|line| line == pid_text)
+    Ok(procs.split_whitespace().all(|member| member == pid_text))
 }
 
 #[cfg(target_os = "linux")]
-fn prune_empty_honk_sibling_cgroups(root: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn prune_empty_honk_sibling_cgroups(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("honk-") || !entry.file_type().is_ok_and(|k| k.is_dir()) {
+        if !name
+            .to_str()
+            .and_then(|name| name.strip_prefix("honk-"))
+            .is_some_and(|suffix| suffix.parse::<u32>().is_ok())
+            || !entry.file_type()?.is_dir()
+        {
             continue;
         }
         let dir = entry.path();
-        if std::fs::read_to_string(dir.join("cgroup.procs"))
-            .is_ok_and(|procs| procs.trim().is_empty())
-        {
-            let _ = std::fs::remove_dir(&dir);
+        let procs = std::fs::read_to_string(dir.join("cgroup.procs"))?;
+        if procs.trim().is_empty() {
+            std::fs::remove_dir(dir)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn assign_leaf_cgroup(mount: &std::path::Path, pid: u32) -> anyhow::Result<PathBuf> {
-    prune_empty_honk_sibling_cgroups(mount);
-    let primary = mount.join("honk");
-    let target = if !primary.exists() {
-        std::fs::create_dir(&primary)?;
-        primary
-    } else if cgroup_dir_is_available_for_self(&primary, pid) {
-        primary
-    } else {
-        let fallback = mount.join(format!("honk-{pid}"));
-        if !fallback.exists() {
-            std::fs::create_dir(&fallback)?;
-        }
-        fallback
-    };
+fn assign_leaf_cgroup(mount: &Path, pid: u32) -> anyhow::Result<PathBuf> {
+    if let Err(error) = prune_empty_honk_sibling_cgroups(mount) {
+        tracing::debug!(%error, "could not prune unused honk cgroups");
+    }
+    let mut target = mount.join("honk");
+    if !prepare_leaf_cgroup(&target, pid)? {
+        target = mount.join(format!("honk-{pid}"));
+        anyhow::ensure!(
+            prepare_leaf_cgroup(&target, pid)?,
+            "dedicated cgroup {} is occupied",
+            target.display()
+        );
+    }
     std::fs::write(target.join("cgroup.procs"), format!("{pid}\n"))?;
     Ok(target)
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_dedicated_cgroup_in(
-    proc_self: &std::path::Path,
-    pid: u32,
-) -> anyhow::Result<Option<PathBuf>> {
+fn ensure_dedicated_cgroup_in(proc_self: &Path, pid: u32) -> anyhow::Result<Option<PathBuf>> {
     let membership = std::fs::read_to_string(proc_self.join("cgroup"))?;
-    let mountinfo = std::fs::read_to_string(proc_self.join("mountinfo"))?;
-
     let v2_member = membership.lines().find_map(|line| line.strip_prefix("0::"));
-    if let Some(member) = v2_member {
-        if member.trim() != "/" {
-            return Ok(None);
-        }
-        if let Some(mount) = find_root_mount_in_mountinfo(&mountinfo, "cgroup2", None) {
-            let controllers = std::fs::read_to_string(mount.join("cgroup.controllers"))
-                .unwrap_or_default();
-            if controllers.split_whitespace().any(|c| c == "memory") {
-                let subtree = std::fs::read_to_string(mount.join("cgroup.subtree_control"))
-                    .unwrap_or_default();
-                if !subtree.split_whitespace().any(|c| c == "memory") {
-                    std::fs::write(mount.join("cgroup.subtree_control"), "+memory\n")?;
+    if v2_member.is_some_and(|member| member != "/") {
+        return Ok(None);
+    }
+    let v1_memory_root = membership.lines().any(|line| {
+        let Some((id, rest)) = line.split_once(':') else {
+            return false;
+        };
+        id != "0"
+            && rest.split_once(':').is_some_and(|(controllers, member)| {
+                member == "/" && controllers.split(',').any(|name| name == "memory")
+            })
+    });
+    if v2_member.is_none() && !v1_memory_root {
+        return Ok(None);
+    }
+
+    let mountinfo = std::fs::read_to_string(proc_self.join("mountinfo"))?;
+    if v2_member.is_some()
+        && let Some(mount) = find_root_mount_in_mountinfo(&mountinfo, "cgroup2", None)
+    {
+        match std::fs::read_to_string(mount.join("cgroup.controllers")) {
+            Ok(controllers) if controllers.split_whitespace().any(|name| name == "memory") => {
+                let subtree = mount.join("cgroup.subtree_control");
+                let enabled = std::fs::read_to_string(&subtree)?;
+                if !enabled.split_whitespace().any(|name| name == "memory") {
+                    std::fs::write(subtree, "+memory\n")?;
                 }
                 return assign_leaf_cgroup(&mount, pid).map(Some);
             }
+            Ok(_) => {}
+            Err(error) if v1_memory_root => {
+                tracing::debug!(%error, "cannot read cgroup v2 controllers; checking v1 memory");
+            }
+            Err(error) => return Err(error.into()),
         }
     }
-
-    let v1_memory_root = membership.lines().any(|line| {
-        let mut parts = line.splitn(3, ':');
-        let Some(id) = parts.next() else { return false };
-        let Some(controllers) = parts.next() else { return false };
-        let Some(member) = parts.next() else { return false };
-        id != "0"
-            && controllers.split(',').any(|c| c == "memory")
-            && member.trim() == "/"
-    });
     if v1_memory_root
         && let Some(mount) = find_root_mount_in_mountinfo(&mountinfo, "cgroup", Some("memory"))
     {
@@ -922,11 +900,13 @@ fn instance_lock(mock_mode: bool) -> anyhow::Result<Option<nix::fcntl::Flock<std
         return Ok(None);
     }
     // /run, not the bpffs pin root, which rejects regular files.
-    acquire_instance_lock(
-        std::path::Path::new(instance_lock_path().as_str()),
-        std::time::Duration::from_secs(240),
-    )
-    .map(Some)
+    let path = instance_lock_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| {
+            anyhow::anyhow!("create instance lock directory {}: {error}", dir.display())
+        })?;
+    }
+    acquire_instance_lock(&path, std::time::Duration::from_secs(240)).map(Some)
 }
 
 /// Returns whether NFQUEUE was requested but disabled because it is unavailable.
@@ -966,11 +946,6 @@ fn probe_runtime_data_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     std::fs::create_dir_all(path)?;
-    if !std::fs::metadata(path)?.is_dir() {
-        return Err(std::io::Error::other(
-            "runtime data path is not a directory",
-        ));
-    }
 
     let probe = path.join(format!(
         ".honk-write-probe-{}",
@@ -1352,50 +1327,41 @@ const BOXPROXY_CONFIG_WRITE_OVERRIDE: &str =
 /// launches `honk` via a generated `run/state/config/startup-config.dae` copy
 /// with an appended `config_write: false` override block.
 #[cfg(feature = "native-api")]
-fn resolve_boxproxy_source_config(
-    startup_config: &std::path::Path,
-    data_dir: &std::path::Path,
-) -> Option<PathBuf> {
-    if startup_config.file_name().and_then(|n| n.to_str()) != Some("startup-config.dae") {
+fn resolve_boxproxy_source_config(startup_config: &Path, data_dir: &Path) -> Option<PathBuf> {
+    if startup_config.file_name()? != "startup-config.dae" {
         return None;
     }
     let startup_text = std::fs::read_to_string(startup_config).ok()?;
-    if !startup_text
+    let body = startup_text
         .trim_end()
-        .ends_with(BOXPROXY_CONFIG_WRITE_OVERRIDE)
-    {
-        return None;
-    }
-    let honk_dir = data_dir.parent()?;
-    let mut candidates = Vec::new();
-    let default_cfg = honk_dir.join("config.dae");
-    if default_cfg.is_file() {
-        candidates.push(default_cfg);
-    }
-    if let Ok(entries) = std::fs::read_dir(honk_dir) {
-        let mut others: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dae"))
-                    && !candidates.contains(path)
+        .strip_suffix(BOXPROXY_CONFIG_WRITE_OVERRIDE)?
+        .trim_end();
+    let data_override = format!("global {{\n    data_dir: '{}'\n}}", data_dir.to_str()?);
+    let without_data_override = body.strip_suffix(&data_override).map(str::trim_end);
+    let matches_source = |path: &Path| {
+        path.is_file()
+            && std::fs::read_to_string(path).is_ok_and(|source| {
+                let source = source.trim_end();
+                !source.is_empty() && (body == source || without_data_override == Some(source))
             })
-            .collect();
-        others.sort();
-        candidates.extend(others);
+    };
+    let honk_dir = data_dir.parent()?;
+    let default_cfg = honk_dir.join("config.dae");
+    if matches_source(&default_cfg) {
+        return Some(default_cfg);
     }
-    for candidate in candidates {
-        let Ok(source_text) = std::fs::read_to_string(&candidate) else {
-            continue;
-        };
-        let prefix = source_text.trim_end();
-        if !prefix.is_empty() && startup_text.starts_with(prefix) {
-            return Some(candidate);
-        }
-    }
-    None
+    let mut others: Vec<_> = std::fs::read_dir(honk_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path != &default_cfg
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dae"))
+        })
+        .collect();
+    others.sort_unstable();
+    others.into_iter().find(|path| matches_source(path))
 }
 
 /// On Android, auto-promote `--store file` to `--store db` when the user's
@@ -1407,25 +1373,27 @@ fn maybe_upgrade_android_store(cli: &mut Cli) {
     if cli.store != ConfigStore::File {
         return;
     }
-    let default_data_dir = std::path::Path::new(honk_config::paths::DEFAULT_DATA_DIR);
     let boxproxy_source = resolve_boxproxy_source_config(&cli.config, &cli.data_dir);
-    let candidate = boxproxy_source.as_deref().unwrap_or(cli.config.as_path());
-    let Ok(peek) = load_operator_config(&candidate.to_string_lossy(), &mut Vec::new()) else {
+    let candidate = boxproxy_source.as_deref().unwrap_or(&cli.config);
+    let Ok(path) = config_path_str(candidate) else {
         return;
     };
-    if !(peek.experimental.native_api.enabled
-        && peek.experimental.native_api.config_write
-        && peek.experimental.native_api.admin_authorized())
-    {
+    let peek = match load_operator_config(path, &mut Vec::new()) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::debug!(%error, "skipping automatic configuration store upgrade");
+            return;
+        }
+    };
+    let native = &peek.experimental.native_api;
+    if !native.enabled || !native.config_write || !native.admin_authorized() {
         return;
     }
-    let declared = std::path::Path::new(&peek.global.data_dir);
-    if cli.data_dir == default_data_dir && !peek.global.data_dir.is_empty() {
-        cli.data_dir = declared.to_path_buf();
-    }
-    // Fail safe: only auto-promote when `global.data_dir` matches `--data-dir`
-    // or was left at its default `/var/lib/honk` (which `apply_daemon_data_dir` adopts).
-    if declared != cli.data_dir && declared != default_data_dir {
+    let default_data_dir = Path::new(honk_config::paths::DEFAULT_DATA_DIR);
+    let declared = Path::new(&peek.global.data_dir);
+    if cli.data_dir == default_data_dir {
+        cli.data_dir = peek.global.data_dir.into();
+    } else if declared != default_data_dir && declared != cli.data_dir {
         return;
     }
     if let Some(source) = boxproxy_source {
@@ -1434,22 +1402,23 @@ fn maybe_upgrade_android_store(cli: &mut Cli) {
     cli.store = ConfigStore::Db;
 }
 
-#[allow(unused_mut)]
-pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
+pub async fn run(cli: Cli) -> anyhow::Result<()> {
     cli.validate_object_option()?;
-    ensure_android_ca_certs_env();
+    let mut diagnostics = Vec::new();
     if cli.test_config {
-        let mut diagnostics = Vec::new();
-        let config = load_operator_config(cli.config.to_str().unwrap(), &mut diagnostics)?;
-        config.validate()?;
+        load_operator_config(config_path_str(&cli.config)?, &mut diagnostics)?;
         println!("configuration file {} test is successful", cli.config.display());
         return Ok(());
     }
+    let has_var_lib = Path::new("/var/lib").is_dir();
     #[cfg(feature = "native-api")]
-    if !std::path::Path::new("/var/lib").is_dir() {
-        maybe_upgrade_android_store(&mut cli);
-    }
-    let mut diagnostics = Vec::new();
+    let cli = {
+        let mut cli = cli;
+        if !has_var_lib {
+            maybe_upgrade_android_store(&mut cli);
+        }
+        cli
+    };
     #[cfg(feature = "native-api")]
     let load = {
         let source = native_api::store::startup::DaemonSource::new();
@@ -1474,7 +1443,7 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
          diagnostics: &mut Vec<DetailedDiagnostic>,
          _: &mut dyn FnMut(&Config) -> anyhow::Result<()>|
          -> anyhow::Result<_> {
-            let config = load_operator_config(cli.config.to_str().unwrap(), diagnostics)?;
+            let config = load_operator_config(config_path_str(&cli.config)?, diagnostics)?;
             anyhow::ensure!(
                 !config.experimental.native_api.enabled,
                 "native-api feature is required"
@@ -1509,20 +1478,16 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
         #[cfg(not(feature = "dns-syslog"))]
         audit::validate_config(&config.global)?;
         claim_packet(&config)?;
-        let requested_data_dir = if config.global.data_dir == honk_config::paths::DEFAULT_DATA_DIR
-            && cli.data_dir != std::path::Path::new(honk_config::paths::DEFAULT_DATA_DIR)
-        {
+        let requested_data_dir = if config.global.data_dir != honk_config::paths::DEFAULT_DATA_DIR {
+            PathBuf::from(&config.global.data_dir)
+        } else if cli.data_dir != Path::new(honk_config::paths::DEFAULT_DATA_DIR) || has_var_lib {
             cli.data_dir.clone()
-        } else if config.global.data_dir == honk_config::paths::DEFAULT_DATA_DIR
-            && !std::path::Path::new("/var/lib").is_dir()
-        {
+        } else {
             cli.config
                 .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.join("data"))
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| parent.join("data"))
                 .unwrap_or_else(|| PathBuf::from(&config.global.data_dir))
-        } else {
-            PathBuf::from(&config.global.data_dir)
         };
         let (runtime_data_dir, data_dir_creation_error) =
             prepare_runtime_data_dir(&requested_data_dir)?;
@@ -1840,7 +1805,7 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
     control_plane
         .install_startup_diagnostics(startup_diagnostics)
         .await;
-    control_plane.set_log_file_override(cli.log_file.clone(), log_file_path);
+    control_plane.set_log_file_override(cli.log_file, log_file_path);
     #[cfg(feature = "legacy-tc")]
     control_plane.set_iface_watcher(interface_handoff.map(|handoff| {
         ebpf::real::IfaceWatcher::spawn(
@@ -1861,7 +1826,7 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
     // `experimental.cache_file` enabled, imports a legacy cache.db, restores
     // Selector choices, and wires change persistence into the group manager.
     control_plane
-        .init_cache_db(state_db.clone(), Some(legacy_cache))
+        .init_cache_db(state_db, Some(legacy_cache))
         .await;
 
     #[cfg(feature = "clash-api")]
@@ -1947,11 +1912,11 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
                         .expect("datapath flags writer started above"),
                     control: Some(control_plane.control_client()),
                     ui_download: control_plane.ui_download_handle(),
-                    secret: clash_cfg.secret.clone(),
+                    secret: clash_cfg.secret,
                     connection_pool: control_plane.connection_pool(),
                     external_ui,
 
-                    log_handle: clash_log_handle.clone(),
+                    log_handle: clash_log_handle,
                     dns_service: control_plane.dns_service(),
                     stream_samplers,
                 });
@@ -1994,7 +1959,7 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
 
     // SIGHUP handler: reload configuration from disk and push it to the
     // control plane without interrupting established connections.
-    let config_path = cli.config.clone();
+    let config_path = cli.config;
     let reload_tx = cmd_tx.clone();
     let mut activation =
         configuration::Activation::new(reload_tx.clone(), reload_subscription_supervisor);
@@ -2019,10 +1984,9 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 continue;
             }
             let mut diagnostics = Vec::new();
-            let result = load_operator_config(
-                config_path.to_str().unwrap_or("/etc/honk/config.dae"),
-                &mut diagnostics,
-            );
+            let result = config_path_str(&config_path).and_then(|path| {
+                load_operator_config(path, &mut diagnostics).map_err(anyhow::Error::from)
+            });
             report_detailed_diagnostics(&diagnostics);
             match result {
                 Ok(mut new_config) => {
@@ -2597,6 +2561,22 @@ mod startup_lifecycle_tests {
         assert!(!rendered.contains("configuration validation failed"));
     }
 
+    #[tokio::test]
+    async fn boxproxy_test_rejects_non_utf8_without_rewriting_the_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let cli = Cli::try_parse_from([
+            OsStr::new("honk-core"),
+            OsStr::new("-t"),
+            OsStr::new("-f"),
+            OsStr::from_bytes(b"config-\xff.dae"),
+        ])
+        .unwrap();
+        let error = super::run(cli).await.unwrap_err();
+        assert!(error.to_string().contains("UTF-8"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn dedicated_cgroup_migrates_from_root_cgroup2_and_avoids_occupied_primary() {
@@ -2645,6 +2625,11 @@ mod startup_lifecycle_tests {
             std::fs::read_to_string(cg2.join("honk-4242/cgroup.procs")).unwrap(),
             "4242\n"
         );
+
+        let occupied = isolated.join("cgroup.procs");
+        std::fs::write(&occupied, "5150\n").unwrap();
+        assert!(super::ensure_dedicated_cgroup_in(&proc_self, 4242).is_err());
+        assert_eq!(std::fs::read_to_string(occupied).unwrap(), "5150\n");
 
         // Existing systemd/service cgroup is left untouched.
         std::fs::write(proc_self.join("cgroup"), "0::/system.slice/honk.service\n").unwrap();

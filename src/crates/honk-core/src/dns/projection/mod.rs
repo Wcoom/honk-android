@@ -116,7 +116,7 @@ const CACHE_HIT_COALESCE: Duration = Duration::from_secs(1);
 
 /// Owner state last applied under its committed generation and state lock.
 struct CacheHitHint {
-    cache_revision: Option<u64>,
+    cache_revision: u64,
     structure: u64,
     generation: u64,
     ips: Box<[IpAddr]>,
@@ -222,17 +222,9 @@ impl PacketDomainBitmap {
     }
 }
 
-fn check_packet_authority(
-    state: &DesiredState,
-    router: &Router,
-    generation: u64,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        state.snapshot.generation() == generation
-            && state.snapshot.matcher.policy_fingerprint() == router.policy_fingerprint(),
-        "packet DNS projection generation does not match routing authority"
-    );
-    Ok(())
+fn packet_authority_matches(state: &DesiredState, router: &Router, generation: u64) -> bool {
+    state.snapshot.generation() == generation
+        && state.snapshot.matcher.policy_fingerprint() == router.policy_fingerprint()
 }
 
 pub(crate) struct PreparedProjectionPublication<'a> {
@@ -365,7 +357,10 @@ impl RoutingProjection {
         generation: u64,
     ) -> anyhow::Result<PacketDomainBitmap> {
         let mut state = self.state.lock();
-        check_packet_authority(&state, router, generation)?;
+        anyhow::ensure!(
+            packet_authority_matches(&state, router, generation),
+            "packet DNS projection generation does not match routing authority"
+        );
         let ip = ip.to_canonical();
         let bitmap = state.bitmap(ip);
         Ok(PacketDomainBitmap {
@@ -382,10 +377,10 @@ impl RoutingProjection {
         generation: u64,
     ) -> Option<DomainFacts> {
         let mut state = self.state.lock();
-        if check_packet_authority(&state, router, generation).is_err() {
+        if !packet_authority_matches(&state, router, generation) {
             return None;
         }
-        state.bitmap(ip)
+        state.bitmap(ip.to_canonical())
     }
 
     #[cfg(test)]
@@ -454,6 +449,7 @@ impl RoutingProjection {
         if complete && let Some((pre, family, domain, revision, expiry, applied_at)) = hint {
             let state = self.state.lock();
             if !retired()
+                && state.snapshot.generation() == snapshot.generation()
                 && self.structure.load(Ordering::Acquire) == pre
                 && let Some((name, owner)) = state.cache_hit_owner(family, domain)
                 && owner.cache_revision == Some(revision)
@@ -468,7 +464,7 @@ impl RoutingProjection {
                     Arc::clone(name),
                     CacheHitHint {
                         structure: pre,
-                        cache_revision: Some(revision),
+                        cache_revision: revision,
                         generation: snapshot.generation(),
                         ips: owner.ips.iter().copied().collect(),
                         expires_at: expiry,
@@ -494,21 +490,20 @@ impl RoutingProjection {
             family,
             ips,
             expires_at,
-            source,
-            ..
+            source: ProjectionSource::CacheEntry(revision),
         } = observation
         {
-            let now = tokio::time::Instant::now();
             if self.hints[family as usize].get(domain).is_some_and(|hint| {
+                let now = tokio::time::Instant::now();
                 hint.structure == self.structure.load(Ordering::Acquire)
                     && hint.generation == snapshot.generation()
-                    && hint.cache_revision.is_some()
-                    && hint.cache_revision == source.cache_revision()
+                    && hint.cache_revision == revision
                     && now < expires_at
-                    && now < hint.expires_at
                     && now.saturating_duration_since(hint.applied_at) < CACHE_HIT_COALESCE
-                    && expires_at <= hint.expires_at
-                    && expires_at + CACHE_HIT_COALESCE >= hint.expires_at
+                    && hint
+                        .expires_at
+                        .checked_duration_since(expires_at)
+                        .is_some_and(|shortening| shortening <= CACHE_HIT_COALESCE)
                     && state::same_address_set(hint.ips.iter(), ips)
             }) {
                 return true;

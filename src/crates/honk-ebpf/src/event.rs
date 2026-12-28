@@ -154,13 +154,28 @@ pub fn send_dae_event(
         e.dport = dport;
 
         if let Some(p) = pname {
-            e.pname.copy_from_slice(p);
+            let dst = e.pname.as_mut_ptr();
+            unsafe {
+                for i in 0..16 {
+                    core::ptr::write_volatile(dst.add(i), p[i]);
+                }
+            }
         }
         if let Some(s) = sip {
-            e.sip.copy_from_slice(s);
+            let dst = e.sip.as_mut_ptr();
+            unsafe {
+                for i in 0..4 {
+                    core::ptr::write_volatile(dst.add(i), s[i]);
+                }
+            }
         }
         if let Some(d) = dip {
-            e.dip.copy_from_slice(d);
+            let dst = e.dip.as_mut_ptr();
+            unsafe {
+                for i in 0..4 {
+                    core::ptr::write_volatile(dst.add(i), d[i]);
+                }
+            }
         }
 
         reservation.submit(0);

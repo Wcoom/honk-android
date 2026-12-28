@@ -1,6 +1,6 @@
 use super::handoff::RetireAck;
 use super::overall_dial_timeout;
-use super::routing::{PacketRoutingSnapshot, build_connection_info};
+use super::routing::{PacketRoutingSnapshot, RuleOrigin, build_connection_info};
 use crate::control::dns_control::PacketDnsScopeRetired;
 use crate::control::netstack::{AuxiliaryWork, FlowIo};
 use crate::control::packet_endpoint::run_until_auxiliary_pause;
@@ -23,7 +23,7 @@ use super::observation::{ConnectionObservation, RouteTraceSlot};
 mod dial;
 mod direct_relay;
 mod input;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 mod physical;
 mod score;
 mod terminal;
@@ -87,7 +87,6 @@ enum TcpOwner<'a, 'b> {
     Worker(
         &'a mut worker::WorkerTcp<'b>,
         honk_netstack::MemoryReservation,
-        Option<honk_netstack::MemoryReservation>,
     ),
 }
 
@@ -223,7 +222,8 @@ impl ControlPlaneHandle {
     /// leaves (sub-group tags carry no probe state) and its exit, whose death
     /// empties the group too.
     pub(super) fn probe_unavailable_group(&self, group: &str) {
-        let group_manager = self.published.load().group_manager.clone();
+        let published = self.published.load();
+        let group_manager = &published.group_manager;
         for node in group_manager.leaf_nodes_in_group(group) {
             self.alive_set.notify_check_tcp(node.id);
         }
@@ -409,9 +409,8 @@ impl ControlPlaneHandle {
             TcpOwner::Direct(relay, credit) => (Some(relay), Some(credit), None),
             TcpOwner::Auxiliary(binding, cancel) => (None, None, Some((binding, cancel))),
             #[cfg(packet_datapath)]
-            TcpOwner::Worker(w, copy, sniff) => {
+            TcpOwner::Worker(w, copy) => {
                 copy_credit = Some(copy);
-                sniff_credit = sniff;
                 let credit = w.completion_credit.take();
                 worker = Some(w);
                 (None, credit, None)
@@ -450,15 +449,16 @@ impl ControlPlaneHandle {
         if let Some(app) = &app {
             app.attribute(observation.flow());
         }
-        let native_observer = observation
-            .flow()
-            .and_then(|flow| flow.observer(self.published.load().generation, None, "dial_target"));
+        let native_observer =
+            observation.observer(|| self.published.load().generation, "dial_target");
         let mut terminal = None;
         let mut close = self
             .connection_tracker
             .is_enabled()
             .then(|| CloseCompletion(CloseSignal::new()));
         let close_signal = close.as_ref().map(|close| Arc::clone(&close.0));
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let in_worker_relay = std::sync::atomic::AtomicBool::new(false);
         let result = {
             let operation = async {
                 let (mut flow, mut handoff) = match input {
@@ -479,8 +479,10 @@ impl ControlPlaneHandle {
                         None,
                     ),
                 };
-                #[cfg(target_os = "linux")]
-                if let Some(local) = flow.local() {
+                #[cfg(packet_datapath)]
+                if flow.bare_stream().is_none()
+                    && let Some(local) = flow.local()
+                {
                     local.wait_established().await?;
                 }
                 let stream = flow.packet_stream();
@@ -567,13 +569,13 @@ impl ControlPlaneHandle {
                     #[cfg(all(feature = "embedded", packet_datapath))]
                     if app_direct_dns && original_dst.port() != 53 {
                         if let Some(stream) = flow.bare_stream() {
-                            stream.refuse_syn(honk_netstack::Refuse::Rst);
+                            stream.refuse_syn(honk_netstack::Refuse::Rst).await;
                         }
                         terminal = Some(TcpTerminal::PolicyBlock);
                         return Ok(());
                     }
                     if let Some(stream) = flow.bare_stream() {
-                        stream.decide_syn(None, || true)?;
+                        stream.decide_syn(None, || true).await?;
                     }
                     if app_direct_dns {
                         #[cfg(all(feature = "embedded", packet_datapath))]
@@ -649,24 +651,19 @@ impl ControlPlaneHandle {
                 skip_sniff |= pinned_route
                     .as_ref()
                     .is_some_and(|route| route.final_before_sniff());
-                if let Some(ref ho) = handoff {
-                    let final_handoff = matches!(
-                        ho.outbound,
-                        x if x == OutboundIndex::Direct as u8
-                            || x == OutboundIndex::Block as u8
-                            || x == OutboundIndex::MustRules as u8
-                    ) || (ho.must != 0
-                        && ho.outbound != OutboundIndex::ControlPlaneRouting as u8);
-                    if !skip_sniff && final_handoff {
+                if !skip_sniff && let Some(ho) = &handoff {
+                    if ho.outbound != OutboundIndex::ControlPlaneRouting as u8
+                        && Self::handoff_final_before_sniff(ho)
+                    {
                         debug!(
                             "Skip TCP sniffing by final eBPF handoff for {} (outbound={})",
                             original_dst, ho.outbound
                         );
                         skip_sniff = true;
-                    }
-                    let cache_key = (original_dst, ho.outbound);
-                    let now = std::time::Instant::now();
-                    if !skip_sniff && self.tcp_sniff_neg_cache.should_skip_sniff(&cache_key, now) {
+                    } else if self.tcp_sniff_neg_cache.should_skip_sniff(
+                        &(original_dst, ho.outbound),
+                        std::time::Instant::now(),
+                    ) {
                         debug!("Skip TCP sniffing by negative cache for {}", original_dst);
                         skip_sniff = true;
                     }
@@ -676,7 +673,7 @@ impl ControlPlaneHandle {
                     sniffing::SniffResult::unknown()
                 } else {
                     if let Some(stream) = flow.bare_stream() {
-                        stream.decide_syn(None, || true)?;
+                        stream.decide_syn(None, || true).await?;
                     }
                     flow.sniff().await?
                 };
@@ -696,7 +693,7 @@ impl ControlPlaneHandle {
                     .apply_domain_reality_check(
                         &published.config,
                         checked_mode,
-                        sniff_result.domain.clone(),
+                        sniff_result.domain.as_deref(),
                         original_dst.ip(),
                         client_addr,
                     )
@@ -745,7 +742,7 @@ impl ControlPlaneHandle {
                 let mut admitted_mode = None;
                 let mut syn_mode = None;
                 let mut _routing_memory = None;
-                let (mut route, rule_generation) = if let Some(mut snapshot) = pinned_route {
+                let (mut route, rule_origin) = if let Some(mut snapshot) = pinned_route {
                     if !flow.is_kernel()
                         && let Err(error) = self
                             .route_packet_with_sniffed(
@@ -772,7 +769,12 @@ impl ControlPlaneHandle {
                     }
                     admitted_mode = Some(snapshot.mode);
                     _routing_memory = snapshot.memory;
-                    (snapshot.decision, published.generation)
+                    let origin = if flow.is_kernel() {
+                        RuleOrigin::Kernel
+                    } else {
+                        RuleOrigin::Routing(published.generation)
+                    };
+                    (snapshot.decision, origin)
                 } else {
                     self.prepare_routing(
                         &published,
@@ -790,9 +792,9 @@ impl ControlPlaneHandle {
                     .as_ref()
                     .is_some_and(crate::mode::ModeState::is_direct)
                     || (route.outbound == "direct" && route.matched_rule.is_some());
-                let rule_traffic = route.rule_traffic(rule_generation);
                 observation.routed(&mut route);
-                let routed_outbound = route.outbound.clone();
+                let (rule_traffic, native_rule) =
+                    self.connection_rules(&route, rule_origin, &observation);
                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
                 let matched_rule = route.matched_rule.take();
                 let kernel_group = handoff_group
@@ -844,22 +846,11 @@ impl ControlPlaneHandle {
                 let generation_config = &published.config;
                 let generation_group_manager = &published.group_manager;
                 let runtime_generation = Arc::clone(&published.runtime_registry);
-                let pinned_native = published
-                    .catalog
-                    .as_ref()
-                    .filter(|_| {
-                        observation.is_recording()
-                            || close.is_some()
-                            || mode_decision.group_id.is_some()
-                    })
-                    .map(|catalog| (published.generation, Arc::clone(catalog)));
+                let catalog = published.catalog.as_ref();
                 let mode_constraint = if mode_decision.group_id.as_ref().is_some_and(|expected| {
-                    pinned_native
-                        .as_ref()
-                        .and_then(|(_, catalog)| catalog.groups.get(&outbound_name))
-                        != Some(expected)
+                    catalog.and_then(|c| c.groups.get(&outbound_name)) != Some(expected)
                 }) {
-                    crate::control::reload::OutboundConstraint::Unavailable
+                    OutboundConstraint::Unavailable
                 } else {
                     mode_constraint
                 };
@@ -869,11 +860,8 @@ impl ControlPlaneHandle {
                 let mut outbound_guard = Some(self.stats.track_outbound(Arc::clone(&outbound)));
                 let observed_id = observation.flow().map(|flow| flow.key);
                 flow.hold_packet_completion(&mut close, &mut outbound_guard, observed_id, credit)?;
-                let close_catalog = pinned_native
-                    .as_ref()
-                    .map(|(_, catalog)| Arc::clone(catalog));
-                if let Some((generation, catalog)) = &pinned_native {
-                    observation.pin_selection(*generation, catalog, generation_config);
+                if let Some(catalog) = catalog {
+                    observation.pin_selection(published.generation, catalog, generation_config);
                 }
                 let selection_observer = observation.selection_observer();
                 let mut plan = {
@@ -890,34 +878,40 @@ impl ControlPlaneHandle {
                     observation.observe_tcp_plan(selection_observer.as_ref(), select)
                 };
                 let current = || {
-                    self.published.routing_current(&published)
-                        && !runtime_generation.is_shutdown()
-                        && syn_mode.as_ref().is_none_or(|pinned| {
-                            self.mode_state
-                                .as_ref()
-                                .and_then(|m| m.try_read())
-                                .is_some_and(|now| *now == *pinned)
-                        })
+                    let live = self.published.clone();
+                    let expected = Arc::clone(&published);
+                    let mode = self.mode_state.clone();
+                    let pinned = syn_mode.clone();
+                    move || {
+                        live.routing_current(&expected)
+                            && !expected.runtime_registry.is_shutdown()
+                            && pinned.as_ref().is_none_or(|pinned| {
+                                mode.as_ref()
+                                    .and_then(|m| m.try_read())
+                                    .is_some_and(|now| *now == *pinned)
+                            })
+                    }
                 };
                 // Inspect the actual selection before truncation. Never infer the
                 // builtin from the winning leaf of a group, chain or retry.
                 let held = if skip_sniff && let Some(stream) = flow.bare_stream() {
                     let defer = positive_direct
                         && mode_builtin == Some(OutboundIndex::Direct)
-                        && domain.is_none()
                         && stream.local_addr() == original_dst
                         && plan.mode == SelectionPlanMode::Authoritative
                         && matches!(plan.candidates.as_slice(), [sole] if sole.feedback.is_none()
                         && sole.target.node.id == honk_config::config::DIRECT_NODE_ID
                         && self.proxy_registry.can_handoff_packet_direct(&runtime_generation, &sole.target));
-                    stream.decide_syn(
-                        defer.then_some(
-                            overall_dial_timeout
-                                .min(connect_timeout.saturating_mul(3))
-                                .min(BARE_MAX_DEFERRED),
-                        ),
-                        current,
-                    )?
+                    stream
+                        .decide_syn(
+                            defer.then_some(
+                                overall_dial_timeout
+                                    .min(connect_timeout.saturating_mul(3))
+                                    .min(BARE_MAX_DEFERRED),
+                            ),
+                            current(),
+                        )
+                        .await?
                 } else {
                     None
                 };
@@ -938,7 +932,6 @@ impl ControlPlaneHandle {
                     );
                     self.probe_unavailable_group(&outbound_name);
                     self.stats.record_error(&outbound_name, outbound_kind);
-                    drop(outbound_guard);
                     terminal = Some(TcpTerminal::NoAvailableNodes);
                     return Ok(());
                 }
@@ -952,14 +945,14 @@ impl ControlPlaneHandle {
                         )) {
                     None
                 } else {
-                    domain.map(str::to_owned)
+                    domain
                 };
                 observation.tcp_dial_mode(
                     dial_mode,
                     &sniff_result,
                     domain_verification,
                     &plan.candidates,
-                    target_domain.as_deref(),
+                    target_domain,
                 );
 
                 if let Some(flow) = observation.flow() {
@@ -980,7 +973,7 @@ impl ControlPlaneHandle {
                     let dial = self.race_candidates(
                         &plan.candidates,
                         original_dst,
-                        target_domain.as_deref(),
+                        target_domain,
                         &outbound_name,
                         outbound_kind,
                         route.mark.and_then(honk_outbound::proxy::DirectMark::new),
@@ -1021,7 +1014,7 @@ impl ControlPlaneHandle {
                     };
                     // The worker cannot attach in SynReceived. Publish neither
                     // admission nor a connected observation if the commit lost.
-                    if let Err(reason) = stream.finish_syn(outcome, current) {
+                    if let Err(reason) = stream.finish_syn(outcome, current()).await {
                         terminal = Some(
                             if matches!(reason, StreamError::TimedOut)
                                 && matches!(raced, Ok((None, Some(DialFailure::Deadline))))
@@ -1034,16 +1027,12 @@ impl ControlPlaneHandle {
                         return Ok(());
                     }
                 }
-                let (winner, row) = match raced {
-                    Ok((Some(winner), _)) => {
+                let (winner, row) = match raced? {
+                    (Some(winner), _) => {
                         let row = plan.candidates.swap_remove(winner.index);
                         (winner, row)
                     }
-                    Err(error) => {
-                        drop(outbound_guard);
-                        return Err(error);
-                    }
-                    Ok((None, _)) => {
+                    (None, _) => {
                         let mut retried = None;
                         if held.is_none()
                             && !cold_urltest
@@ -1056,7 +1045,8 @@ impl ControlPlaneHandle {
                             let original = failed
                                 .feedback
                                 .as_ref()
-                                .and_then(|route| route.origin().ok());
+                                .map(|route| route.origin())
+                                .transpose()?;
                             if original.as_ref().is_some_and(|route| !route.is_current()) {
                                 return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
                             }
@@ -1065,7 +1055,7 @@ impl ControlPlaneHandle {
                             let failed_key = failed.target.key();
                             let context = tcp_score_context(
                                 original_dst,
-                                target_domain.as_deref(),
+                                target_domain,
                                 plan.health_family,
                             );
                             let select = || {
@@ -1102,17 +1092,12 @@ impl ControlPlaneHandle {
                             }
                             retain_tcp_candidates(&mut plan.candidates, 3, Some(failed_key));
                             if !plan.candidates.is_empty() {
-                                retried =
-                                    match race(&plan, retry_deadline, false, &observation).await {
-                                        Ok((retry, _)) => retry.map(|winner| {
-                                            let row = plan.candidates.swap_remove(winner.index);
-                                            (winner, row)
-                                        }),
-                                        Err(error) => {
-                                            drop(outbound_guard);
-                                            return Err(error);
-                                        }
-                                    };
+                                let (retry, _) =
+                                    race(&plan, retry_deadline, false, &observation).await?;
+                                retried = retry.map(|winner| {
+                                    let row = plan.candidates.swap_remove(winner.index);
+                                    (winner, row)
+                                });
                                 if retried.is_none()
                                     && only_block_nodes(
                                         plan.candidates.iter().map(|row| &row.target.node),
@@ -1125,7 +1110,6 @@ impl ControlPlaneHandle {
                         match retried {
                             Some(pair) => pair,
                             None => {
-                                drop(outbound_guard);
                                 if terminal.is_none() {
                                     terminal = Some(
                                         if mode_builtin == Some(OutboundIndex::Block)
@@ -1186,19 +1170,15 @@ impl ControlPlaneHandle {
                         &selection_chain,
                         target.selected_member().1,
                         generation_config,
-                        close_catalog.as_ref().map(|catalog| &catalog.groups),
+                        catalog.map(|catalog| &catalog.groups),
                     );
                     let attribution = self.build_native_attribution(
                         &published,
-                        close_catalog.as_deref(),
-                        &observation,
-                        rule_traffic,
-                        &routed_outbound,
+                        native_rule,
                         &conn_info,
                         &selection_chain,
                         &target,
                         target_domain
-                            .as_ref()
                             .and_then(|_| super::observation::tcp_domain_source(&sniff_result)),
                     );
                     flow.track_if_enabled(
@@ -1211,10 +1191,10 @@ impl ControlPlaneHandle {
                                 matched_rule,
                                 rule_traffic,
                                 &outbound_name,
-                                target_domain.clone(),
+                                target_domain.and(conn_info.domain),
                                 match packet_input {
                                     Some((process, _)) => process.name(),
-                                    None => handoff.as_ref().and_then(|ho| ho.process_name()),
+                                    None => conn_info.process_name,
                                 },
                                 (Arc::clone(&conn_upload), Arc::clone(&conn_download)),
                             )
@@ -1238,7 +1218,7 @@ impl ControlPlaneHandle {
                     network = "tcp",
                     outbound = %outbound_name,
                     dialer = %node.name,
-                    sniffed = target_domain.as_deref().unwrap_or(""),
+                    sniffed = target_domain.unwrap_or(""),
                     ip = %original_dst,
                     dscp = ?dscp_val,
                     src = %client_addr,
@@ -1252,11 +1232,11 @@ impl ControlPlaneHandle {
                     && self
                         .proxy_registry
                         .can_handoff_packet_direct(&runtime_generation, &target);
-                let pool_refill = |domain, generation| dial::TcpPoolRefill {
+                let pool_refill = |generation| dial::TcpPoolRefill {
                     pool: Arc::clone(&self.connection_pool),
                     registry: Arc::clone(&self.proxy_registry),
                     generation,
-                    target: (original_dst, domain),
+                    target: (original_dst, target_domain.map(str::to_owned)),
                     connect_timeout,
                 };
                 #[cfg(packet_datapath)]
@@ -1285,42 +1265,31 @@ impl ControlPlaneHandle {
                 let mut direct_fallback = None;
                 #[cfg(packet_datapath)]
                 let (flow, proxy_stream) = if let Some(worker) = worker.as_deref_mut() {
-                    let selected = (handoff_direct || proxy_relay_node.is_some())
-                        && (flow.is_local()
-                            || (sniff_result.buffered.is_empty() && route_traffic.is_none()));
+                    let selected = handoff_direct || proxy_relay_node.is_some();
                     match flow.try_handoff_reactor(
                         proxy_stream,
                         selected,
                         &conn_progress,
                         flow_meter.is_some(),
                         close_signal.as_ref(),
-                        |_local| {
+                        || {
                             #[cfg(target_os = "linux")]
-                            if _local {
+                            {
                                 direct_fallback = Some(physical::DirectFallback::new(&self.stats));
-                            } else {
-                                self.stats.record_direct_attach_fallback(true);
                             }
                         },
                     ) {
-                        Ok(worker::ReactorHandoff::HandedOff(
-                            flow,
-                            observer,
-                            credit,
-                            tun_lease,
-                        )) => {
+                        Ok(worker::ReactorHandoff::HandedOff(flow, observer, credit)) => {
                             let job = worker::WorkerDirect {
+                                stock_direct: handoff_direct,
                                 runtime_generation: Arc::clone(&runtime_generation),
                                 refill: proxy_relay_node
                                     .filter(|_| replenishes_pool(&outbound_name, &target))
                                     .cloned()
-                                    .map(|node| {
-                                        (pool_refill(target_domain, runtime_generation), node)
-                                    }),
-                                tun_lease,
+                                    .map(|node| (pool_refill(runtime_generation), node)),
                                 flow,
                                 observer,
-                                close: close_signal.clone(),
+                                close: close_signal,
                                 meter: flow_meter,
                                 bare_health: bare_health_owner
                                     .map(|id| (Arc::clone(&self.alive_set), id, health_ipver)),
@@ -1387,7 +1356,7 @@ impl ControlPlaneHandle {
                 conn_progress.first_response = observation.first_response(first_response);
                 conn_progress.on_transfer = accepted_transfer(flow_meter.as_ref());
                 let direct = direct.filter(|_| handoff_direct);
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 let worker_remote = worker
                     .as_deref_mut()
                     .filter(|_| flow.local().is_some())
@@ -1395,6 +1364,7 @@ impl ControlPlaneHandle {
                         worker.remote(
                             copy_credit.take().expect("one worker copy reservation"),
                             flow_meter.as_ref(),
+                            #[cfg(target_os = "linux")]
                             direct_fallback,
                         )
                     });
@@ -1403,6 +1373,11 @@ impl ControlPlaneHandle {
                     && !flow.is_local()
                     && packet_scope.is_some_and(|s| Some(s) == self.buffered_tun_scope);
                 let download = Arc::clone(&conn_progress.download);
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                in_worker_relay.store(
+                    worker_remote.is_some(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let relayed = flow
                     .relay(
                         direct,
@@ -1412,13 +1387,15 @@ impl ControlPlaneHandle {
                         conn_progress,
                         prefix,
                         close_signal.as_ref(),
-                        #[cfg(target_os = "linux")]
+                        #[cfg(packet_datapath)]
                         worker_remote,
                         #[cfg(packet_datapath)]
                         buffered_tun,
                         winner_observer.as_ref(),
                     )
                     .await;
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                in_worker_relay.store(false, std::sync::atomic::Ordering::Relaxed);
                 // Relay buffers are already dropped: release copy credit strictly before retire().
                 copy_credit = None;
                 // A local reset can race auxiliary withdrawal. Only a live Direct join
@@ -1504,19 +1481,13 @@ impl ControlPlaneHandle {
                         }
                     }
                     RelayCompletion::Relayed(Err(e)) => {
-                        let io_err = e.downcast_ref::<std::io::Error>();
-                        if let Some(io_err) = io_err {
-                            if relay::is_ignorable_connection_error(io_err) {
-                                debug!(
-                                    "TCP relay closed for {} -> {}: {}",
-                                    client_addr, original_dst, io_err
-                                );
-                            } else {
-                                debug!(
-                                    "Relay error for {} -> {}: {}",
-                                    client_addr, original_dst, e
-                                );
-                            }
+                        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+                            && relay::is_ignorable_connection_error(io_err)
+                        {
+                            debug!(
+                                "TCP relay closed for {} -> {}: {}",
+                                client_addr, original_dst, io_err
+                            );
                         } else {
                             debug!("Relay error for {} -> {}: {}", client_addr, original_dst, e);
                         }
@@ -1547,7 +1518,7 @@ impl ControlPlaneHandle {
                     }
                 }
                 let refill = (relay_succeeded && replenishes_pool(&outbound_name, &target))
-                    .then(|| (pool_refill(target_domain, runtime_generation), target.node));
+                    .then(|| (pool_refill(runtime_generation), target.node));
                 let _retired = flow
                     .retire(
                         RetireAck {
@@ -1584,7 +1555,17 @@ impl ControlPlaneHandle {
                         .flatten()
                 }
                 #[cfg(all(feature = "embedded", packet_datapath))]
-                None if let Some(app) = &app => app.run(operation).await,
+                None if let Some(app) = &app => {
+                    // Only the worker relay owns cancellation while bound. Dropping its
+                    // future here would bypass the final Score publication before retirement.
+                    let mut operation = operation;
+                    match app.run(&mut operation).await {
+                        None if in_worker_relay.load(std::sync::atomic::Ordering::Relaxed) => {
+                            Some(operation.await)
+                        }
+                        result => result,
+                    }
+                }
                 None => Some(operation.await),
             }
         };
@@ -1647,7 +1628,7 @@ pub(crate) async fn relay_kernel_fixture(
                 flow: None,
             },
             None,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             None,
             #[cfg(packet_datapath)]
             false,

@@ -225,7 +225,6 @@ impl FlowStore {
     /// its own record.
     fn mutate(&self, id: &Uuid, change: impl FnOnce(&mut Record) -> bool) -> bool {
         let mut store = self.inner.lock();
-        let now = Instant::now();
         let Some(record) = store.records.get_mut(id) else {
             return false;
         };
@@ -236,8 +235,8 @@ impl FlowStore {
         if !change(record) {
             return false;
         }
-        let revision = record.summary.revision;
-        if revision == MAX_REVISION {
+        let now = Instant::now();
+        if record.summary.revision == MAX_REVISION {
             let index = store.records.position(id).expect("retained record");
             self.evict(&mut store, index, now, "buffer_overflow");
             return false;
@@ -256,11 +255,7 @@ impl FlowStore {
                     .map_or(ended, |earliest| earliest.min(ended)),
             );
         }
-        if self.enforce_limit(&mut store, now) {
-            store.records.get(id).is_some()
-        } else {
-            true
-        }
+        !self.enforce_limit(&mut store, now) || store.records.get(id).is_some()
     }
 
     pub(crate) fn record_step(&self, id: &Uuid, generation: Option<u64>, data: StepData) -> bool {
@@ -308,17 +303,15 @@ impl FlowStore {
             if size_of::<StepData>() + data.heap_bytes() > MAX_STEP_BYTES {
                 return record.mark_gap(GapReason::BufferOverflow);
             }
-            let changed = (redacted && !record.redacted) || (overflow && !record.overflow);
             record.redacted |= redacted;
             record.overflow |= overflow;
-            let previous_count = record.steps.len();
-            let pushed = record.push_step_at(
+            record.push_step_at(
                 generation.map(|generation| format!("{}:{generation}", self.instance_id)),
                 data,
                 at,
             );
-            accepted = record.steps.len() != previous_count;
-            pushed || changed
+            accepted = true;
+            true
         });
         accepted && retained
     }
@@ -353,7 +346,7 @@ impl FlowStore {
         if store.tombstones.len() == MAX_RECORDS {
             store.tombstones.pop_front();
         }
-        store.tombstones.push_back((record.id().to_owned(), now));
+        store.tombstones.push_back((record.summary.id, now));
     }
 
     /// Expired records give way first, then ended ones, before a live one is
@@ -368,25 +361,34 @@ impl FlowStore {
             return false;
         }
         self.prune(store, now);
-        while over(store) {
-            if store.records.is_empty() {
-                break;
-            }
-            let index = store
+        let mut index = 0;
+        while store.earliest_ended.is_some() && over(store) {
+            let ended = store
                 .records
                 .iter()
-                .position(|record| record.ended.is_some())
-                .unwrap_or(0);
+                .skip(index)
+                .position(|record| record.ended.is_some());
+            let Some(offset) = ended else {
+                store.earliest_ended = None;
+                break;
+            };
+            index += offset;
             self.evict(store, index, now, "buffer_overflow");
+        }
+        while !store.records.is_empty() && over(store) {
+            self.evict(store, 0, now, "buffer_overflow");
         }
         true
     }
 
     fn prune(&self, store: &mut Store, now: Instant) {
-        store
-            .snapshots
-            .retain(|snapshot| now.saturating_duration_since(snapshot.created) < SNAPSHOT_TTL);
-        store.snapshot_bytes = store.snapshots.iter().map(|snapshot| snapshot.bytes).sum();
+        store.snapshots.retain(|snapshot| {
+            let keep = now.saturating_duration_since(snapshot.created) < SNAPSHOT_TTL;
+            if !keep {
+                store.snapshot_bytes -= snapshot.bytes;
+            }
+            keep
+        });
         while store
             .tombstones
             .front()
@@ -445,7 +447,11 @@ impl Record {
     }
 
     fn push_step(&mut self, generation_id: Option<String>, data: StepData) -> bool {
-        self.push_step_at(generation_id, data, None)
+        if self.steps.len() == MAX_STEPS {
+            return self.mark_gap(GapReason::BufferOverflow);
+        }
+        self.push_step_at(generation_id, data, None);
+        true
     }
 
     fn push_step_at(
@@ -453,21 +459,22 @@ impl Record {
         generation_id: Option<String>,
         mut data: StepData,
         at: Option<(Instant, SystemTime)>,
-    ) -> bool {
-        if self.steps.len() == MAX_STEPS {
-            return !std::mem::replace(&mut self.overflow, true);
-        }
-        if !self.references_known(&data) && self.missing == 0 && !self.overflow && !self.redacted {
+    ) {
+        if missing_source_evidence(&data)
+            || (self.missing == 0
+                && !self.overflow
+                && !self.redacted
+                && !self.references_known(&data))
+        {
             self.mark_gap(GapReason::NotInstrumented);
         }
-        if missing_source_evidence(&data) {
-            self.mark_gap(GapReason::NotInstrumented);
-        }
-        if let StepData::Connection { reply_received, .. } = &mut data {
-            self.reply_observed |= *reply_received == Some(true);
-            if reply_received.is_some() && self.reply_observed {
-                *reply_received = Some(true);
-            }
+        if let StepData::Connection {
+            reply_received: Some(reply_received),
+            ..
+        } = &mut data
+        {
+            self.reply_observed |= *reply_received;
+            *reply_received = self.reply_observed;
         }
         if let StepData::Route {
             chain: "traffic",
@@ -480,7 +487,7 @@ impl Record {
         {
             self.summary.outbound = outbound.clone();
             self.summary.rule_id = rule_id.clone();
-            self.summary.rule_generation_id = rule_id.as_ref().and(generation_id.clone());
+            self.summary.rule_generation_id = rule_id.as_ref().and_then(|_| generation_id.clone());
             self.summary.rule_expression = rule_id.as_ref().and_then(|id| {
                 rules
                     .iter()
@@ -534,7 +541,6 @@ impl Record {
             }
             _ => (),
         }
-        true
     }
 
     fn mark_gap(&mut self, reason: GapReason) -> bool {
@@ -567,8 +573,12 @@ impl Record {
         };
         let attempt = |id: &str| {
             self.steps.iter().any(|step| {
-            matches!(&step.data, StepData::Outbound { attempt_id, .. } if attempt_id == id)
-        })
+                matches!(&step.data, StepData::Outbound { attempt_id, .. } if attempt_id == id)
+            })
+        };
+        let attempt_uuid = |id: Uuid| {
+            let mut text = Uuid::encode_buffer();
+            attempt(id.hyphenated().encode_lower(&mut text))
         };
         let lookup = |id: Uuid| {
             self.steps
@@ -596,19 +606,10 @@ impl Record {
                 lookup_id,
                 attempt_id,
                 ..
-            } => {
-                lookup_id.is_none_or(lookup)
-                    && attempt_id.is_none_or(|id| {
-                        let mut text = Uuid::encode_buffer();
-                        attempt(id.hyphenated().encode_lower(&mut text))
-                    })
-            }
+            } => lookup_id.is_none_or(lookup) && attempt_id.is_none_or(attempt_uuid),
             StepData::Dns(data) => {
                 data.parent_lookup_id.is_none_or(lookup)
-                    && data.attempt_id.is_none_or(|id| {
-                        let mut text = Uuid::encode_buffer();
-                        attempt(id.hyphenated().encode_lower(&mut text))
-                    })
+                    && data.attempt_id.is_none_or(attempt_uuid)
                     && data.route_evaluation_ids.iter().all(|id| route(id))
             }
             StepData::Connection {
@@ -665,26 +666,24 @@ fn missing_source_evidence(data: &StepData) -> bool {
 }
 
 fn display_text(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAX_TEXT && !value.chars().any(char::is_control)
+    value.len() <= MAX_TEXT && valid_display(value)
+}
+
+fn valid_display(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(char::is_control)
 }
 
 fn bounded_display(value: &str, redacted: &mut bool, overflow: &mut bool) -> Option<String> {
-    if value.is_empty() || value.chars().any(char::is_control) {
+    let Some(text) = sanitize_display(value) else {
         *redacted = true;
         return None;
-    }
-    let mut end = value.len().min(MAX_TEXT);
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    *overflow |= end < value.len();
-    Some(value[..end].to_owned())
+    };
+    *overflow |= text.len() < value.len();
+    Some(text)
 }
 
 pub(crate) fn sanitize_display(value: &str) -> Option<String> {
-    let mut redacted = false;
-    let mut overflow = false;
-    bounded_display(value, &mut redacted, &mut overflow)
+    valid_display(value).then(|| value[..value.floor_char_boundary(MAX_TEXT)].to_owned())
 }
 
 pub(crate) fn sanitize_rule_id(value: &str) -> Option<String> {
@@ -700,14 +699,9 @@ fn safe_text(value: &str) -> bool {
 }
 
 fn safe_optional(value: Option<&str>, redacted: &mut bool) -> Option<String> {
-    value.and_then(|value| {
-        if safe_text(value) {
-            Some(value.to_owned())
-        } else {
-            *redacted = true;
-            None
-        }
-    })
+    let text = sanitize_rule_id(value?);
+    *redacted |= text.is_none();
+    text
 }
 
 #[cfg(test)]

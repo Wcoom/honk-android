@@ -4,6 +4,7 @@
 //! pool-local DNS ID and are demultiplexed by ID plus question, so a delayed
 //! packet cannot be delivered to a different question after ID reuse.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -89,7 +90,7 @@ fn socket_failed(error: &io::Error) -> bool {
     )
 }
 
-// Android 切网时 netd 可销毁接收套接字；发送端的延迟 ICMP 不应中断其他查询。
+// Android netd can destroy a socket on a network switch. A send error can be delayed ICMP.
 fn receive_socket_failed(error: &io::Error) -> bool {
     socket_failed(error)
         || matches!(
@@ -206,20 +207,18 @@ impl UdpPool {
             honk_outbound::runtime::flow_observation::ResolutionLocation::Unknown,
         );
         let deadline = tokio::time::Instant::now() + dial_timeout;
-        let result = tokio::time::timeout_at(deadline, async {
-            Self::new_tracked_inner(
-                address,
-                timeout,
-                active_tasks,
-                permit,
-                extra,
-                budget.clone(),
-            )
+        let setup = Self::new_tracked_inner(
+            address,
+            timeout,
+            active_tasks,
+            permit,
+            extra,
+            budget.clone(),
+        );
+        let result = tokio::time::timeout_at(deadline, setup)
             .await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("UDP DNS socket setup timed out"))
-        .and_then(std::convert::identity);
+            .map_err(|_| anyhow::anyhow!("UDP DNS socket setup timed out"))
+            .and_then(std::convert::identity);
         if let Some(observation) = &mut observation {
             observation.finish(
                 if result.is_ok() {
@@ -318,13 +317,13 @@ impl UdpPool {
     }
 
     pub(crate) fn begin_close(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        let pending = std::mem::take(&mut state.pending);
-        let now = Instant::now();
-        for id in pending.keys() {
-            Self::retire_id(&mut state, *id, Retirement::Abandoned, now);
-        }
+        // Closed pools never reuse IDs. Drop the reply senders outside the lock.
+        let pending = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            std::mem::take(&mut state.pending)
+        };
+        drop(pending);
     }
 
     pub(crate) async fn close(&self) {
@@ -350,11 +349,10 @@ impl UdpPool {
         (query, submitted): super::WireQuery<'_>,
         reporter: Option<&crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
-        if query.len() < 12 {
-            anyhow::bail!("malformed DNS query");
-        }
+        let end = Self::question_end(query)
+            .ok_or_else(|| anyhow::anyhow!("malformed DNS question"))?;
         let original_id = [query[0], query[1]];
-        let question = query[12..Self::question_end(query)?].to_vec();
+        let question = query[12..end].to_vec();
         let (reply, receiver) = oneshot::channel();
         let (id, nonce) = {
             let mut state = self.state.lock();
@@ -416,7 +414,10 @@ impl UdpPool {
                 }
                 return Err(error.into());
             }
-            self.state.lock().last_activity = Instant::now();
+            {
+                let mut state = self.state.lock();
+                state.last_activity = Instant::now();
+            }
             submitted.record();
             if let Some(reporter) = reporter {
                 reporter.setup_succeeded();
@@ -448,11 +449,7 @@ impl UdpPool {
         let pending = {
             let mut state = self.state.lock();
             state.stopped.get_or_insert_with(|| failure.clone());
-            let pending = std::mem::take(&mut state.pending);
-            for id in pending.keys() {
-                Self::retire_id(&mut state, *id, Retirement::Abandoned, Instant::now());
-            }
-            pending
+            std::mem::take(&mut state.pending)
         };
         for pending in pending.into_values() {
             let _ = pending.reply.send(Err(failure.clone()));
@@ -460,22 +457,38 @@ impl UdpPool {
     }
 
     fn take_pending(&self, wire: &[u8], retirement: Retirement) -> Option<Pending> {
-        let end = Self::question_end(wire).ok()?;
+        let end = Self::question_end(wire)?;
         let id = u16::from_be_bytes([wire[0], wire[1]]);
+        let question = &wire[12..end];
         let mut state = self.state.lock();
-        if state.pending.get(&id)?.question != wire[12..end] {
+        let Entry::Occupied(entry) = state.pending.entry(id) else {
+            return None;
+        };
+        let expected = entry.get().question.as_slice();
+        let matches = match retirement {
+            Retirement::Answered => {
+                // Only QNAME is case-insensitive. QTYPE and QCLASS are binary fields.
+                let name_end = question.len() - 4;
+                wire[2] & 0x80 != 0
+                    && expected.len() == question.len()
+                    && expected[name_end..] == question[name_end..]
+                    && expected[..name_end].eq_ignore_ascii_case(&question[..name_end])
+            }
+            Retirement::Abandoned => expected == question,
+        };
+        if !matches {
             return None;
         }
-        let pending = state.pending.remove(&id);
+        let pending = entry.remove();
         Self::retire_id(&mut state, id, retirement, Instant::now());
-        pending
+        Some(pending)
     }
 
     async fn receive_loop(pool: Weak<Self>, socket: Arc<SocketOwner>, budget: DnsSocketBudget) {
         let mut buffer = vec![0; 65535];
         #[cfg(packet_datapath)]
         let mut quote = [0; 512];
-        let mut consecutive_unknown_errors: u32 = 0;
+        let mut consecutive_unknown_errors = 0u8;
         loop {
             let receive = async {
                 #[cfg(packet_datapath)]
@@ -491,7 +504,7 @@ impl UdpPool {
                 }
             };
             let event = receive.await;
-            let _release = IdlePressureRelease(&budget);
+            let release = IdlePressureRelease(&budget);
             let Some(pool) = pool.upgrade() else {
                 break;
             };
@@ -528,15 +541,15 @@ impl UdpPool {
                     break;
                 }
                 Err(error) => {
-                    // recv may report a delayed packet error without its quote. The
-                    // error-queue branch owns attribution; no pending query is removed.
-                    // Bound repeated unattributed errors so a permanently broken socket
-                    // cannot tight-spin a worker thread.
-                    consecutive_unknown_errors = consecutive_unknown_errors.saturating_add(1);
-                    if consecutive_unknown_errors >= 64 {
+                    // Unattributed errors spare other queries until the socket fails persistently.
+                    consecutive_unknown_errors += 1;
+                    if consecutive_unknown_errors == 64 {
                         pool.stop(error);
                         break;
-                    } else if consecutive_unknown_errors >= 8 {
+                    }
+                    if consecutive_unknown_errors >= 8 {
+                        drop(pool);
+                        drop(release);
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     } else {
                         tokio::task::yield_now().await;
@@ -558,11 +571,11 @@ impl UdpPool {
 
     fn retire_id(state: &mut State, id: u16, retirement: Retirement, now: Instant) {
         Self::set_occupied(state, id, true);
-        if matches!(retirement, Retirement::Answered) {
-            state.last_activity = now;
-        }
         let (queue, quarantine) = match retirement {
-            Retirement::Answered => (&mut state.answered, ANSWERED_QUARANTINE),
+            Retirement::Answered => {
+                state.last_activity = now;
+                (&mut state.answered, ANSWERED_QUARANTINE)
+            }
             Retirement::Abandoned => (&mut state.abandoned, ABANDONED_QUARANTINE),
         };
         queue.push_back((now + quarantine, id));
@@ -585,30 +598,22 @@ impl UdpPool {
             *word &= !mask;
         }
     }
-    fn question_end(wire: &[u8]) -> anyhow::Result<usize> {
-        if wire.len() < 17 {
-            anyhow::bail!("malformed DNS question");
-        }
+
+    fn question_end(wire: &[u8]) -> Option<usize> {
         let mut index = 12;
         loop {
-            let label_len = *wire
-                .get(index)
-                .ok_or_else(|| anyhow::anyhow!("malformed DNS name"))?
-                as usize;
+            let label_len = usize::from(*wire.get(index)?);
             index += 1;
             if label_len == 0 {
-                break;
+                return (index + 4 <= wire.len()).then_some(index + 4);
             }
-            if label_len > 63 || index + label_len > wire.len() {
-                anyhow::bail!("malformed DNS name");
+            if label_len > 63 || index + label_len >= 12 + 255 {
+                return None;
             }
             index += label_len;
         }
-        if index + 4 > wire.len() {
-            anyhow::bail!("malformed DNS question");
-        }
-        Ok(index + 4)
     }
+
     fn allocate_id(state: &State) -> Option<u16> {
         Self::allocate_id_from(state, rand::random())
     }

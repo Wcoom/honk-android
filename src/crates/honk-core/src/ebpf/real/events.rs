@@ -274,8 +274,7 @@ pub async fn consume_compat_dae_events(
             if since.elapsed() >= COMPAT_EVENT_STALL_WARN {
                 warn!(
                     read_seq,
-                    write_seq,
-                    "Compat DaeEvent ring stalled waiting for slot publication"
+                    write_seq, "Compat DaeEvent ring stalled waiting for slot publication"
                 );
                 *since = std::time::Instant::now();
             }
@@ -352,9 +351,12 @@ mod tests {
         let mut read_seq = 0;
         let mut slots: [Option<(u32, DaeEvent)>; 256] = [None; 256];
         let mut seen = Vec::new();
-        let pending = drain_compat_ring(&mut read_seq, 1, |idx| slots[idx as usize], |ev| {
-            seen.push(ev.pid)
-        });
+        let pending = drain_compat_ring(
+            &mut read_seq,
+            1,
+            |idx| slots[idx as usize],
+            |ev| seen.push(ev.pid),
+        );
         assert_eq!(
             pending,
             CompatDrainResult {
@@ -367,9 +369,12 @@ mod tests {
         assert!(seen.is_empty());
 
         slots[1] = Some((1, event_for(1)));
-        let drained = drain_compat_ring(&mut read_seq, 1, |idx| slots[idx as usize], |ev| {
-            seen.push(ev.pid)
-        });
+        let drained = drain_compat_ring(
+            &mut read_seq,
+            1,
+            |idx| slots[idx as usize],
+            |ev| seen.push(ev.pid),
+        );
         assert_eq!(
             drained,
             CompatDrainResult {
@@ -388,9 +393,12 @@ mod tests {
         let mut slots: [Option<(u32, DaeEvent)>; 256] = [None; 256];
         slots[2] = Some((2, event_for(2)));
         let mut seen = Vec::new();
-        let first = drain_compat_ring(&mut read_seq, 2, |idx| slots[idx as usize], |ev| {
-            seen.push(ev.pid)
-        });
+        let first = drain_compat_ring(
+            &mut read_seq,
+            2,
+            |idx| slots[idx as usize],
+            |ev| seen.push(ev.pid),
+        );
         assert_eq!(first.events, 0);
         assert!(first.pending);
         assert_eq!(read_seq, 0);
@@ -402,9 +410,12 @@ mod tests {
         assert!(error.pending);
         assert_eq!(read_seq, 0);
 
-        let drained = drain_compat_ring(&mut read_seq, 2, |idx| slots[idx as usize], |ev| {
-            seen.push(ev.pid)
-        });
+        let drained = drain_compat_ring(
+            &mut read_seq,
+            2,
+            |idx| slots[idx as usize],
+            |ev| seen.push(ev.pid),
+        );
         assert_eq!(drained.events, 2);
         assert!(!drained.pending);
         assert_eq!(read_seq, 2);
@@ -419,9 +430,12 @@ mod tests {
             slots[(seq & COMPAT_EVENT_RING_MASK) as usize] = Some((seq, event_for(seq)));
         }
         let mut seen = Vec::new();
-        let drained = drain_compat_ring(&mut read_seq, 300, |idx| slots[idx as usize], |ev| {
-            seen.push(ev.pid)
-        });
+        let drained = drain_compat_ring(
+            &mut read_seq,
+            300,
+            |idx| slots[idx as usize],
+            |ev| seen.push(ev.pid),
+        );
         assert_eq!(
             drained,
             CompatDrainResult {
@@ -443,9 +457,12 @@ mod tests {
         slots[(u32::MAX & COMPAT_EVENT_RING_MASK) as usize] = Some((u32::MAX, event_for(9)));
         slots[1] = Some((1, event_for(10)));
         let mut seen = Vec::new();
-        let drained = drain_compat_ring(&mut read_seq, 1, |idx| slots[idx as usize], |ev| {
-            seen.push(ev.pid)
-        });
+        let drained = drain_compat_ring(
+            &mut read_seq,
+            1,
+            |idx| slots[idx as usize],
+            |ev| seen.push(ev.pid),
+        );
         assert_eq!(
             drained,
             CompatDrainResult {

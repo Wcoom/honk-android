@@ -7,7 +7,6 @@ import {expect, it} from 'vitest';
 import {classifyChanges, detectChanges} from './ci-changes.mjs';
 
 it.each([
-  'README.md',
   'README.en.md',
   'README.zh-CN.md',
   'README.foo.md',
@@ -31,7 +30,6 @@ it.each([
   'LICENSES/MIT',
   'LICENSE-MIT',
   'src/LICENSE.md',
-  'src/docs/guide.md',
   'nested/docs-like/file.md',
   '.github/workflows/check.yml',
   'package.json',

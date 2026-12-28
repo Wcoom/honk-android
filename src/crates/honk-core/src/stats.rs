@@ -100,7 +100,6 @@ pub const UDP_LOG2_BUCKETS: usize = 64;
 
 #[derive(Debug)]
 struct Log2Histogram {
-    count: AtomicU64,
     sum_nanos: AtomicU64,
     buckets: [AtomicU64; UDP_LOG2_BUCKETS],
 }
@@ -108,7 +107,6 @@ struct Log2Histogram {
 impl Default for Log2Histogram {
     fn default() -> Self {
         Self {
-            count: AtomicU64::new(0),
             sum_nanos: AtomicU64::new(0),
             buckets: std::array::from_fn(|_| AtomicU64::new(0)),
         }
@@ -119,16 +117,16 @@ impl Log2Histogram {
     fn record(&self, elapsed: std::time::Duration) {
         let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
         let bucket = nanos.max(1).ilog2() as usize;
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
+        add_saturating(&self.sum_nanos, nanos);
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> UdpLatencyHistogramSnapshot {
+        let buckets = std::array::from_fn(|index| self.buckets[index].load(Ordering::Relaxed));
         UdpLatencyHistogramSnapshot {
-            count: self.count.load(Ordering::Relaxed),
+            count: buckets.iter().copied().fold(0, u64::saturating_add),
             sum_nanos: self.sum_nanos.load(Ordering::Relaxed),
-            buckets: std::array::from_fn(|index| self.buckets[index].load(Ordering::Relaxed)),
+            buckets,
         }
     }
 }
@@ -157,7 +155,7 @@ impl UdpLatencyHistogramSnapshot {
         if self.count == 0 || !(0.0..=1.0).contains(&quantile) {
             return None;
         }
-        let target = ((self.count as f64 * quantile).ceil() as u64).max(1);
+        let target = ((self.count as f64 * quantile).ceil() as u64).clamp(1, self.count);
         let mut seen: u64 = 0;
         for (index, count) in self.buckets.iter().enumerate() {
             seen = seen.saturating_add(*count);
@@ -165,7 +163,7 @@ impl UdpLatencyHistogramSnapshot {
                 return Some(Self::bucket_upper_bound_ns(index));
             }
         }
-        Some(Self::bucket_upper_bound_ns(UDP_LOG2_BUCKETS - 1))
+        None
     }
 }
 
@@ -179,9 +177,9 @@ struct TcpStats {
     post_accept_budget_aborts: AtomicU64,
 }
 
-fn count_failure(counter: &AtomicU64) {
-    counter.update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        n.saturating_add(1)
+fn add_saturating(counter: &AtomicU64, amount: u64) {
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.saturating_add(amount)
     });
 }
 
@@ -190,7 +188,7 @@ static TUN_WRITE_PRESSURE_DROPS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(packet_datapath)]
 pub(crate) fn record_tun_write_pressure_drop() {
-    count_failure(&TUN_WRITE_PRESSURE_DROPS);
+    add_saturating(&TUN_WRITE_PRESSURE_DROPS, 1);
 }
 
 /// Process-wide TUN records discarded on ENOBUFS or ENOMEM, one per rejected write.
@@ -240,7 +238,7 @@ struct UdpNfqueueStats {
     received: AtomicU64,
     active_flows: AtomicU64,
     kernel_queue_depth: AtomicU64,
-    kernel_stats_available: AtomicU64,
+    kernel_stats_available: AtomicBool,
     kernel_stats_read_errors: AtomicU64,
     kernel_dropped: AtomicU64,
     kernel_user_dropped: AtomicU64,
@@ -275,8 +273,8 @@ impl UdpNfqueueStats {
         UdpNfqueueStatsSnapshot {
             received: self.received.load(Ordering::Relaxed),
             active_flows: self.active_flows.load(Ordering::Relaxed),
+            kernel_stats_available: self.kernel_stats_available.load(Ordering::Acquire),
             kernel_queue_depth: self.kernel_queue_depth.load(Ordering::Relaxed),
-            kernel_stats_available: self.kernel_stats_available.load(Ordering::Relaxed) != 0,
             kernel_stats_read_errors: self.kernel_stats_read_errors.load(Ordering::Relaxed),
             kernel_dropped: self.kernel_dropped.load(Ordering::Relaxed),
             kernel_user_dropped: self.kernel_user_dropped.load(Ordering::Relaxed),
@@ -355,8 +353,6 @@ struct UdpStats {
     flow_queue_full: AtomicU64,
     /// Drop-newest because the global retained-payload-byte bound was exhausted.
     global_payload_full: AtomicU64,
-    /// Aggregate retained-queue drops retained for the stable API schema.
-    queue_full: AtomicU64,
     queue_closed: AtomicU64,
     first_send_failures: AtomicU64,
     stagger_attempts: AtomicU64,
@@ -399,6 +395,8 @@ pub struct UdpStatsSnapshot {
 
 impl UdpStats {
     fn snapshot(&self) -> UdpStatsSnapshot {
+        let flow_queue_full = self.flow_queue_full.load(Ordering::Relaxed);
+        let global_payload_full = self.global_payload_full.load(Ordering::Relaxed);
         UdpStatsSnapshot {
             endpoint_hits: self.endpoint_hits.load(Ordering::Relaxed),
             endpoint_misses: self.endpoint_misses.load(Ordering::Relaxed),
@@ -412,10 +410,10 @@ impl UdpStats {
             slow_permit_rejected: self.slow_permit_rejected.load(Ordering::Relaxed),
             slow_permit_closed: self.slow_permit_closed.load(Ordering::Relaxed),
             queue_accepted: self.queue_accepted.load(Ordering::Relaxed),
-            flow_queue_full: self.flow_queue_full.load(Ordering::Relaxed),
-            global_payload_full: self.global_payload_full.load(Ordering::Relaxed),
+            flow_queue_full,
+            global_payload_full,
             queue_closed: self.queue_closed.load(Ordering::Relaxed),
-            queue_full: self.queue_full.load(Ordering::Relaxed),
+            queue_full: flow_queue_full.saturating_add(global_payload_full),
             first_send_failures: self.first_send_failures.load(Ordering::Relaxed),
             stagger_attempts: self.stagger_attempts.load(Ordering::Relaxed),
             stagger_winners: self.stagger_winners.load(Ordering::Relaxed),
@@ -447,18 +445,16 @@ pub(crate) struct TcpFlowGuard {
 
 impl Drop for TcpFlowGuard {
     fn drop(&mut self) {
-        let _ = self.stats.tcp.active_flows.try_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |active| Some(active.saturating_sub(1)),
-        );
+        self.stats.tcp.active_flows.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) mod xdp {
+    use super::add_saturating as add;
     use crate::control::udp_endpoint::direct::DirectUdpCounters;
     use honk_ebpf_common::xdp_gateway::GatewayReason;
+    pub(crate) use honk_io::epoll::WaitEdges;
     use honk_netstack::{MemoryBudget, MemoryReservation};
     use honk_xsk::{GatewayMaps, PortCounters, RingSnapshot, SocketStats, Wakeups};
     use parking_lot::Mutex;
@@ -509,22 +505,6 @@ pub(crate) mod xdp {
         pub idle: u64,
         pub burst_empty_or_short_cancelled: u64,
         pub missing_peer_disposed: u64,
-    }
-
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(crate) struct WaitEdges {
-        pub sleep_aborted: u64,
-        pub service_retry_1ms: u64,
-        pub driver_due: u64,
-        pub driver_deadline_sub_ms: u64,
-        pub driver_deadline_ms_or_more: u64,
-        pub pressure_1s: u64,
-        pub drain_deadline: u64,
-        pub idle_infinite: u64,
-        pub timeout: u64,
-        pub wake_eventfd: u64,
-        pub fd_events: u64,
-        pub eintr: u64,
     }
 
     #[derive(Clone, Copy, Debug, Default)]
@@ -647,12 +627,6 @@ pub(crate) mod xdp {
         NoCell,
         MailboxFull,
         MailboxClosed,
-    }
-
-    fn add(counter: &AtomicU64, amount: u64) {
-        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            Some(n.saturating_add(amount))
-        });
     }
 
     #[derive(Debug)]
@@ -1320,13 +1294,38 @@ pub(crate) mod xdp {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type TunDiagnostics = parking_lot::Mutex<Vec<read::TunQueue>>;
+
 pub mod read {
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct TunQueue {
+        pub(crate) queue_id: usize,
+        pub(crate) epoll: honk_io::epoll::WaitEdges,
+        pub(crate) backend: Option<honk_io::BackendKind>,
+        pub(crate) direct_udp: Option<crate::control::udp_endpoint::direct::DirectUdpCounters>,
+    }
+    #[cfg(target_os = "linux")]
+    #[derive(serde::Serialize)]
+    pub struct TunWire {
+        queues: Vec<TunQueue>,
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub type TunWire = ();
+
     #[cfg(target_os = "linux")]
     mod xdp;
     #[cfg(target_os = "linux")]
     pub use xdp::XdpWire;
     #[cfg(target_os = "linux")]
     impl super::StatsManager {
+        pub fn tun_json(&self) -> Option<TunWire> {
+            let queue = self.tun.read().upgrade()?;
+            Some(TunWire {
+                queues: queue.lock().clone(),
+            })
+        }
         pub fn xdp_json(&self, full: bool) -> Option<XdpWire> {
             self.xdp
                 .read()
@@ -1338,6 +1337,9 @@ pub mod read {
     pub type XdpWire = ();
     #[cfg(not(target_os = "linux"))]
     impl super::StatsManager {
+        pub fn tun_json(&self) -> Option<TunWire> {
+            None
+        }
         pub fn xdp_json(&self, _: bool) -> Option<XdpWire> {
             None
         }
@@ -1348,6 +1350,21 @@ pub mod read {
 pub(crate) struct OutboundCounters {
     pub(crate) by_kind: [DashMap<String, Arc<OutboundTracker>>; 3],
     since: std::time::SystemTime,
+}
+
+impl OutboundCounters {
+    fn with_tracker<Output>(
+        &self,
+        outbound: &str,
+        kind: OutboundKind,
+        apply: impl FnOnce(&Arc<OutboundTracker>) -> Output,
+    ) -> Output {
+        let trackers = &self.by_kind[kind as usize];
+        if let Some(tracker) = trackers.get(outbound) {
+            return apply(tracker.value());
+        }
+        apply(trackers.entry(outbound.to_owned()).or_default().value())
+    }
 }
 
 impl AsRef<std::time::SystemTime> for OutboundCounters {
@@ -1368,6 +1385,8 @@ pub struct StatsManager {
     tcp: TcpStats,
     #[cfg(target_os = "linux")]
     xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
+    #[cfg(target_os = "linux")]
+    tun: parking_lot::RwLock<std::sync::Weak<TunDiagnostics>>,
     pub(crate) socket_errors: std::sync::OnceLock<std::sync::Weak<dyn SocketErrorSink>>,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
@@ -1449,6 +1468,8 @@ impl StatsManager {
             tcp: TcpStats::default(),
             #[cfg(target_os = "linux")]
             xdp: parking_lot::RwLock::new(None),
+            #[cfg(target_os = "linux")]
+            tun: Default::default(),
             socket_errors: Default::default(),
             warm_marks: DashMap::new(),
             transport_quality_parked: AtomicBool::new(false),
@@ -1469,9 +1490,15 @@ impl StatsManager {
             })
     }
 
+    fn socket_error_sink(&self) -> Option<Arc<dyn SocketErrorSink>> {
+        self.socket_errors.get()?.upgrade()
+    }
+
     pub(crate) fn report_socket_error(&self, error: &(dyn std::error::Error + 'static)) {
-        if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::extract(error) {
-            self.report_physical_failure(fact);
+        if let Some(emitter) = self.socket_error_sink()
+            && let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::extract(error)
+        {
+            emitter.report(fact);
         }
     }
 
@@ -1479,7 +1506,7 @@ impl StatsManager {
         &self,
         fact: honk_outbound::socket_error::PhysicalSocketError,
     ) {
-        if let Some(emitter) = self.socket_errors.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(emitter) = self.socket_error_sink() {
             emitter.report(fact);
         }
     }
@@ -1487,17 +1514,9 @@ impl StatsManager {
     #[cfg(target_os = "linux")]
     pub(crate) fn record_direct_attach_fallback(&self, remote_bound: bool) {
         if let Some(state) = self.xdp.read().as_ref() {
-            let _ = state.direct_attach_fallback.try_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |n| n.checked_add(1),
-            );
+            add_saturating(&state.direct_attach_fallback, 1);
             if !remote_bound {
-                let _ = state.direct_attach_fallback_failed.try_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |n| n.checked_add(1),
-                );
+                add_saturating(&state.direct_attach_fallback_failed, 1);
             }
         }
     }
@@ -1505,6 +1524,11 @@ impl StatsManager {
     #[cfg(target_os = "linux")]
     pub(crate) fn install_xdp(&self, diagnostics: Arc<xdp::Diagnostics>) {
         *self.xdp.write() = Some(diagnostics);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_tun(&self, diagnostics: &Arc<TunDiagnostics>) {
+        *self.tun.write() = Arc::downgrade(diagnostics);
     }
 
     pub(crate) fn with_tcp_flow_limit(limit: usize) -> Self {
@@ -1532,11 +1556,11 @@ impl StatsManager {
     }
 
     pub(crate) fn record_pre_accept_drop(&self) {
-        count_failure(&self.tcp.pre_accept_capacity_drops);
+        add_saturating(&self.tcp.pre_accept_capacity_drops, 1);
     }
 
     pub(crate) fn record_post_accept_abort(&self) {
-        count_failure(&self.tcp.post_accept_budget_aborts);
+        add_saturating(&self.tcp.post_accept_budget_aborts, 1);
     }
 
     pub(crate) fn record_tcp_capacity_rejection(&self) {
@@ -1569,25 +1593,27 @@ impl StatsManager {
         pool: &crate::pool::ConnectionPool,
     ) -> WarmSnapshot {
         let mut snap = WarmSnapshot::default();
-        let mut warm_ids = std::collections::HashSet::new();
         for runtime in generation.values() {
+            let mark = self.warm_marks.get(&runtime.node.id);
             let counts = runtime.warm_counts();
             snap.add_protocol_counts(runtime.node.protocol(), counts);
-            let bare =
-                pool.has_live_bare_entry(&format!("{}:{}", runtime.node.host(), runtime.node.port));
             // An unknown QUIC client count (map locked by an in-flight
             // build) is warm, not cold: pruning here would drop the node's
             // attribution and re-report it as traffic next sample.
-            let session_warm = counts.sessions > 0 || counts.clients.unwrap_or(1) > 0;
-            if !session_warm && !bare {
+            if counts.sessions == 0
+                && counts.clients == Some(0)
+                && !pool.has_live_bare_entry(&format!(
+                    "{}:{}",
+                    runtime.node.host(),
+                    runtime.node.port
+                ))
+            {
+                if let Some(mark) = mark {
+                    mark.store(0, Ordering::Relaxed);
+                }
                 continue;
             }
-            warm_ids.insert(runtime.node.id);
-            let marks = self
-                .warm_marks
-                .get(&runtime.node.id)
-                .map(|m| m.load(Ordering::Relaxed))
-                .unwrap_or(0);
+            let marks = mark.map_or(0, |bits| bits.load(Ordering::Relaxed));
             if marks == 0 {
                 snap.traffic_nodes += 1;
                 continue;
@@ -1605,7 +1631,8 @@ impl StatsManager {
                 snap.selector_nodes += 1;
             }
         }
-        self.warm_marks.retain(|id, _| warm_ids.contains(id));
+        self.warm_marks
+            .retain(|id, bits| *bits.get_mut() != 0 && generation.get_ref(id).is_some());
         snap
     }
 
@@ -1622,11 +1649,7 @@ impl StatsManager {
     /// that already retain the returned value avoid allocating an outbound
     /// name and taking a DashMap shard lock for every packet.
     pub fn outbound_tracker(&self, outbound: &str, kind: OutboundKind) -> Arc<OutboundTracker> {
-        let trackers = &self.counters.by_kind[kind as usize];
-        if let Some(tracker) = trackers.get(outbound) {
-            return tracker.clone();
-        }
-        trackers.entry(outbound.to_owned()).or_default().clone()
+        self.counters.with_tracker(outbound, kind, Arc::clone)
     }
 
     /// Whether any outbound currently holds an active connection.
@@ -1745,13 +1768,11 @@ impl StatsManager {
     /// Record drop-newest because a per-flow queue bound was full.
     pub fn record_udp_flow_queue_full(&self) {
         self.udp.flow_queue_full.fetch_add(1, Ordering::Relaxed);
-        self.udp.queue_full.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record drop-newest because the global retained-payload-byte bound was full.
     pub fn record_udp_global_payload_full(&self) {
         self.udp.global_payload_full.fetch_add(1, Ordering::Relaxed);
-        self.udp.queue_full.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a queue attempt against a closing/closed endpoint driver.
@@ -1808,10 +1829,6 @@ impl StatsManager {
     pub fn update_udp_nfqueue_service_stats(&self, stats: NfqueueServiceSample) {
         self.udp
             .nfqueue
-            .kernel_stats_available
-            .store(1, Ordering::Relaxed);
-        self.udp
-            .nfqueue
             .kernel_queue_depth
             .store(stats.kernel_queue_depth, Ordering::Relaxed);
         self.udp
@@ -1827,18 +1844,22 @@ impl StatsManager {
             stats.held_peak,
             stats.socket_receive_buffer_bytes,
         );
+        self.udp
+            .nfqueue
+            .kernel_stats_available
+            .store(true, Ordering::Release);
     }
 
     #[cfg(feature = "legacy-tc")]
     pub fn record_udp_nfqueue_service_stats_error(&self) {
         self.udp
             .nfqueue
-            .kernel_stats_available
-            .store(0, Ordering::Relaxed);
-        self.udp
-            .nfqueue
             .kernel_stats_read_errors
             .fetch_add(1, Ordering::Relaxed);
+        self.udp
+            .nfqueue
+            .kernel_stats_available
+            .store(false, Ordering::Release);
     }
 
     #[cfg(feature = "legacy-tc")]
@@ -1893,11 +1914,12 @@ impl StatsManager {
 
     /// Remove one flow from the pending-verdict correlator.
     pub fn decrement_udp_nfqueue_active_flows(&self) {
-        let _ = self.udp.nfqueue.active_flows.try_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |active| Some(active.saturating_sub(1)),
-        );
+        self.udp
+            .nfqueue
+            .active_flows
+            .update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                active.saturating_sub(1)
+            });
     }
 
     /// Record a successful direct accept and its receipt-to-verdict latency.
@@ -1973,15 +1995,8 @@ impl StatsManager {
 
     /// Record bytes transferred through an outbound.
     pub fn record_bytes(&self, outbound: &str, kind: OutboundKind, tx: u64, rx: u64) {
-        let trackers = &self.counters.by_kind[kind as usize];
-        if let Some(tracker) = trackers.get(outbound) {
-            tracker.add_bytes(tx, rx);
-            return;
-        }
-        trackers
-            .entry(outbound.to_owned())
-            .or_default()
-            .add_bytes(tx, rx);
+        self.counters
+            .with_tracker(outbound, kind, |tracker| tracker.add_bytes(tx, rx));
     }
 
     pub fn connection_totals(&self) -> Option<u64> {
@@ -2000,15 +2015,8 @@ impl StatsManager {
 
     /// Record an error on an outbound.
     pub fn record_error(&self, outbound: &str, kind: OutboundKind) {
-        let trackers = &self.counters.by_kind[kind as usize];
-        if let Some(tracker) = trackers.get(outbound) {
-            tracker.increment_errors();
-            return;
-        }
-        trackers
-            .entry(outbound.to_owned())
-            .or_default()
-            .increment_errors();
+        self.counters
+            .with_tracker(outbound, kind, |tracker| tracker.increment_errors());
     }
 
     /// Get a snapshot of all per-outbound statistics.
@@ -2184,6 +2192,25 @@ mod tests {
         assert_eq!(UdpLatencyHistogramSnapshot::bucket_upper_bound_ns(0), 1);
         assert_eq!(UdpLatencyHistogramSnapshot::bucket_upper_bound_ns(1), 3);
         assert_eq!(route.quantile_upper_bound_ns(0.5), Some(3));
+    }
+
+    #[test]
+    fn udp_latency_sum_saturates_without_losing_samples() {
+        let latency = Log2Histogram::default();
+        latency.record(std::time::Duration::MAX);
+        latency.record(std::time::Duration::from_nanos(1));
+        let sample = latency.snapshot();
+        assert_eq!(sample.sum_nanos, u64::MAX);
+        assert_eq!(sample.count, 2);
+        assert_eq!(sample.quantile_upper_bound_ns(0.5), Some(1));
+        assert_eq!(sample.quantile_upper_bound_ns(1.0), Some(u64::MAX));
+    }
+
+    #[test]
+    fn udp_tail_quantile_never_rounds_past_the_last_sample() {
+        let latency = Log2Histogram::default();
+        latency.buckets[1].store((1 << 53) + 3, Ordering::Relaxed);
+        assert_eq!(latency.snapshot().quantile_upper_bound_ns(1.0), Some(3));
     }
 
     #[test]

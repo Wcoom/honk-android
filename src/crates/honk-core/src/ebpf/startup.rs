@@ -50,14 +50,14 @@ pub(crate) async fn start_backend(
                     info!(
                         reason = %reason,
                         compat_bytes = crate::DEFAULT_COMPAT_BPF_OBJECT.len(),
-                        "[K5X-DIAG] selecting built-in compat-5x eBPF object (Linux 5.4/5.10/5.15+ path)"
+                        "selecting built-in compat-5x eBPF object (Linux 5.4/5.10/5.15+ path)"
                     );
                     crate::DEFAULT_COMPAT_BPF_OBJECT
                 } else {
                     info!(
                         reason = %reason,
                         modern_bytes = crate::DEFAULT_BPF_OBJECT.len(),
-                        "[K5X-DIAG] selecting built-in modern eBPF object (Linux 6.1+ freplace/SOCKMAP path)"
+                        "selecting built-in modern eBPF object (Linux 6.1+ freplace/SOCKMAP path)"
                     );
                     crate::DEFAULT_BPF_OBJECT
                 }
@@ -74,7 +74,7 @@ pub(crate) async fn start_backend(
         info!(
             lan_interfaces = ?config.global.lan_interface,
             wan_interfaces = ?config.global.wan_interface,
-            "[K5X-DIAG] step 1/5: create_dae0_link_with_forwarding"
+            "step 1/5: create_dae0_link_with_forwarding"
         );
         let (guard, dae0) = crate::daens::create_dae0_link_with_forwarding(
             !config.global.lan_interface.is_empty(),
@@ -86,7 +86,7 @@ pub(crate) async fn start_backend(
             "dae0 link created before eBPF load (ifindex={})",
             dae0.ifindex()
         );
-        info!("[K5X-DIAG] step 2/5: start_interfaces (topology + RealEbpfBackend::load + bind_interfaces)");
+        info!("step 2/5: start_interfaces (topology + RealEbpfBackend::load + bind_interfaces)");
         let (mut policy, handoff) = super::real::start_interfaces(
             bpf_bytes,
             &cli.bpf_pin_root,
@@ -100,14 +100,14 @@ pub(crate) async fn start_backend(
         .await?;
         use super::EbpfBackend;
         let use_xt_tproxy = policy.is_compat_5x();
-        info!("[K5X-DIAG] step 3/5: attach_dae0_programs");
+        info!("step 3/5: attach_dae0_programs");
         policy.attach_dae0_programs()?;
         info!("dae0 programs attached");
         info!(
             tproxy_mark = format_args!("{:#x}", config.global.tproxy_mark),
             tproxy_port = config.global.tproxy_port,
             use_xt_tproxy,
-            "[K5X-DIAG] step 4/5: setup_daens_namespace"
+            "step 4/5: setup_daens_namespace"
         );
         crate::daens::setup_daens_namespace_with_tproxy(
             config.global.tproxy_mark,
@@ -117,7 +117,7 @@ pub(crate) async fn start_backend(
         info!("dae0peer moved to daens netns");
         info!(
             use_xt_tproxy,
-            "[K5X-DIAG] step 5/5: attach_daens_programs (sk_lookup + dae0peer_ingress)"
+            "step 5/5: attach_daens_programs (sk_lookup + dae0peer_ingress)"
         );
         attach_daens_programs(&mut policy)?;
         info!(

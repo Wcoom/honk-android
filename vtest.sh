@@ -7,9 +7,15 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 CFG="${1:-/data/local/tmp/honk-min.dae}"
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$ROOT/src/crates/honk-ebpf"
-env -u RUSTFLAGS CARGO_TARGET_DIR="$PWD/target" \
-    cargo +nightly-2026-10-20 build --release -Zbuild-std=core --target bpfel-unknown-none 2>&1 \
-    | grep -E "^(error|warning: unused)|Finished" || true
+BUILD_LOG="$(mktemp)"
+trap 'rm -f "$BUILD_LOG"' EXIT
+if ! env -u RUSTFLAGS CARGO_TARGET_DIR="$PWD/target" \
+    cargo +nightly-2026-10-20 build --release -Zbuild-std=core --target bpfel-unknown-none >"$BUILD_LOG" 2>&1; then
+    grep -E "^(error|warning: unused)|Finished" "$BUILD_LOG" || true
+    echo "eBPF build failed" >&2
+    exit 1
+fi
+grep -E "^(error|warning: unused)|Finished" "$BUILD_LOG" || true
 OBJ="$PWD/target/bpfel-unknown-none/release/honk-ebpf"
 [ -f "$OBJ" ] || { echo "no object"; exit 1; }
 adb push "$OBJ" /data/local/tmp/honk-ebpf.o >/dev/null

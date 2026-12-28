@@ -255,43 +255,50 @@ impl Drop for TcpPublisher {
 
 #[inline(always)]
 fn update_tcp_locked(state: &mut ConnState, args: &ConntrackArgs, now: u64, fin_rst: bool) {
-    if now.saturating_sub(state.last_seen_ns) > TCP_CONN_STATE_UPDATE_INTERVAL_NS {
-        state.last_seen_ns = now;
-    }
-    if fin_rst {
+    // Start the closing timeout at the first FIN/RST, even on a recently refreshed flow.
+    let closing = fin_rst && state.state != TcpState::TcpStateClosing as u8;
+    if closing {
         state.state = TcpState::TcpStateClosing as u8;
     }
-    if args.has_routing() {
-        if args.has_mac() {
-            let mut i = 0;
-            while i < 6 {
-                unsafe {
-                    state
-                        .mac
-                        .as_mut_ptr()
-                        .add(i)
-                        .write_volatile(args.mac.as_ptr().add(i).read_volatile())
-                };
-                i += 1;
-            }
-        }
-        if args.has_pname() {
-            let mut i = 0;
-            while i < 16 {
-                unsafe {
-                    state
-                        .pname
-                        .as_mut_ptr()
-                        .add(i)
-                        .write_volatile(args.pname.as_ptr().add(i).read_volatile())
-                };
-                i += 1;
-            }
-        }
-        state.pid = args.pid;
-        state.trace_id = args.trace_id;
-        state.meta = build_routing_meta(args.outbound, args.mark, args.must, args.dscp);
+    if closing || now.saturating_sub(state.last_seen_ns) >= TCP_CONN_STATE_UPDATE_INTERVAL_NS {
+        state.last_seen_ns = now.max(state.last_seen_ns);
     }
+    if args.has_routing() {
+        set_tcp_routing(state, args);
+    }
+}
+
+#[inline(always)]
+fn set_tcp_routing(state: &mut ConnState, args: &ConntrackArgs) {
+    if args.has_mac() {
+        let mut i = 0;
+        while i < 6 {
+            unsafe {
+                state
+                    .mac
+                    .as_mut_ptr()
+                    .add(i)
+                    .write_volatile(args.mac.as_ptr().add(i).read_volatile())
+            };
+            i += 1;
+        }
+    }
+    if args.has_pname() {
+        let mut i = 0;
+        while i < honk_ebpf_common::TASK_COMM_LEN {
+            unsafe {
+                state
+                    .pname
+                    .as_mut_ptr()
+                    .add(i)
+                    .write_volatile(args.pname.as_ptr().add(i).read_volatile())
+            };
+            i += 1;
+        }
+    }
+    state.pid = args.pid;
+    state.trace_id = args.trace_id;
+    state.meta = build_routing_meta(args.outbound, args.mark, args.must, args.dscp);
 }
 
 #[inline(always)]
@@ -323,30 +330,26 @@ fn observe_tcp(
         return core::ptr::null_mut();
     }
     let expired = tcp_conn_state_expired(state, now.saturating_sub(state.last_seen_ns));
-    if !expired {
-        update_tcp_locked(state, args, now, fin_rst);
-    }
-    unsafe {
-        crate::flow::copy_payload(output, state);
-        bpf_spin_unlock(&mut (*ptr).lock);
-    }
-    let incarnation = unsafe { (*output).incarnation };
     if expired {
+        // Helpers cannot run under the value lock. Recheck ownership after the pin lookup.
+        let incarnation = state.incarnation;
+        unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
         if !tcp_live_pinned(incarnation) {
             send_flow_expired(key, incarnation);
             return core::ptr::null_mut();
         }
         unsafe { bpf_spin_lock(&mut (*ptr).lock) };
-        let state = unsafe { &mut (*ptr).value };
-        let owned = state.incarnation == incarnation && syn_owner_holds(state, args, syn);
-        if owned {
-            update_tcp_locked(state, args, now, fin_rst);
-            unsafe { crate::flow::copy_payload(output, state) };
-        }
-        unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
-        if !owned {
+        let current = unsafe { &(*ptr).value };
+        if current.incarnation != incarnation || !syn_owner_holds(current, args, syn) {
+            unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
             return core::ptr::null_mut();
         }
+    }
+    let state = unsafe { &mut (*ptr).value };
+    update_tcp_locked(state, args, now, fin_rst);
+    unsafe {
+        crate::flow::copy_payload(output, state);
+        bpf_spin_unlock(&mut (*ptr).lock);
     }
     output
 }
@@ -375,16 +378,13 @@ fn publish_fresh_tcp(
     new_state.tcp_syn_isn = args.tcp_syn_isn;
     new_state.state = TcpState::TcpStateActive as u8;
     new_state.last_seen_ns = now;
-    new_state.pid = args.pid;
-    new_state.trace_id = if args.has_routing() {
-        args.trace_id
-    } else if ptr_opt.is_some() {
-        u32::MAX
-    } else {
-        0
-    };
     if args.has_routing() {
-        update_tcp_locked(new_state, args, now, false);
+        set_tcp_routing(new_state, args);
+    } else {
+        new_state.pid = args.pid;
+        if ptr_opt.is_some() {
+            new_state.trace_id = honk_ebpf_common::ROUTE_TRACE_LOST;
+        }
     }
     if let Some(ptr) = ptr_opt {
         unsafe { bpf_spin_lock(&mut (*ptr).lock) };
@@ -408,10 +408,7 @@ fn publish_fresh_tcp(
     {
         occupancy_add(OCCUPANCY_INSERTS);
     } else {
-        let stats_key = BpfStatsKey::TcpConnOverflow as u32;
-        if let Some(counter) = crate::maps::BPF_STATS_MAP.get_ptr_mut(stats_key) {
-            unsafe { *counter += 1 };
-        }
+        increment_bpf_stat(BpfStatsKey::TcpConnOverflow);
         send_dae_event(
             honk_ebpf_common::event::DaeEventType::TcpConnOverflow as u32,
             args.pid,
@@ -549,8 +546,11 @@ pub fn mark_tcp_seen(
     trace_id: u32,
     syn: &TcpPublisher,
 ) -> Option<&'static mut ConnState> {
-    let zero: u32 = 0;
-    let args = unsafe { CONNTRACK_ARGS_MAP.get_ptr_mut(zero).map(|ptr| &mut *ptr)? };
+    // Reverse observations have no claim for an unsolicited wire SYN.
+    if is_new_tcp_connection(tcph) == (syn.syn == TcpSyn::NonSyn) {
+        return None;
+    }
+    let args = unsafe { &mut *CONNTRACK_ARGS_MAP.get_ptr_mut(0)? };
 
     // Build routing tuple (all three must be present for routing to be set).
     let routing = match (outbound, mark, must) {
@@ -560,31 +560,20 @@ pub fn mark_tcp_seen(
 
     args.set(dscp, pid, routing, mac, pname);
     args.trace_id = trace_id;
-    if is_new_tcp_connection(tcph) == (syn.syn == TcpSyn::NonSyn) {
-        return None;
-    }
-    let mut expected_incarnation = 0;
     if syn.syn != TcpSyn::NonSyn {
         if !syn.is_fresh() && args.has_routing() {
             return None;
         }
         args.incarnation = syn.incarnation;
         args.tcp_syn_isn = u32::from_be_bytes(tcph.seq);
-        expected_incarnation = syn.expected_incarnation;
     }
 
-    let key_ptr: *const TuplesKey = key;
-    let args_ptr: *mut ConntrackArgs = args;
     let result = __mark_tcp_seen(
-        key_ptr,
+        key,
         syn.syn,
         tcph.fin() != 0 || tcph.rst() != 0,
-        args_ptr,
-        expected_incarnation,
+        args,
+        syn.expected_incarnation,
     );
-    if result.is_null() {
-        None
-    } else {
-        Some(unsafe { &mut *result })
-    }
+    unsafe { result.as_mut() }
 }

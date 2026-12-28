@@ -54,11 +54,18 @@ export function readGroupEntries(text: string): GroupEntry[] {
     .flatMap(block =>
       block.children.map(entry => {
         const fields = groupFields(text, entry, tokens);
-        const head = tokens.find(token => token.from === entry.from);
+        let headEnd = entry.from;
+        for (let i = tokens.length - 1; i >= 0; i--) {
+          const token = tokens[i];
+          if (token.from < entry.from || token.to > entry.open) continue;
+          if (token.kind === 'comment' || text.slice(token.from, token.to) === ':') continue;
+          headEnd = token.to;
+          break;
+        }
         const last = (name: string) => fields.filter(field => field.name === name).at(-1)?.value ?? null;
         return {
           name: entry.name,
-          written: head ? text.slice(head.from, head.to) : entry.name,
+          written: headEnd > entry.from ? text.slice(entry.from, headEnd) : entry.name,
           filters: fields.filter(field => field.name === 'filter').map(field => field.value),
           policy: last('policy'),
           default: last('default'),

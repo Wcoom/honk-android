@@ -28,7 +28,7 @@ pub(crate) fn probe_socket_marks(mark: u32) -> anyhow::Result<u64> {
                 tracing::warn!(
                     label,
                     netns_ino = format_args!("{ino:#x}"),
-                    "[K5X-DIAG] probe_socket_marks: SO_NETNS_COOKIE unavailable (ENOPROTOOPT); using netns inode fallback"
+                    "probe_socket_marks: SO_NETNS_COOKIE unavailable (ENOPROTOOPT); using netns inode fallback"
                 );
                 ino
             }
@@ -36,7 +36,7 @@ pub(crate) fn probe_socket_marks(mark: u32) -> anyhow::Result<u64> {
                 tracing::error!(
                     label,
                     error = %error,
-                    "[K5X-DIAG] probe_socket_marks: SO_NETNS_COOKIE failed"
+                    "probe_socket_marks: SO_NETNS_COOKIE failed"
                 );
                 return Err(
                     anyhow::Error::new(error).context("read SO_NETNS_COOKIE (Linux 5.14 or newer)")
@@ -47,7 +47,7 @@ pub(crate) fn probe_socket_marks(mark: u32) -> anyhow::Result<u64> {
     tracing::info!(
         mark = format_args!("{mark:#x}"),
         cookie = format_args!("{cookie:#x}"),
-        "[K5X-DIAG] probe_socket_marks verified TCP/UDP SO_MARK and SO_NETNS_COOKIE"
+        "probe_socket_marks verified TCP/UDP SO_MARK and SO_NETNS_COOKIE"
     );
     Ok(cookie)
 }
@@ -297,7 +297,7 @@ fn build_tproxy_udp(
                     ONCE.call_once(|| {
                         warn!(
                             error = %err,
-                            "[K5X-DIAG] SO_RCVMARK unavailable (ENOPROTOOPT, Linux < 5.18); using compat UDP/53 handoff/control-plane path"
+                            "SO_RCVMARK unavailable (ENOPROTOOPT, Linux < 5.18); using compat UDP/53 handoff/control-plane path"
                         );
                     });
                 }
@@ -734,7 +734,7 @@ impl UdpRecvBatch {
             Ok(()) => {
                 tracing::debug!(
                     fd = socket.as_raw_fd(),
-                    "[K5X-DIAG] UDP listener using SO_RCVPRIORITY(82)"
+                    "UDP listener using SO_RCVPRIORITY(82)"
                 );
                 return Ok(());
             }
@@ -744,7 +744,7 @@ impl UdpRecvBatch {
                     raw_os_error = ?err.raw_os_error(),
                     error = %err,
                     has_bpf_trace = trace.is_some(),
-                    "[K5X-DIAG] SO_RCVPRIORITY(82) unavailable; falling back to eBPF ReceiveTrace"
+                    "SO_RCVPRIORITY(82) unavailable; falling back to eBPF ReceiveTrace"
                 );
             }
         }

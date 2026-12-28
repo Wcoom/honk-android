@@ -2,6 +2,7 @@
 
 use clap::Parser;
 use honk_core::Cli;
+use std::path::Path;
 
 /// musl's stock malloc is slow under contention; route all Rust
 /// allocations through jemalloc in the shipped binary.
@@ -39,8 +40,31 @@ where
     runtime.block_on(runtime.spawn(future))?
 }
 
+fn ensure_android_ca_certs_env() {
+    let cert_dir = std::env::var_os("SSL_CERT_DIR");
+    if let Some(file) = std::env::var_os("SSL_CERT_FILE") {
+        if Path::new(&file).is_dir() {
+            if cert_dir.is_none() {
+                unsafe { std::env::set_var("SSL_CERT_DIR", &file) };
+            }
+            unsafe { std::env::remove_var("SSL_CERT_FILE") };
+        }
+    } else if cert_dir.is_none() {
+        for dir in [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ] {
+            if Path::new(dir).is_dir() {
+                unsafe { std::env::set_var("SSL_CERT_DIR", dir) };
+                break;
+            }
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     honk_core::record_startup_args(std::env::args_os().skip(1).collect());
+    ensure_android_ca_certs_env();
 
     #[cfg(all(feature = "jemalloc", target_os = "linux"))]
     disable_transparent_huge_pages()?;
@@ -55,7 +79,7 @@ fn main() -> anyhow::Result<()> {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 1)
         .or_else(|| {
-            (!std::path::Path::new("/var/lib").is_dir()).then(|| {
+            (!Path::new("/var/lib").is_dir()).then(|| {
                 std::thread::available_parallelism()
                     .map(|n| n.get().min(4))
                     .unwrap_or(4)

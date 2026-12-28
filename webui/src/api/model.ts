@@ -213,10 +213,10 @@ export type CoreUpdateStatus = {
   observed_at: string;
   repo: string;
   current_version: string;
-  current_revision: string;
+  current_revision: string | null;
   target: string;
   asset_name: string;
-  executable_path: string;
+  executable_path: string | null;
   can_apply: boolean;
   cannot_apply_reason: string | null;
   applying: boolean;

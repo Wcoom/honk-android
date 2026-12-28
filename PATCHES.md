@@ -1,6 +1,6 @@
 # honk-android：对上游 honk 的改动清单
 
-基线：`daeuniverse/honk` `main` 分支 [a0d602b3](https://github.com/daeuniverse/honk/commit/a0d602b353ab565babcc724d18dbaa9d49783c53)。`patches/honk-android.patch` 以该提交为基准，文件路径相对于 `src/`，不包含被忽略的 `AGENTS.md` 和 Python 字节码。
+本补丁以 `daeuniverse/honk` `main` 分支的 [`3c38c326`](https://github.com/daeuniverse/honk/commit/3c38c3261a24b749b82a7fe61d3c8f91dd6c6395) 为基线。`patches/honk-android.patch` 中的文件路径相对于 `src/`，不包含被忽略的 `AGENTS.md` 和 Python 字节码。
 
 ## 1. eBPF 数据面：适配 Android GKI 6.1+ / 6.6+ Verifier（1M 指令上限 + 512B 栈上限）
 
@@ -67,7 +67,7 @@
 - `crates/honk-core/src/lib.rs`（`ensure_dedicated_cgroup()`）、`crates/honk-core/src/native_api/telemetry.rs`：
   - 当 `honk-core` 运行于 Android 根 cgroup 时，自动开启 `cgroup.subtree_control` `+memory` 并迁入独立叶子 cgroup `/sys/fs/cgroup/honk`（无 cgroup v2 memory 时回退 cgroup v1 memory 挂载点），同时声明 `cgroup.limit_bytes` 使 Doona 完整显示内存板块全部指标。
 - `crates/honk-core/src/native_api/{core_update.rs,types.rs}`、`crates/honk-core/src/{main.rs,native_api.rs}` 与 `webui/`：
-  - 同步 `Zakkaus/doona` 主线至 `d3caa943`（`0.1.0-rc.10`；接入策略组重命名、监听密钥下编辑组/规则/DNS、设备代理作用域、DNS 统计/上游列表、节点链接预览、WireGuard 节点管理及界面修复），保留 `GET/POST /api/v1/x-honk/core/update` 核心在线更新与 Doona 标准版/Lite 版核心更新卡片，并通过 [`build.sh`](./build.sh) 自动内嵌构建。
+  - Doona 基线为 `Zakkaus/doona` 的 `a421682f`，版本仍为 `0.1.0-rc.10`。支持策略组重命名、监听密钥下编辑组/规则/DNS、设备代理作用域、DNS 统计与上游列表、节点链接预览及 WireGuard 节点管理。标准版与 Lite 版均保留核心在线更新卡片，通过 `GET/POST /api/v1/x-honk/core/update` 对接核心，并在 [`build.sh`](./build.sh) 构建时嵌入核心。
 
 ## 7. 高通蜂窝数据面旁路、直连 DNS/核验可靠性与 Android 切网修复
 
@@ -140,3 +140,22 @@
 - `build.sh`：仅当本地不存在 `webui/package.json` 且显式 `FETCH_DOONA=1` 时获取上游前端，存在本地 Doona 时始终本地构建以保留 Android 核心更新入口。
 - `ci/ebpf-objects.sh`：eBPF 收据输入清单加入 `crates/honk-ebpf/build.rs`，避免其变更后继续复用陈旧对象。
 - `toolchain/rustc-remap-wrapper`、`.gitattributes`：新增 eBPF 路径重映射包装器并约束 LF；该包装器已随发布提交纳入版本库。
+
+## 12. v1.0.21 上游同步、审查精简与 eBPF 数据面优化
+
+- **honk 同步**
+  - 合入 [daeuniverse/honk `a0d602b3..3c38c326`](https://github.com/daeuniverse/honk/compare/a0d602b3...3c38c326) 的 11 个提交。
+  - Shadowsocks 多跳 UDP 链（`#650`）、datapath 配置错误诊断（`#663`）、outbound 分配计数测试稳定化（`#665`）和 Native API 热重载应用地理数据下载 URL 与路由（`#666`）。
+  - 优化单队列 TUN RX 与 Direct 套接字在活跃轮次的轮询（`#671`）、Aya 两段内核版本号回退修复（`#673`）及 DNS 复用 TCP 流失败后新建连接重试（`#679`）。
+  - 同步 CI syslog 测试与 reload benchmark 构建（`#681`、`#684`）。由原生 `honk-io` 统一管理 XDP、TUN 与 bare TUN 的 I/O（`#685`）。通过 `Config` 限制 TUN GRO 的 `rcv_wnd`，默认 TCP 拥塞控制改为 BBR（`#686`）。
+- **Doona 同步**
+  - 合入 [Zakkaus/doona `d3caa943..a421682f`](https://github.com/Zakkaus/doona/compare/d3caa943...a421682f) 的 12 个提交，版本仍为 `0.1.0-rc.10`。
+  - 节点列表记住地区筛选。批量测试遇到单个节点繁忙时继续处理其余节点，单次探测任务可并发测试多个节点。
+  - 减少首页加载的节点页代码，修复语言切换竞态，并对重复警告去重。优化登录页文案与排版，更新 Qiangguo 调色板文案与站点链接。
+  - 标准版与 Lite 版均保留 Android 核心在线更新入口。标准版 `CoreUpdateCard.tsx` 将 `status?.applying` 纳入忙碌判断。
+- **代码审查与精简** 逐切片审查 `honk-ebpf`、`honk-ebpf-common`、`honk-io`、`honk-netstack`、`honk-config`、`honk-dns`、`honk-outbound`、`honk-core` 与 `webui/`。核心审查覆盖控制面、连接、热重载、Janitor、Native API、Clash API 和 eBPF 装载。清理冗余防御分支、重复校验、多余克隆和无用路径，并优化 `honk-io`、TUN、`honk-netstack` 与 `honk-outbound` 热路径。
+- **eBPF 栈优化** `crates/honk-ebpf/src/{fragment.rs,route.rs}` 中，现代与 `compat-5x` 共用 `write_key_in_place`，单次原地写入 `FragmentKey`，并消除 `honk_normalize_process_name` 的 `assume_init()` 二次栈拷贝。`fragment::condemned`（40 B）、`honk_fragment_record`（56 B，75 条指令）、`honk_normalize_process_name`（24 B）及全部现代与 `compat-5x` TC 路由函数均无 `memset`、`memcpy` 或 `memmove` 调用。全链最大栈深为 416 B，低于 512 B 上限。
+- **实机调试与部署修复**
+  - `crates/honk-core/src/ebpf/real/kernel_diag.rs` 将 `SOCK_OPS::bpf_get_netns_cookie` 能力探测改为 `sockops_netns_cookie_supported()`。探测程序设置 `r0 = 1` 返回合法判定值，以 `BPF_PROG_LOAD` 的结果判断支持情况，消除启动探测在 `dmesg` 中留下的校验失败记录与对日志文本的依赖。
+  - `skill/honk-android/scripts/deploy_honk_android.sh` 移除对已有 `honk/` 目录树的 `chown -R`，仅初始化缺失目录并设置本次推送文件的属主，保留已有状态库与地理数据目录权限。
+- **补丁验证** `patches/honk-android.patch` 基于 `3c38c326`，涉及 148 个文件，共 35,878 行。双向 `git apply --check` 与 CI 反向校验通过。构建与实机结果见 [v1.0.21 发布记录](./CHANGELOG.md#v1021-2026-12-28)。

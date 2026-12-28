@@ -79,7 +79,7 @@ impl Drop for Dae0Guard {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn create_dae0_link() -> anyhow::Result<(Dae0Guard, Dae0Setup)> {
     create_dae0_link_with_forwarding(true)
 }
@@ -124,7 +124,7 @@ pub(crate) fn create_dae0_link_with_forwarding(
             setup.peer_mac()[4],
             setup.peer_mac()[5],
         ),
-        "[K5X-DIAG] read dae0/dae0peer link identities"
+        "read dae0/dae0peer link identities"
     );
 
     // These are datapath-critical: a "successful" startup without them is
@@ -150,7 +150,7 @@ pub(crate) fn create_dae0_link_with_forwarding(
         ("net.ipv6.conf.dae0.forwarding", "1"),
     ] {
         if let Err(e) = set_sysctl(key, val) {
-            warn!(key, val, error = %e, "[K5X-DIAG] optional host dae0 IPv6 sysctl failed");
+            warn!(key, val, error = %e, "optional host dae0 IPv6 sysctl failed");
         }
     }
 
@@ -170,7 +170,7 @@ pub(crate) fn create_dae0_link_with_forwarding(
     let host_v6: std::net::Ipv6Addr = DAENS_HOST_IPV6.parse().unwrap();
     let _ = nl.addr_op(false, dae0_idx, netlink::FAM_V6, &host_v6.octets(), 64);
     if let Err(e) = nl.addr_op(true, dae0_idx, netlink::FAM_V6, &host_v6.octets(), 64) {
-        warn!(error = %e, "[K5X-DIAG] optional host dae0 IPv6 address failed");
+        warn!(error = %e, "optional host dae0 IPv6 address failed");
     }
 
     // Only enable global IPv6 forwarding when LAN forwarding is configured;
@@ -180,13 +180,13 @@ pub(crate) fn create_dae0_link_with_forwarding(
     if enable_global_ipv6_forwarding
         && let Err(e) = set_sysctl("net.ipv6.conf.all.forwarding", "1")
     {
-        warn!(error = %e, "[K5X-DIAG] optional net.ipv6.conf.all.forwarding=1 failed");
+        warn!(error = %e, "optional net.ipv6.conf.all.forwarding=1 failed");
     }
 
     Ok((guard, setup))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyhow::Result<()> {
     setup_daens_namespace_with_tproxy(tproxy_mark, tproxy_port, false)
 }
@@ -325,8 +325,8 @@ pub(crate) fn setup_daens_namespace_with_tproxy(
             ("net.ipv6.conf.dae0peer.accept_ra", "0"),
         ] {
             match set_sysctl(key, val) {
-                Ok(()) => tracing::debug!(key, val, "[K5X-DIAG] daens sysctl set"),
-                Err(e) => warn!(key, val, error = %e, "[K5X-DIAG] daens sysctl failed"),
+                Ok(()) => tracing::debug!(key, val, "daens sysctl set"),
+                Err(e) => warn!(key, val, error = %e, "daens sysctl failed"),
             }
         }
 
@@ -369,7 +369,7 @@ pub(crate) fn setup_daens_namespace_with_tproxy(
 #[cfg(target_os = "linux")]
 pub(crate) const DAENS_NS_PATH: &str = "/var/run/netns/daens";
 
-/// Runtime truth for "daens is set up", set by [`setup_daens_namespace`]
+/// Runtime truth for "daens is set up", set by [`setup_daens_namespace_with_tproxy`]
 /// on success. Socket creation must key on this, never on
 /// `DAENS_NS_PATH` existing — a leftover or failed compat mount says
 /// nothing about the datapath (a first clean deploy once bound every
@@ -506,7 +506,7 @@ pub(crate) fn daens_netns_id() -> anyhow::Result<i32> {
     use std::os::fd::AsFd as _;
 
     let id = netlink::NlSock::new()?.ensure_netns_id(daens_fd()?.as_fd())?;
-    tracing::info!(daens_netns_id = id, "[K5X-DIAG] resolved daens netns id");
+    tracing::info!(daens_netns_id = id, "resolved daens netns id");
     Ok(id)
 }
 
@@ -541,19 +541,19 @@ pub(crate) fn daens_netns_cookie() -> anyhow::Result<u64> {
         Ok((cookie, false)) => {
             tracing::info!(
                 cookie = format_args!("{cookie:#x}"),
-                "[K5X-DIAG] resolved daens SO_NETNS_COOKIE"
+                "resolved daens SO_NETNS_COOKIE"
             );
         }
         Ok((cookie, true)) => {
             tracing::warn!(
                 netns_ino = format_args!("{cookie:#x}"),
-                "[K5X-DIAG] SO_NETNS_COOKIE unavailable (ENOPROTOOPT, Linux < 5.14); using daens netns inode fallback"
+                "SO_NETNS_COOKIE unavailable (ENOPROTOOPT, Linux < 5.14); using daens netns inode fallback"
             );
         }
         Err(error) => {
             tracing::error!(
                 error = %format_args!("{error:#}"),
-                "[K5X-DIAG] daens netns cookie resolution failed"
+                "daens netns cookie resolution failed"
             );
         }
     }
@@ -613,7 +613,7 @@ fn install_daens_xt_tproxy_rules(
         bin = %v4_bin,
         mark = %mark_arg,
         tproxy_port,
-        "[K5X-DIAG] installed daens IPv4 xt_TPROXY rules (TCP+UDP)"
+        "installed daens IPv4 xt_TPROXY rules (TCP+UDP)"
     );
 
     if ipv6 {
@@ -654,7 +654,7 @@ fn install_daens_xt_tproxy_rules(
                             bin = %v6_bin,
                             proto,
                             error = %format_args!("{err:#}"),
-                            "[K5X-DIAG] optional daens IPv6 xt_TPROXY rule failed (IPv6 TPROXY degraded)"
+                            "optional daens IPv6 xt_TPROXY rule failed (IPv6 TPROXY degraded)"
                         );
                         ok = false;
                     }
@@ -664,12 +664,12 @@ fn install_daens_xt_tproxy_rules(
                         bin = %v6_bin,
                         mark = %mark_arg,
                         tproxy_port,
-                        "[K5X-DIAG] installed daens IPv6 xt_TPROXY rules (TCP+UDP)"
+                        "installed daens IPv6 xt_TPROXY rules (TCP+UDP)"
                     );
                 }
             }
             None => {
-                warn!("[K5X-DIAG] ip6tables not found; daens IPv6 xt_TPROXY disabled");
+                warn!("ip6tables not found; daens IPv6 xt_TPROXY disabled");
             }
         }
     }

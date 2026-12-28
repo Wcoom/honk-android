@@ -49,6 +49,7 @@ const AF_INET6: i32 = libc::AF_INET6;
 
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_ACK: u16 = 0x04;
+#[cfg(feature = "legacy-tc")]
 const NLM_F_ECHO: u16 = 0x08;
 const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
@@ -57,6 +58,7 @@ const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_DUMP_INTR: u16 = 0x10;
 #[cfg(feature = "packet-ebpf")]
 const NLM_F_DUMP: u16 = 0x300;
+#[cfg(feature = "legacy-tc")]
 const NLA_F_NESTED: u16 = 1 << 15;
 
 const NLMSG_ERROR: u16 = 2;
@@ -75,22 +77,38 @@ const RTM_DELRULE: u16 = 33;
 const RTM_NEWRULE: u16 = 32;
 #[cfg(feature = "legacy-tc")]
 const RTM_NEWNEIGH: u16 = 28;
+#[cfg(feature = "legacy-tc")]
 const RTM_NEWQDISC: u16 = 36;
+#[cfg(feature = "legacy-tc")]
 const RTM_NEWTFILTER: u16 = 44;
+#[cfg(feature = "legacy-tc")]
 const RTM_DELTFILTER: u16 = 45;
+#[cfg(feature = "legacy-tc")]
 const RTM_GETTFILTER: u16 = 46;
 
+#[cfg(feature = "legacy-tc")]
 const TC_H_CLSACT_HANDLE: u32 = 0xFFFF_0000;
+#[cfg(feature = "legacy-tc")]
 const TC_H_CLSACT_PARENT: u32 = 0xFFFF_FFF1;
+#[cfg(feature = "legacy-tc")]
 const TC_H_MIN_INGRESS: u32 = 0xFFFF_FFF2;
+#[cfg(feature = "legacy-tc")]
 const TC_H_MIN_EGRESS: u32 = 0xFFFF_FFF3;
+#[cfg(feature = "legacy-tc")]
 const ETH_P_ALL: u16 = 0x0003;
+#[cfg(feature = "legacy-tc")]
 const TCA_KIND: u16 = 1;
+#[cfg(feature = "legacy-tc")]
 const TCA_OPTIONS: u16 = 2;
+#[cfg(feature = "legacy-tc")]
 const TCA_BPF_FD: u16 = 6;
+#[cfg(feature = "legacy-tc")]
 const TCA_BPF_NAME: u16 = 7;
+#[cfg(feature = "legacy-tc")]
 const TCA_BPF_FLAGS: u16 = 8;
+#[cfg(feature = "legacy-tc")]
 const TCA_BPF_ID: u16 = 11;
+#[cfg(feature = "legacy-tc")]
 const TCA_BPF_FLAG_ACT_DIRECT: u32 = 1;
 
 const ARPHRD_ETHER: u16 = 1;
@@ -208,6 +226,7 @@ struct NdMsg {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[cfg(feature = "legacy-tc")]
 struct TcMsg {
     tcm_family: u8,
     tcm_pad1: u8,
@@ -659,7 +678,7 @@ impl NlSock {
     pub(crate) fn add_link_pair(&mut self, name: &str, peer: &str) -> io::Result<LinkPairKind> {
         match self.add_netkit_pair(name, peer) {
             Ok(()) => {
-                tracing::info!(name, peer, "[K5X-DIAG] created netkit link pair");
+                tracing::info!(name, peer, "created netkit link pair");
                 Ok(LinkPairKind::Netkit)
             }
             Err(error) if netkit_unavailable(&error) => {
@@ -668,7 +687,7 @@ impl NlSock {
                     peer,
                     raw_os_error = ?error.raw_os_error(),
                     error = %error,
-                    "[K5X-DIAG] netkit unavailable (expected on Linux < 6.7); falling back to veth pair"
+                    "netkit unavailable (expected on Linux < 6.7); falling back to veth pair"
                 );
                 self.add_veth_pair(name, peer).map_err(|veth_err| {
                     tracing::error!(
@@ -676,7 +695,7 @@ impl NlSock {
                         peer,
                         raw_os_error = ?veth_err.raw_os_error(),
                         error = %veth_err,
-                        "[K5X-DIAG] add_veth_pair fallback failed"
+                        "add_veth_pair fallback failed"
                     );
                     veth_err
                 })?;
@@ -688,7 +707,7 @@ impl NlSock {
                     peer,
                     raw_os_error = ?error.raw_os_error(),
                     error = %error,
-                    "[K5X-DIAG] add_netkit_pair failed with unexpected error"
+                    "add_netkit_pair failed with unexpected error"
                 );
                 Err(error)
             }

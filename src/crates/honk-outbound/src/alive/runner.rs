@@ -12,7 +12,6 @@ pub(super) struct HealthControl {
     active: usize,
     loop_running: bool,
     auto_parked: bool,
-    failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -154,8 +153,7 @@ impl Drop for HealthLoopGuard {
         let mut control = self.alive.health_control.lock();
         control.loop_running = false;
         if !self.terminal {
-            control.failed = true;
-            self.alive.health_mode.send_replace(HealthMode::Stopped);
+            self.alive.health_mode.send_replace(HealthMode::Failed);
         }
         self.alive.health_changed.notify_waiters();
     }
@@ -179,9 +177,6 @@ impl AliveDialerSet {
 
     fn admit_health_probe(&self, automatic: bool) -> Result<ProbeCancellation, HealthCheckError> {
         let mut control = self.health_control.lock();
-        if control.failed {
-            return Err(HealthCheckError::WorkerFailed);
-        }
         match *self.health_mode.borrow() {
             HealthMode::Running => {}
             HealthMode::Stopped => return Err(HealthCheckError::Stopped),
@@ -213,7 +208,9 @@ impl AliveDialerSet {
     fn finish_health_probe(&self) {
         let mut control = self.health_control.lock();
         control.active -= 1;
-        control.failed |= std::thread::panicking();
+        if std::thread::panicking() {
+            self.health_mode.send_replace(HealthMode::Failed);
+        }
         self.health_changed.notify_waiters();
     }
 
@@ -235,6 +232,7 @@ impl AliveDialerSet {
             while let Some(result) = tasks.try_join_next() {
                 if result.is_err() {
                     cancel.report_cleanup_failure();
+                    return Err(HealthCheckError::WorkerFailed);
                 }
             }
             if tasks.len() >= 10 {
@@ -255,31 +253,37 @@ impl AliveDialerSet {
 
     /// Park autonomous work without closing explicit measurement admission.
     pub async fn set_auto_probe_enabled(&self, enabled: bool) {
-        self.auto_probe_enabled.send_if_modified(|old| {
+        let changed = self.auto_probe_enabled.send_if_modified(|old| {
             let changed = *old != enabled;
             *old = enabled;
             changed
         });
         if enabled {
+            if changed {
+                self.health_changed.notify_waiters();
+            }
             return;
         }
-        loop {
+        let owner = loop {
             let changed = self.health_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
                 let control = self.health_control.lock();
+                // Re-enabling may supersede the park before the loop observes it.
+                if *self.auto_probe_enabled.borrow() {
+                    return;
+                }
                 if !control.loop_running || control.auto_parked {
-                    break;
+                    break self.auto_resolver_tasks.lock().take();
                 }
             }
             changed.await;
-        }
-        self.join_auto_resolvers().await;
+        };
+        self.join_resolvers(owner).await;
     }
 
-    async fn join_auto_resolvers(&self) {
-        let owner = self.auto_resolver_tasks.lock().take();
+    async fn join_resolvers(&self, owner: Option<Arc<crate::runtime::TaskOwner>>) {
         if let Some(owner) = owner {
             owner.close().await;
             if owner.has_failed() {
@@ -324,18 +328,12 @@ impl AliveDialerSet {
                         && self.external_probes.lock().is_empty()
                 };
                 if drained {
-                    {
-                        self.join_auto_resolvers().await;
-                        let owner = self.health_resolver_tasks.lock().clone();
-                        if let Some(owner) = owner {
-                            owner.close().await;
-                            if owner.has_failed() {
-                                self.health_worker_failed();
-                            }
-                        }
-                    }
-                    let control = self.health_control.lock();
-                    return if control.failed || *self.health_mode.borrow() == HealthMode::Failed {
+                    // Retain both owners if a shutdown waiter is cancelled during close.
+                    let auto = self.auto_resolver_tasks.lock().clone();
+                    self.join_resolvers(auto).await;
+                    let manual = self.health_resolver_tasks.lock().clone();
+                    self.join_resolvers(manual).await;
+                    return if *self.health_mode.borrow() == HealthMode::Failed {
                         Err(HealthCheckError::WorkerFailed)
                     } else {
                         Ok(())
@@ -370,10 +368,10 @@ impl AliveDialerSet {
     }
 
     fn health_worker_failed(&self) {
-        self.health_control.lock().failed = true;
-        self.health_mode.send_replace(HealthMode::Stopped);
+        self.health_mode.send_replace(HealthMode::Failed);
         self.health_changed.notify_waiters();
     }
+
     pub async fn run_health_check_cycle(self: &Arc<Self>, timeout: Duration) {
         self.run_health_check_cycle_concurrent(timeout, 1).await;
     }
@@ -389,21 +387,24 @@ impl AliveDialerSet {
         F: Future<Output = ()> + Send + 'static,
     {
         let concurrency = concurrency.max(1);
-        let route_prober = (!score_only)
-            .then(|| self.route_http_prober.read().clone())
-            .flatten();
+        let route_prober = if score_only {
+            None
+        } else {
+            self.route_http_prober.read().clone()
+        };
         // A sweep stays bounded even if earlier misses become due again
         // while the other slots drain.
-        let mut route_budget = route_prober.as_ref().map_or(0, |_| concurrency);
+        let mut route_budget = concurrency;
         let mut prefer_route = true;
         let mut nodes = nodes.peekable();
         let mut workers = tokio::task::JoinSet::new();
         loop {
             while workers.len() < concurrency && !cancel.is_cancelled() {
-                if route_budget > 0 && (prefer_route || nodes.peek().is_none()) {
-                    if let Some(prober) = route_prober.as_ref()
-                        && let Some(ticket) = self.take_route_probe()
-                    {
+                if route_budget > 0
+                    && let Some(prober) = &route_prober
+                    && (prefer_route || nodes.peek().is_none())
+                {
+                    if let Some(ticket) = self.take_route_probe() {
                         let deadline = tokio::time::Instant::now() + timeout;
                         let this = Arc::clone(self);
                         let prober = Arc::clone(prober);
@@ -432,6 +433,15 @@ impl AliveDialerSet {
         }
     }
 
+    fn probe_registrations(&self) -> Vec<(Uuid, Arc<RegisteredNode>)> {
+        self.registered
+            .read()
+            .nodes
+            .iter()
+            .map(|(id, node)| (*id, Arc::clone(node)))
+            .collect()
+    }
+
     /// Revisit failed routes and dead protocol families between full cycles.
     /// The delay between configured health sweeps need not delay recovery.
     pub(crate) async fn run_recovery_cycle(
@@ -440,56 +450,37 @@ impl AliveDialerSet {
         concurrency: usize,
         automatic: bool,
     ) {
-        let Ok(permit) = self.acquire_health_probe_for(automatic) else {
+        let Ok(mut permit) = self.acquire_health_probe_for(automatic) else {
             return;
         };
-        let nodes: Vec<_> = self
-            .registered
-            .read()
-            .nodes
-            .iter()
-            .map(|(id, node)| (*id, Arc::clone(node)))
-            .collect();
-        let mut cancel = permit.cancellation();
+        let nodes = self.probe_registrations();
         let wave = self.open_score_wave(false);
-        cancel.score_wave = Some(wave.clone());
+        permit.cancel.score_wave = Some(Arc::clone(&wave));
+        let cancel = &permit.cancel;
 
         // Suspended nodes only recover when an owning idle automatic group has
         // no alive recovery leaf left on `(Tcp, V4)` or `(DataUdp, V4)` (TC
         // ignores DnsUdp and allows V6→V4 fallback, never V4→V6).
         let due = nodes.into_iter().filter_map(|(id, registration)| {
             let suspended = self.is_probe_suspended(id);
-            let tcp_due = if suspended {
-                self.needs_idle_recovery(id, ProbeDomain::Tcp)
-                    && !self.store.is_alive_for(id, ProbeDomain::Tcp, IpVersion::V4)
-                    && self.should_probe(id, ProbeDomain::Tcp, IpVersion::V4)
-            } else {
-                [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
-                    !self.store.is_alive_for(id, ProbeDomain::Tcp, ipver)
-                        && self.should_probe(id, ProbeDomain::Tcp, ipver)
-                })
+            let due = |domain, ipver| {
+                !self.store.is_alive_for(id, domain, ipver) && self.should_probe(id, domain, ipver)
             };
-            let udp_due = wave.recovering(id)
-                || if suspended {
-                    self.needs_idle_recovery(id, ProbeDomain::DataUdp)
-                        && !self
-                            .store
-                            .is_alive_for(id, ProbeDomain::DataUdp, IpVersion::V4)
-                        && self.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4)
+            let recover = |domain| {
+                if suspended {
+                    due(domain, IpVersion::V4) && self.needs_idle_recovery(id, domain)
                 } else {
-                    [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
-                        .into_iter()
-                        .any(|domain| {
-                            [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
-                                !self.store.is_alive_for(id, domain, ipver)
-                                    && self.should_probe(id, domain, ipver)
-                            })
-                        })
-                };
+                    due(domain, IpVersion::V4) || due(domain, IpVersion::V6)
+                }
+            };
+            let tcp_due = recover(ProbeDomain::Tcp);
+            let udp_due = wave.recovering(id)
+                || recover(ProbeDomain::DataUdp)
+                || (!suspended && recover(ProbeDomain::DnsUdp));
             if !tcp_due && !udp_due {
                 return None;
             }
-            let this = self.clone();
+            let this = Arc::clone(self);
             let cancel = cancel.clone();
             Some(async move {
                 if tcp_due {
@@ -507,16 +498,10 @@ impl AliveDialerSet {
                 }
             })
         });
-        self.run_probe_batch(due, timeout, concurrency, false, &cancel)
+        self.run_probe_batch(due, timeout, concurrency, false, cancel)
             .await;
-        if !cancel.is_cancelled() {
-            self.run_custom_url_sweep(
-                CustomUrlSweep::RecoveryOnly { concurrency },
-                timeout,
-                &cancel,
-            )
+        self.run_custom_url_sweep(CustomUrlSweep::RecoveryOnly { concurrency }, timeout, cancel)
             .await;
-        }
         if !cancel.is_cancelled() {
             wave.publish(&self.check_url.read(), Instant::now());
         }
@@ -548,6 +533,7 @@ impl AliveDialerSet {
 
         let native_epoch = self.health_epoch();
         let now = Instant::now();
+        let concurrency = scope.concurrency().map(|width| width.max(1));
         let mut join_set = tokio::task::JoinSet::new();
 
         for (group, url) in group_urls {
@@ -555,38 +541,12 @@ impl AliveDialerSet {
                 break;
             }
             let members = self.url_members_for(&group);
-            if members.is_empty() {
-                continue;
-            }
-            match scope {
-                CustomUrlSweep::RecoveryOnly { .. }
-                    if members
+            let pinned = (self.is_group_idle(&group)
+                && (matches!(scope, CustomUrlSweep::FullCycle { .. })
+                    || members
                         .iter()
-                        .all(|member| self.is_alive_for_url(&member.tag, &url)) =>
-                {
-                    continue;
-                }
-                CustomUrlSweep::NodeTriggered { node_id }
-                    if !members.iter().any(|member| member.leaf == node_id) =>
-                {
-                    continue;
-                }
-                _ => {}
-            }
-            let idle = self.is_group_idle(&group);
-            let pinned = match scope {
-                CustomUrlSweep::FullCycle { .. } => {
-                    idle.then(|| self.pinned_url_members_for(&group))
-                }
-                CustomUrlSweep::RecoveryOnly { .. }
-                | CustomUrlSweep::NodeTriggered { .. }
-                | CustomUrlSweep::GroupWoken { .. } => {
-                    let all_dead = !members
-                        .iter()
-                        .any(|member| self.is_alive_for_url(&member.tag, &url));
-                    (idle && !all_dead).then(|| self.pinned_url_members_for(&group))
-                }
-            };
+                        .any(|member| self.is_alive_for_url(&member.tag, &url))))
+            .then(|| self.pinned_url_members_for(&group));
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
                 if matches!(scope, CustomUrlSweep::FullCycle { .. }) {
                     tracing::trace!(
@@ -622,49 +582,40 @@ impl AliveDialerSet {
                 {
                     continue;
                 }
-                match scope {
-                    CustomUrlSweep::FullCycle { .. } => {
-                        if !self.should_probe_url(&member.tag, &url) {
-                            continue;
-                        }
-                    }
-                    CustomUrlSweep::RecoveryOnly { .. } => {
-                        if self.is_alive_for_url(&member.tag, &url)
+                let reset_cooldown = match scope {
+                    CustomUrlSweep::FullCycle { .. } | CustomUrlSweep::RecoveryOnly { .. } => {
+                        if (matches!(scope, CustomUrlSweep::RecoveryOnly { .. })
+                            && self.is_alive_for_url(&member.tag, &url))
                             || !self.should_probe_url(&member.tag, &url)
                         {
                             continue;
                         }
+                        false
                     }
-                    CustomUrlSweep::NodeTriggered { node_id } => {
-                        if member.leaf != node_id {
-                            continue;
-                        }
-                        if let Some(state) = self
-                            .store
-                            .url_states
-                            .write()
-                            .get_mut(&(member.tag.clone(), url.clone()))
-                        {
-                            state.cooldown_until = now;
-                        }
+                    CustomUrlSweep::NodeTriggered { node_id } if member.leaf != node_id => continue,
+                    CustomUrlSweep::NodeTriggered { .. } | CustomUrlSweep::GroupWoken { .. } => true,
+                };
+                if let Some(width) = concurrency
+                    && join_set.len() >= width
+                {
+                    if join_set.join_next().await.is_some_and(|r| r.is_err()) {
+                        self.health_worker_failed();
+                        break;
                     }
-                    CustomUrlSweep::GroupWoken { .. } => {
-                        if let Some(state) = self
-                            .store
-                            .url_states
-                            .write()
-                            .get_mut(&(member.tag.clone(), url.clone()))
-                        {
-                            state.cooldown_until = now;
-                        }
+                    if cancel.is_cancelled() {
+                        break;
                     }
                 }
-                if let Some(width) = scope.concurrency() {
-                    if join_set.len() >= width.max(1)
-                        && join_set.join_next().await.is_some_and(|r| r.is_err())
-                    {
-                        self.health_worker_failed();
-                    }
+                if reset_cooldown
+                    && let Some(state) = self
+                        .store
+                        .url_states
+                        .write()
+                        .get_mut(&(member.tag.clone(), url.clone()))
+                {
+                    state.cooldown_until = now;
+                }
+                if concurrency.is_some() {
                     let this = Arc::clone(self);
                     let url = url.clone();
                     let cancel = cancel.clone();
@@ -708,18 +659,17 @@ impl AliveDialerSet {
         let Ok(permit) = self.acquire_health_probe_for(automatic) else {
             return;
         };
-        let cancel = permit.cancellation();
         self.run_custom_url_sweep(
             CustomUrlSweep::GroupWoken {
                 group,
                 concurrency: self.probe_limit,
             },
             timeout,
-            &cancel,
+            &permit.cancel,
         )
         .await;
     }
-    ///
+
     /// Node and route work share available slots (default 10). TCP backoff
     /// does not gate the shared UDP probe; emergency TCP probes retain their
     /// own bounded worker set.
@@ -738,27 +688,22 @@ impl AliveDialerSet {
         score_only: bool,
         automatic: bool,
     ) {
-        let Ok(permit) = self.acquire_health_probe_for(automatic) else {
+        let Ok(mut permit) = self.acquire_health_probe_for(automatic) else {
             return;
         };
-        let mut cancel = permit.cancellation();
         let wave = self.open_score_wave(true);
-        cancel.score_wave = Some(wave.clone());
+        permit.cancel.score_wave = Some(Arc::clone(&wave));
+        let cancel = &permit.cancel;
         if !score_only || self.check_url_ips.read().is_empty() {
-            self.refresh_check_ips_in(&cancel).await;
+            self.refresh_check_ips_in(cancel).await;
         }
 
-        let nodes: Vec<_> = self
-            .registered
-            .read()
-            .nodes
-            .iter()
-            .map(|(id, node)| (*id, Arc::clone(node)))
-            .collect();
+        let nodes = self.probe_registrations();
         let has_registered_nodes = !nodes.is_empty();
 
         let due = nodes.into_iter().filter_map(|(id, registration)| {
-            if self.is_probe_suspended(id) && !wave.recovering(id) {
+            let recovery = wave.recovering(id);
+            if self.is_probe_suspended(id) && !recovery {
                 tracing::trace!("Skipping health check for '{}' (groups idle)", id);
                 return None;
             }
@@ -778,9 +723,8 @@ impl AliveDialerSet {
             if !tcp_due && !udp_due {
                 return None;
             }
-            let this = self.clone();
+            let this = Arc::clone(self);
             let cancel = cancel.clone();
-            let recovery = wave.recovering(id);
             Some(async move {
                 if tcp_due {
                     this.probe_node_in(id, timeout, &cancel).await;
@@ -800,9 +744,9 @@ impl AliveDialerSet {
                 }
             })
         });
-        self.run_probe_batch(due, timeout, concurrency, score_only, &cancel)
+        self.run_probe_batch(due, timeout, concurrency, score_only, cancel)
             .await;
-        if !has_registered_nodes || cancel.is_cancelled() {
+        if !has_registered_nodes {
             return;
         }
         // Per-group custom check URLs (sing-box urltest `url` option):
@@ -817,13 +761,14 @@ impl AliveDialerSet {
                 score_only,
             },
             timeout,
-            &cancel,
+            cancel,
         )
         .await;
         if !cancel.is_cancelled() {
             wave.publish(&self.check_url.read(), Instant::now());
         }
     }
+
     pub fn spawn_health_check_loop(
         self: &Arc<Self>,
         interval: Duration,
@@ -873,14 +818,13 @@ impl AliveDialerSet {
             Duration::from_millis(rand::random::<u64>() % stagger_max.as_millis().max(1) as u64);
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + jitter, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let recovery_floor = if !cfg!(test) && interval >= Duration::from_secs(60) {
-            Duration::from_secs(60)
+        // Long sweeps should not wake a standby device every five seconds.
+        const RECOVERY_FLOOR: Duration = Duration::from_secs(60);
+        let recovery_interval = if !cfg!(test) && interval >= RECOVERY_FLOOR {
+            this.base_cooldown.max(RECOVERY_FLOOR).min(interval)
         } else {
-            this.base_cooldown
+            this.base_cooldown.min(interval).max(Duration::from_secs(1))
         };
-        let recovery_interval = interval
-            .min(this.base_cooldown.max(recovery_floor))
-            .max(Duration::from_secs(1));
         let mut recovery_ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + recovery_interval,
             recovery_interval,
@@ -888,21 +832,16 @@ impl AliveDialerSet {
         recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut was_recovering = false;
         loop {
-            if *mode.borrow_and_update() != HealthMode::Running {
+            let stopping = *mode.borrow_and_update() != HealthMode::Running;
+            if stopping || !*automatic.borrow_and_update() {
                 while let Some(result) = emergency_workers.join_next().await {
                     if result.is_err() {
                         this.health_worker_failed();
                     }
                 }
-                owner.terminal = true;
-                drop(owner);
-                return;
-            }
-            if !*automatic.borrow_and_update() {
-                while let Some(result) = emergency_workers.join_next().await {
-                    if result.is_err() {
-                        this.health_worker_failed();
-                    }
+                if stopping {
+                    owner.terminal = true;
+                    return;
                 }
                 this.health_control.lock().auto_parked = true;
                 this.health_changed.notify_waiters();
@@ -946,36 +885,34 @@ impl AliveDialerSet {
                     }
                 }
                 _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
-                node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
-                    if let Some(id) = node {
-                        {
-                            let mut states = this.store.states.write();
-                            // The emergency probe runs TCP only; UDP
-                            // backoff stays with the UDP domains.
-                            if let Some(entry) = states.get_mut(&id) {
-                                for ipver in [IpVersion::V4, IpVersion::V6] {
-                                    entry[alive_index(ProbeDomain::Tcp, ipver)]
-                                        .cooldown_until = Instant::now();
-                                }
+                Some(id) = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
+                    {
+                        let mut states = this.store.states.write();
+                        // The emergency probe runs TCP only; UDP
+                        // backoff stays with the UDP domains.
+                        if let Some(entry) = states.get_mut(&id) {
+                            for ipver in [IpVersion::V4, IpVersion::V6] {
+                                entry[alive_index(ProbeDomain::Tcp, ipver)]
+                                    .cooldown_until = Instant::now();
                             }
                         }
-                        let this = Arc::clone(&this);
-                        emergency_workers.spawn(async move {
-                            if let Ok(permit) = this.acquire_health_probe_for(true) {
-                                let cancel = permit.cancellation();
-                                this.probe_node_in(id, timeout, &cancel).await;
-                                if this.take_trigger_custom_urls(id) {
-                                    this.run_custom_url_sweep(
-                                        CustomUrlSweep::NodeTriggered { node_id: id },
-                                        timeout,
-                                        &cancel,
-                                    )
-                                    .await;
-                                }
-                            }
-                            this.finish_trigger_probe(id);
-                        });
                     }
+                    let this = Arc::clone(&this);
+                    emergency_workers.spawn(async move {
+                        if let Ok(permit) = this.acquire_health_probe_for(true) {
+                            let cancel = &permit.cancel;
+                            this.probe_node_in(id, timeout, cancel).await;
+                            if this.take_trigger_custom_urls(id) {
+                                this.run_custom_url_sweep(
+                                    CustomUrlSweep::NodeTriggered { node_id: id },
+                                    timeout,
+                                    cancel,
+                                )
+                                .await;
+                            }
+                        }
+                        this.finish_trigger_probe(id);
+                    });
                 }
                 _ = this.score_wake.notified() => {
                     this.run_cycle_for(timeout, concurrency, true, true).await;

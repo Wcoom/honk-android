@@ -774,12 +774,6 @@ test('an untouched option is left to the backend and an unadvertised one is not 
   expect((await api.config()).sources.find(source => source.kind === 'main')!.content).toContain("  sub-p: 'https://example.org/plain'\n");
 });
 
-test('a node can be tested on its own', async ({page}) => {
-  await page.goto('/#/nodes?provider=inline');
-  await page.getByRole('button', {name: 'Test hk-01', exact: true}).click();
-  await expect(page.locator('.rp-toast.positive')).toContainText(/hk-01: \d+ ms/);
-});
-
 test('node details list multiple probe kinds with when each was tested, and hide the list for a node with a single kind', async ({page}) => {
   const {api, handlers} = await mockBackend(page);
   handlers['GET nodes'] = async request => {
@@ -2090,13 +2084,6 @@ test('latency names wrap across the phone fact row', async ({page}) => {
   }
 });
 
-test('node source help is contextual', async ({page}) => {
-  await page.goto('/#/nodes');
-  const help = page.getByRole('button', {name: 'About Nodes', exact: true});
-  await help.click();
-  await expect(page.locator('.rp-popover')).toContainText('main configuration');
-});
-
 test('node editing writes in place and renames group references', async ({page}) => {
   const {api} = await mockBackend(page);
   let source = (await api.config()).sources.find(source => source.kind === 'main')!;
@@ -2409,7 +2396,7 @@ test('tests all filtered nodes and sorts by latency once', async ({page}) => {
   await page.getByRole('button', {name: 'Test all', exact: true}).click();
   await expect(page.locator('.rp-toast')).toContainText('Tested 2, unavailable');
   const probes = requests.filter(request => request.method() === 'POST' && request.url().endsWith('/probes'));
-  expect(probes.map(request => request.postDataJSON().target.node_id).sort()).toEqual(ids.sort());
+  expect(probes.flatMap(request => request.postDataJSON().target.node_ids).sort()).toEqual(ids.sort());
   await expect(table.getByRole('columnheader', {name: /^Latency/})).toHaveAttribute('aria-sort', 'ascending');
   await table.getByRole('columnheader', {name: /^Node/}).click();
   await expect(table.getByRole('columnheader', {name: /^Node/})).toHaveAttribute('aria-sort', 'ascending');

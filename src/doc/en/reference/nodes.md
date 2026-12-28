@@ -76,7 +76,7 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `wg_keepalive` | u16? | null | Persistent keepalive seconds; `0` disables it |
 | `wg_reserved` | byte[3]? | null | WARP client identifier; the driver preserves it in header bytes 1–3; all-zero means absent |
 | `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | Single-peer destination/source prefixes; mask host bits, sort and deduplicate before identity; an explicit empty list rejects |
-| `wg_tcp_congestion_control` | string? | `cubic` (omitted) | Inner TCP congestion control: `cubic` (default, omitted from serialized output) or `bbr` (BBRv3, excluding ECN). WireGuard-only; stripped with a warning on other protocols. Excluded from node identity; changing it replaces the live WireGuard tunnel on hot reload without counting as a node failure. |
+| `wg_tcp_congestion_control` | string? | `bbr` (omitted) | Inner TCP congestion control: `bbr` (default, BBRv3 excluding ECN, omitted from serialized output) or `cubic`. WireGuard-only; stripped with a warning on other protocols. Excluded from node identity; changing it replaces the live WireGuard tunnel on hot reload without counting as a node failure. |
 | `mark` | u32? | `null` | Structured-model outbound `SO_MARK`; not a dae share-link query. |
 | `tags` | string[] | `[]` | Classification metadata; not a dae share-link query. |
 | `subscription_id` / `group_id` | UUID? | `null` | Import and runtime ownership metadata. |
@@ -152,7 +152,18 @@ In a share link, honk ignores a malformed value rather than rejecting the link.
 
 ### `quic_mtu`
 
-Without `mtu`, a direct QUIC socket starts sending at 1252 bytes and advertises a receive limit of 65527 bytes (65519 with Hysteria2 Salamander). An explicit `mtu` (1200–65527) caps both the initial send size and the advertised receive size; Salamander caps both at 65519 to leave room for its eight-byte salt. A flat structured `quic_mtu` accepts any `u16`; a direct socket clamps it to this range at connection setup. Path MTU discovery can limit actual sends. Over a packet carrier, both directions use the raw configured budget (1252 if omitted) capped by the carrier limit and reduced by any filter overhead. honk rejects a resulting size below 1200 instead of clamping it, so a carrier that cannot fit a 1200-byte QUIC Initial refuses the connection.
+`mtu` sets the initial send limit and the advertised receive limit in bytes. Share links accept 1200–65527. The defaults depend on how QUIC reaches the server.
+
+| QUIC transport | Initial send limit | Advertised receive limit |
+| --- | ---: | ---: |
+| Direct socket | 1252 | 65527 |
+| Direct Hysteria2 socket with Salamander | 1252 | 65519 |
+| UDP association from a preceding hop | 1252 | 65527 |
+| Other packet carriers | 1252 | 1252 |
+
+The flat `quic_mtu` field accepts any `u16`. A direct socket clamps the value to 1200–65527 at connection setup. With Salamander, it reserves eight bytes for the salt and caps both limits at 65519. Path MTU discovery can further limit sends.
+
+For a packet carrier, honk takes the smaller of the configured or default limit and the carrier capacity, then subtracts filter overhead. QUIC needs at least 1200 bytes in each direction after this adjustment.
 
 `quic_disable_mtu_discovery` affects probes only. It changes neither the receive limit nor GSO eligibility.
 Hysteria2 accepts both flat keys if they agree and writes both when true. False omits the new key; the old key stays `null` in JSON/YAML and absent in TOML.
@@ -882,7 +893,7 @@ Both `wireguard://` and `wg://` accept the v2rayN-style private key in userinfo 
 | `reserved` | `wg_reserved` | `client_id`, `client-id`; exactly three comma-separated decimal bytes or base64-decoded bytes |
 | `allowedips` | `wg_allowed_ips` | `allowed_ips`, `allowed-ips`; comma-separated IPs/CIDRs, omission defaults to both full routes |
 | `udp` | `network` | `1`/`true` permits, `0`/`false` disables; an explicit packet `network` must agree |
-| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`; case-insensitive `cubic` (default, omitted when encoding share links) or `bbr` |
+| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`; case-insensitive `bbr` (default, omitted when encoding share links) or `cubic` |
 
 WireGuard query aliases are ASCII case-insensitive. No local address is invented when missing. `peers` URI payloads and AmneziaWG wire-obfuscation parameters are unsupported rather than silently downgraded. Endpoint hosts use the existing Node host/port fields. See the [subscription reference](./subscription.md) for Mihomo `peers` and sing-box endpoint mappings.
 
@@ -896,7 +907,7 @@ node {
 
 ## Proxy chains
 
-A chain node reaches its destination through other nodes in turn. List its hop names from entry to exit, separated by `->`:
+TCP and UDP chains use two to four hops. List the node names from entry to exit, separated by `->`.
 
 ```dae
 node {
@@ -908,7 +919,7 @@ node {
 }
 ```
 
-honk connects to the entry's server as for any other proxy. Each later hop runs its handshake inside the stream opened by the preceding hops, and the exit connects to the destination. Groups select a chain through `filter` or the group's `final`, and routing rules reach it through a group.
+honk connects to the entry using its usual dialer. Each subsequent hop uses the stream or UDP association provided by the preceding hop. The exit connects to the destination. Groups can select the chain through `filter` or `final`. Routing rules select the group.
 
 The entry syntax is a honk extension; see the [dialect reference](./dialect.md#node-and-subscription-entries).
 
@@ -943,13 +954,39 @@ honk resolves the entry server as usual. A later stream server name goes to the 
 
 A chain has no server endpoint, credential, or share-link scheme. JSON, YAML, and TOML store `protocol: chain` and the two to four hop names in entry-to-exit order under `hops`. The admitted snapshot exposes a [chain ID](#node-identity) derived from `chain` and the ordered, resolved physical node UUIDs. A chain display rename or a hop display rename with references updated keeps that ID. Changing a hop's physical UUID, for example by replacing its endpoint, credentials, or protocol under the same name, rekeys the chain. Reordering distinct hops or adding or removing a hop also changes the ID. Two chains with the same ordered physical UUIDs fail admission with `duplicate-node-id`. The ordinary node ID rules stay the same.
 
+### UDP forwarding
+
+Configured chains and group routes forward UDP in hop order. honk checks that each hop provides the transport the next hop needs.
+
+| UDP exit | Configuration |
+| --- | --- |
+| Shadowsocks AEAD or Shadowsocks 2022 | Use one or more consecutive Shadowsocks servers at the end of the chain. |
+| Trojan or VMess | Enable UDP on the exit. For VMess, enable `udp_over_tcp` (UoT v2). |
+| VLESS | Enable UDP, turn off multiplexing and set the encoding to `auto` or `native`. Both settings use native UDP through the tunnel. |
+| Hysteria2, TUIC or Juicity | Use a preceding hop that forwards UDP. Hysteria2 port hopping requires multi-target UDP. |
+
+For an all-stream chain ending in Trojan, VMess UoT v2 or native VLESS, choose an entry that also supports dialing over a stream. A tunneled VLESS exit opens a transport per flow and accepts replies from that flow’s destination.
+
+**Shadowsocks exits**
+
+| Chain | UDP forwarding |
+| --- | --- |
+| `VLESS Vision → SS2022` | The entry sends datagrams to SS2022 over a single XUDP session. |
+| `SOCKS5 → Trojan → SS → SS2022` | SOCKS5 opens a TCP connection to Trojan. Trojan sends UDP to SS, which relays it to SS2022. |
+| All Shadowsocks | The entry sends UDP to the second hop. Each subsequent server forwards the datagram in turn. |
+
+- A later hop can send UDP to a Shadowsocks server using Trojan, VMess UoT v2, native VLESS, Hysteria2, TUIC or Juicity. An entry can also use SOCKS5 or Shadowsocks. A Trojan or VMess entry cannot use XHTTP when it sends UDP directly to the next Shadowsocks server.
+- A VLESS entry can use single-session XUDP, including XHTTP or Vision. Native UDP and UoT v2 at the entry exclude XHTTP, Vision and VLESS Encryption.
+- If the entry opens a stream to a later UDP sender without an intervening packet tunnel, a Vision entry requires a direct TCP path without XHTTP or VLESS Encryption.
+- If large QUIC datagrams are lost on a WAN path with uncertain PMTU, try setting `mtu=1252` explicitly on the QUIC hop to limit the advertised receive size.
+- The sending hop’s UDP policy must allow the next Shadowsocks server’s port. The preceding hop resolves the server name unless the address is pinned.
+- The complete datagram, including all headers and padding, must fit the sending hop’s payload limit.
+
 ### Selection, pooling, and health
 
-- A stream-only UDP chain retains the later-stream restrictions for every physical hop, including the entry. For a datagram hop, the preceding proxy must export UDP on its actual carrier; a fixed-destination sender cannot carry port hopping.
-- The UDP exit must be Trojan with UDP allowed, VMess with UoT v2 and UDP allowed, native VLESS (`auto` or `native`, multiplexing off), Hysteria2, TUIC or Juicity.
-- A tunneled VLESS exit uses native UDP even under `auto`, for every permitted port. Each flow opens its own transport, with replies limited to its destination peer.
-- A configured chain with a Trojan or eligible VMess UoT v2 exit can share one association and receiver across destinations of the same client source, within the same chain runtime and reply-address mode. A synthesized multi-hop group route uses one transport per flow. A route that collapses to one node uses that node's ordinary UDP transport.
-- Chains do not preconnect. A physical entry can reuse its session; a later QUIC hop can reuse a connection only on the same ordered prefix in the same generation.
+- Configured chains with a Shadowsocks, Trojan or VMess UoT v2 exit can share a UDP association and receiver across destinations for the same client source, chain runtime and reply-address mode.
+- Multi-hop group routes open a transport per flow. A route that resolves to one node uses that node’s native UDP transport.
+- Chains connect on demand. The entry can reuse its session. Later QUIC hops reuse a connection within the same generation when the ordered path up to and including that hop matches.
 - A dae group with neither node filters nor subgroups includes both the chain and its physical hops. Use `filter` to exclude an exit that cannot be reached directly.
 - If either snapshot contains a chain, a subscription refresh rebinds an explicit, unfiltered member list and removes vanished members without adding unrelated nodes. Between two chain-free snapshots, an unfiltered group without subgroups keeps its legacy behavior: it also takes new ordinary nodes. That refresh does not declare a wildcard for a later chain.
 - TCP dial results and ordinary TCP health use the chain's own ID. Score retains the chain as the selected leaf when the policy selects it. With an HTTP check target, TCP health probes dial through the whole chain. With `tcp_check_url` empty, raw TCP health checks are inapplicable to a chain and leave its TCP health alone. Ordinary nodes, including flat nodes with an empty `address`, keep the existing raw probe behavior. Successful TCP traffic that still reaches a dead chain can revive its TCP health. Two consecutive successful manual Clash delay checks can restore its TCP IPv4 health. A reload that rekeys the chain starts a new live health registration. See [native probes](./api.md#bounded-probes), [Clash delay](./api.md#delay-measurement), and [CLI delay](./cli.md#delay).

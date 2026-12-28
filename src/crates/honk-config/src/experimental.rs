@@ -39,7 +39,7 @@ impl Default for ClashApiConfig {
             external_ui_download_url: String::new(),
             external_ui_download_detour: String::new(),
             secret: String::new(),
-            default_mode: "Rule".to_string(),
+            default_mode: default_clash_mode(),
         }
     }
 }
@@ -100,7 +100,8 @@ impl CacheFileConfig {
     }
 }
 
-/// Independent, opt-in native HTTP API. All settings require a restart.
+/// Independent, opt-in native HTTP API. All settings require a restart, except
+/// the geodata download URLs and route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NativeApiConfig {
@@ -164,6 +165,25 @@ impl NativeApiConfig {
         self.credentialed()
     }
 
+    /// Whether `other` differs at most in the geodata download URLs and route,
+    /// which a reload applies.
+    pub fn same_startup_settings(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.listen == other.listen
+            && self.secret == other.secret
+            && self.password_auth == other.password_auth
+            && self.allow_anonymous_loopback == other.allow_anonymous_loopback
+            && self.allow_origins == other.allow_origins
+            && self.allowed_hosts == other.allowed_hosts
+            && self.ui == other.ui
+            && self.record_flows == other.record_flows
+            && self.record_traffic == other.record_traffic
+            && self.record_memory == other.record_memory
+            && self.record_logs == other.record_logs
+            && self.record_dns_log == other.record_dns_log
+            && self.config_write == other.config_write
+    }
+
     pub(crate) fn validate_detailed(
         &self,
         source: &crate::diagnostic::SourceRef,
@@ -207,16 +227,16 @@ impl NativeApiConfig {
             ("geosite_download_url", &self.geosite_download_url),
             ("geoip_download_url", &self.geoip_download_url),
         ] {
-            if !value.is_empty() && parse_geodata_url(value).is_none() {
-                return Err(invalid(
-                    field,
-                    "geodata source requires a credential-free HTTP(S) URL without a fragment",
-                ));
-            }
             if value.len() > MAX_GEODATA_URL_BYTES {
                 return Err(invalid(
                     field,
                     "geodata source URL must not exceed 4096 bytes",
+                ));
+            }
+            if !value.is_empty() && parse_geodata_url(value).is_none() {
+                return Err(invalid(
+                    field,
+                    "geodata source requires a credential-free HTTP(S) URL without a fragment",
                 ));
             }
         }
@@ -313,7 +333,7 @@ pub fn parse_native_authority(value: &str, default_port: u16) -> Option<(String,
     } else {
         (value, default_port)
     };
-    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+    if host.len() > 253 {
         return None;
     }
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
@@ -334,7 +354,7 @@ pub fn parse_native_authority(value: &str, default_port: u16) -> Option<(String,
 }
 
 fn native_port(value: &str) -> Option<u16> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     value.parse().ok().filter(|port| *port != 0)

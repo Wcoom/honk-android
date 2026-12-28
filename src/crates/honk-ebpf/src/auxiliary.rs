@@ -81,6 +81,17 @@ fn stateless_publication(key: &TuplesKey, token: u32, incarnation: u64) -> bool 
     token == 0 && incarnation == 0 && crate::contrack::is_short_lived_udp_traffic(key)
 }
 
+/// CLIENT_REPLY_TRACK is keyed by client endpoint, with a wildcard remote.
+#[inline(always)]
+pub(crate) fn wildcard_reply_key(key: &mut RedirectTuple) {
+    let dst = core::ptr::addr_of_mut!(key.dst_ip.u6_addr64).cast::<u64>();
+    unsafe {
+        dst.write_volatile(0);
+        dst.add(1).write_volatile(0);
+    }
+    key.dst_port = 0;
+}
+
 // Project through existing scratch to avoid another key/value pair on the TC stack.
 #[inline(always)]
 fn publish_client_reply(key: &TuplesKey, scratch: &mut UdpDecisionScratch) {
@@ -92,12 +103,7 @@ fn publish_client_reply(key: &TuplesKey, scratch: &mut UdpDecisionScratch) {
     }
     let token = scratch.redirect.decision_token;
     let incarnation = scratch.redirect.incarnation;
-    let dst_ip_ptr = core::ptr::addr_of_mut!(scratch.redirect_key.dst_ip.u6_addr64) as *mut u64;
-    unsafe {
-        core::ptr::write_volatile(dst_ip_ptr, 0);
-        core::ptr::write_volatile(dst_ip_ptr.add(1), 0);
-    }
-    scratch.redirect_key.dst_port = 0;
+    wildcard_reply_key(&mut scratch.redirect_key);
     scratch.redirect.decision_token = 0;
     scratch.redirect.incarnation = 0;
     let _ = CLIENT_REPLY_TRACK.insert(&scratch.redirect_key, &scratch.redirect, 0);
@@ -126,15 +132,11 @@ fn touch_redirect(
     snapshot: &AuxiliaryIdentity,
     now: u64,
 ) -> Result<(), i32> {
-    if auxiliary_expired(
-        key,
-        snapshot.incarnation,
-        now.saturating_sub(snapshot.last_seen_ns),
-        false,
-    ) {
+    let age = now.saturating_sub(snapshot.last_seen_ns);
+    if auxiliary_expired(key, snapshot.incarnation, age, false) {
         return Err(IDENTITY_MISMATCH);
     }
-    if now.saturating_sub(snapshot.last_seen_ns) < AUXILIARY_MAP_REFRESH_INTERVAL_NS {
+    if age < AUXILIARY_MAP_REFRESH_INTERVAL_NS {
         return Ok(());
     }
     let scratch = if key.l4proto == crate::transport::IPPROTO_UDP && key.dst_port != 53 {
@@ -144,9 +146,6 @@ fn touch_redirect(
     } else {
         None
     };
-    if let Some(scratch) = scratch {
-        unsafe { (*scratch).redirect_key = *redirect_key };
-    }
     let ptr = REDIRECT_TRACK
         .get_ptr_mut(redirect_key)
         .ok_or(IDENTITY_MISMATCH)?;
@@ -165,6 +164,7 @@ fn touch_redirect(
     }
     unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
     if renew_client && let Some(scratch) = scratch {
+        unsafe { RedirectTuple::write_from_tuples(&raw mut (*scratch).redirect_key, key) };
         publish_client_reply(key, unsafe { &mut *scratch });
     }
     if owned {
@@ -203,6 +203,7 @@ pub fn refresh_redirect(
 pub fn reverse_redirect(
     key: &TuplesKey,
     redirect_key: &RedirectTuple,
+    incarnation: u64,
     now: u64,
 ) -> Result<Option<RedirectEntry>, i32> {
     if tuple_retiring(key) {
@@ -211,6 +212,11 @@ pub fn reverse_redirect(
     let Some(snapshot) = redirect_snapshot(redirect_key) else {
         return Ok(None);
     };
+    // A new SYN can own the tuple before its redirect has replaced the old one.
+    // Never renew or forward through that previous owner's interface.
+    if snapshot.incarnation != incarnation {
+        return Err(IDENTITY_MISMATCH);
+    }
     let identity = AuxiliaryIdentity {
         incarnation: snapshot.incarnation,
         last_seen_ns: snapshot.last_seen_ns,
@@ -233,23 +239,14 @@ pub fn refresh_handoff(
     if stateless_publication(key, token, incarnation) {
         return Ok(false);
     }
-    let Some(snapshot) = handoff_identity(key) else {
+    // Idle handoff age cannot revoke the live conn's matching ownership.
+    // Check and refresh under one lock, with no intervening helper.
+    let Some(ptr) = ROUTING_HANDOFF_MAP.get_ptr_mut(key) else {
         return Ok(false);
     };
-    // Idle handoff age cannot revoke the live conn's matching ownership.
-    if snapshot.decision_token != token || snapshot.incarnation != incarnation {
-        return Err(IDENTITY_MISMATCH);
-    }
-    if now.saturating_sub(snapshot.last_seen_ns) < AUXILIARY_MAP_REFRESH_INTERVAL_NS {
-        return Ok(true);
-    }
-    let ptr = ROUTING_HANDOFF_MAP
-        .get_ptr_mut(key)
-        .ok_or(IDENTITY_MISMATCH)?;
     unsafe { bpf_spin_lock(&mut (*ptr).lock) };
     let current = unsafe { &mut (*ptr).value };
-    let owned = current.incarnation == snapshot.incarnation
-        && current.result.decision_token == snapshot.decision_token;
+    let owned = current.incarnation == incarnation && current.result.decision_token == token;
     if owned && now.saturating_sub(current.last_seen_ns) >= AUXILIARY_MAP_REFRESH_INTERVAL_NS {
         current.last_seen_ns = now;
     }
@@ -312,8 +309,7 @@ pub fn publish_redirect(
         return Ok(());
     }
     if replace {
-        let publisher = syn_publisher(key, scratch.redirect.incarnation);
-        if !publisher {
+        if !syn_publisher(key, scratch.redirect.incarnation) {
             return Err(IDENTITY_MISMATCH);
         }
         if let Some(snapshot) = redirect_identity(&scratch.redirect_key) {
@@ -322,8 +318,7 @@ pub fn publish_redirect(
                 .ok_or(IDENTITY_MISMATCH)?;
             unsafe { bpf_spin_lock(&mut (*ptr).lock) };
             let current = unsafe { &mut (*ptr).value };
-            let owned = publisher
-                && current.incarnation == snapshot.incarnation
+            let owned = current.incarnation == snapshot.incarnation
                 && current.decision_token == snapshot.decision_token;
             if owned {
                 unsafe { copy_payload(current, &scratch.redirect) };
@@ -371,6 +366,7 @@ pub fn publish_handoff(
         let current = unsafe { &mut (*ptr).value };
         let owned = current.incarnation == 0 && current.result.decision_token == 0;
         if owned {
+            scratch.handoff.last_seen_ns = scratch.handoff.last_seen_ns.max(current.last_seen_ns);
             unsafe { copy_payload(current, &scratch.handoff) };
         }
         unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
@@ -381,8 +377,7 @@ pub fn publish_handoff(
         };
     }
     if replace {
-        let publisher = syn_publisher(key, scratch.handoff.incarnation);
-        if !publisher {
+        if !syn_publisher(key, scratch.handoff.incarnation) {
             return Err(IDENTITY_MISMATCH);
         }
         if let Some(snapshot) = handoff_identity(key) {
@@ -391,8 +386,7 @@ pub fn publish_handoff(
                 .ok_or(IDENTITY_MISMATCH)?;
             unsafe { bpf_spin_lock(&mut (*ptr).lock) };
             let current = unsafe { &mut (*ptr).value };
-            let owned = publisher
-                && current.incarnation == snapshot.incarnation
+            let owned = current.incarnation == snapshot.incarnation
                 && current.result.decision_token == snapshot.decision_token;
             if owned {
                 unsafe { copy_payload(current, &scratch.handoff) };
@@ -493,6 +487,33 @@ pub fn redirect_needs_publish(
     }
 }
 
+/// Non-peer redirects transmit through dae0. For bare IP the parser supplied
+/// a zero source MAC and the network-order protocol in the scratch Ethernet header.
+#[inline(always)]
+pub(crate) fn prepare_dae0_frame(
+    ctx: &TcContext,
+    ethh: &EthHdr,
+    link_h_len: u32,
+    peer_mac: &[u8; 6],
+) -> i32 {
+    let skb = raw_skb(ctx);
+    if link_h_len == 0 {
+        let ret = unsafe { bpf_skb_change_head(skb, ETH_HLEN, 0) };
+        if ret != 0 {
+            return ret as i32;
+        }
+        const SRC: usize = mem::offset_of!(EthHdr, src_addr);
+        let ret = unsafe {
+            let tail = core::ptr::from_ref(ethh).cast::<u8>().add(SRC);
+            bpf_skb_store_bytes(skb, SRC as u32, tail.cast(), ETH_HLEN - SRC as u32, 0)
+        };
+        if ret != 0 {
+            return ret as i32;
+        }
+    }
+    unsafe { bpf_skb_store_bytes(skb, 0, peer_mac.as_ptr().cast(), 6, 0) as i32 }
+}
+
 /// Prepare a packet for redirection to the control plane.
 ///
 /// Stores the original source/dest MAC in `REDIRECT_TRACK` so the dae0 ingress
@@ -531,28 +552,9 @@ pub fn prep_redirect_to_control_plane(
     let use_redirect_peer = param.use_redirect_peer != 0 && from_wan == 0;
 
     if !use_redirect_peer {
-        if link_h_len == 0 {
-            // h_source (zero) and h_proto are adjacent: one store covers both.
-            let mut tail = [0u8; 8];
-            tail[6..].copy_from_slice(&(ctx.skb.protocol() as u16).to_ne_bytes());
-            let ret =
-                unsafe { bpf_skb_change_head(raw_skb(ctx), mem::size_of::<EthHdr>() as u32, 0) };
-            if ret != 0 {
-                return ret as i32;
-            }
-            unsafe {
-                bpf_skb_store_bytes(raw_skb(ctx), 6, tail.as_ptr() as *const _, 8, 0);
-            }
-        }
-
-        unsafe {
-            bpf_skb_store_bytes(
-                raw_skb(ctx),
-                0, // offsetof(struct ethhdr, h_dest)
-                param.dae0peer_mac.as_ptr() as *const _,
-                6,
-                0,
-            );
+        let ret = prepare_dae0_frame(ctx, ethh, link_h_len, &param.dae0peer_mac);
+        if ret != 0 {
+            return ret;
         }
     }
 

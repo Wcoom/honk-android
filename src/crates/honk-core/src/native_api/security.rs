@@ -197,18 +197,13 @@ impl Security {
         sessions: Option<&super::auth::Sessions>,
         request_id: &str,
     ) -> Result<Option<SessionLease>, ApiError> {
-        let authorization = single_header(request.headers(), "authorization")
-            .map_err(|()| unauthorized(request_id))?;
-        if let Some(sessions) = sessions {
-            let lease = self
-                .bearer(request)
-                .and_then(|token| sessions.authenticate(token))
-                .ok_or_else(|| unauthorized(request_id))?;
-            self.reject_query_credentials(request, request_id)?;
-            return Ok(Some(lease));
-        }
-        match (&self.expected, authorization) {
-            (Some(expected), Some(_)) => {
+        let lease = match (sessions, &self.expected) {
+            (Some(sessions), _) => Some(
+                self.bearer(request)
+                    .and_then(|token| sessions.authenticate(token))
+                    .ok_or_else(|| unauthorized(request_id))?,
+            ),
+            (None, Some(expected)) => {
                 let token = self
                     .bearer(request)
                     .ok_or_else(|| unauthorized(request_id))?;
@@ -216,26 +211,25 @@ impl Security {
                 if !bool::from(expected.ct_eq(&actual)) {
                     return Err(unauthorized(request_id));
                 }
+                None
             }
-            (None, None) if self.anonymous_loopback => {}
-            _ => return Err(unauthorized(request_id)),
-        }
-        self.reject_query_credentials(request, request_id)?;
-        Ok(None)
-    }
-
-    fn reject_query_credentials(
-        &self,
-        request: &Request,
-        request_id: &str,
-    ) -> Result<(), ApiError> {
+            (None, None) => {
+                if !self.anonymous_loopback
+                    || request.headers().contains_key(header::AUTHORIZATION)
+                    || anonymous_loopback_denied(request.uri().path())
+                {
+                    return Err(unauthorized(request_id));
+                }
+                None
+            }
+        };
         match query_credential(request) {
             None => Err(invalid_request(
                 request_id,
                 json!({"field":"query","kind":"malformed"}),
             )),
             Some(true) => Err(unauthorized(request_id)),
-            Some(false) => Ok(()),
+            Some(false) => Ok(lease),
         }
     }
 }
@@ -262,10 +256,10 @@ fn anonymous_loopback_denied(path: &str) -> bool {
         "/api/v1/providers",
         "/api/v1/x-honk/providers",
     ];
-    DENIED
-        .iter()
-        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
-        || path.ends_with("/share-link")
+    DENIED.iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }) || path.ends_with("/share-link")
 }
 
 /// An Authorization header, a token query parameter or a query too malformed to rule one out.
@@ -340,8 +334,6 @@ pub(super) async fn boundary(
     let public = public_route(&method, path);
     let is_api = path == "/api" || path.starts_with("/api/");
     let is_ui = state.ui.is_some() && (matches!(path, "/" | "/ui") || path.starts_with("/ui/"));
-    let anonymous_loopback_sensitive =
-        state.security.anonymous_loopback && anonymous_loopback_denied(path);
     let route = request.extensions().get::<MatchedPath>().cloned();
     let template = route.as_ref().map_or("unmatched", MatchedPath::as_str);
     request
@@ -369,9 +361,6 @@ pub(super) async fn boundary(
                 &request_id,
             ) {
                 Ok(session) => {
-                    if anonymous_loopback_sensitive && !carries_credential(&request) {
-                        return Err(unauthorized(&request_id));
-                    }
                     lease = session;
                     request.extensions_mut().insert(Admitted);
                 }
@@ -653,15 +642,10 @@ pub(super) fn preflight(
             }
         }
     }
-    let mut allowed_methods = methods.join(", ");
-    if methods.contains(&"GET") {
-        allowed_methods.push_str(", HEAD");
-    }
     let mut response = StatusCode::NO_CONTENT.into_response();
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_str(&allowed_methods).expect("native route methods are HTTP tokens"),
-    );
+    response
+        .headers_mut()
+        .insert(header::ACCESS_CONTROL_ALLOW_METHODS, allowed_methods(methods));
     response.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(ALLOW_HEADERS),
@@ -671,6 +655,14 @@ pub(super) fn preflight(
         HeaderValue::from_static("Access-Control-Request-Method, Access-Control-Request-Headers"),
     );
     Ok(response)
+}
+
+pub(super) fn allowed_methods(methods: &[&str]) -> HeaderValue {
+    let mut allow = methods.join(", ");
+    if methods.contains(&"GET") {
+        allow.push_str(", HEAD");
+    }
+    HeaderValue::from_str(&allow).expect("native route methods are HTTP tokens")
 }
 
 /// Details name the header or request part and the failed check; header and

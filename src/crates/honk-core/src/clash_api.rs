@@ -18,7 +18,7 @@ use axum::{
     body::Body,
     extract::{
         FromRequestParts, Path, Query, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header, request::Parts},
     middleware::{self, Next},
@@ -38,38 +38,29 @@ use honk_outbound::urltest::{
 };
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::broadcast;
 
 const STREAM_CHANNEL_CAPACITY: usize = 16;
 const CONNECTION_INTERVAL_BUCKETS_MS: [u64; 9] =
     [100, 200, 500, 1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum StreamKey {
+    Connections(Duration),
+    Traffic,
+    Memory,
+}
+
 /// Lazily populated fan-out for high-frequency API streams. A sampler checks
 /// receiver count before it snapshots or serializes any data.
+#[derive(Default)]
 pub struct StreamSamplers {
-    connections: dashmap::DashMap<Duration, tokio::sync::broadcast::Sender<Arc<Bytes>>>,
-    traffic: tokio::sync::broadcast::Sender<Arc<Bytes>>,
-    traffic_started: std::sync::atomic::AtomicBool,
-    memory: tokio::sync::broadcast::Sender<Arc<Bytes>>,
-    memory_started: std::sync::atomic::AtomicBool,
+    channels: dashmap::DashMap<StreamKey, broadcast::Sender<Utf8Bytes>>,
 }
 
 impl StreamSamplers {
     pub fn new() -> Self {
-        let (traffic, _) = tokio::sync::broadcast::channel(STREAM_CHANNEL_CAPACITY);
-        let (memory, _) = tokio::sync::broadcast::channel(STREAM_CHANNEL_CAPACITY);
-        Self {
-            connections: dashmap::DashMap::new(),
-            traffic,
-            traffic_started: std::sync::atomic::AtomicBool::new(false),
-            memory,
-            memory_started: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-}
-
-impl Default for StreamSamplers {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 
@@ -1227,11 +1218,6 @@ struct ConnectionsQuery {
     interval: Option<u64>,
 }
 
-/// Build the clash connections document from the tracker snapshot.
-fn connections_json(s: &ClashState) -> serde_json::Value {
-    connections_json_tracker(&s.connection_tracker)
-}
-
 fn connection_addr_parts(raw: &str) -> (String, String) {
     raw.parse::<std::net::SocketAddr>()
         .map(|addr| (addr.ip().to_string(), addr.port().to_string()))
@@ -1241,56 +1227,55 @@ fn connection_addr_parts(raw: &str) -> (String, String) {
 fn connections_json_tracker(
     tracker: &crate::connection_tracker::ConnectionTracker,
 ) -> serde_json::Value {
-    let snapshots = tracker.snapshot();
-    let connections: Vec<serde_json::Value> = snapshots
-        .iter()
-        .map(|e| {
-            let (src_ip, src_port) = connection_addr_parts(&e.source);
-            let (dst_ip, dst_port) = connection_addr_parts(&e.destination);
+    let mut upload = 0u64;
+    let mut download = 0u64;
+    let connections: Vec<serde_json::Value> = tracker
+        .snapshot()
+        .into_iter()
+        .map(|entry| {
+            upload = upload.saturating_add(entry.upload);
+            download = download.saturating_add(entry.download);
+            let (src_ip, src_port) = connection_addr_parts(&entry.source);
+            let (dst_ip, dst_port) = connection_addr_parts(&entry.destination);
             let start = std::time::SystemTime::now()
-                .checked_sub(e.start_time.elapsed())
+                .checked_sub(entry.start_time.elapsed())
                 .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339())
                 .unwrap_or_default();
 
-            let mut metadata = serde_json::json!({
-                "network": &e.network,
-                "type": &e.network,
-                "sourceIP": src_ip,
-                "destinationIP": dst_ip,
-                "sourcePort": src_port,
-                "destinationPort": dst_port,
-                "host": e.domain.clone().unwrap_or_default(),
-                "dnsMode": "normal",
-            });
             // mihomo always emits both process keys (empty when unattributed);
             // zashboard's accessor does processPath.replace(...) unguarded, so
             // omitting them breaks its connection detail dialog.
-            metadata["process"] = serde_json::Value::String(e.process.clone().unwrap_or_default());
-            metadata["processPath"] =
-                serde_json::Value::String(e.process_path.clone().unwrap_or_default());
-
             serde_json::json!({
-                "id": e.id,
-                "metadata": metadata,
-                "upload": e.upload,
-                "download": e.download,
+                "id": entry.id,
+                "metadata": {
+                    "network": entry.network,
+                    "type": entry.network,
+                    "sourceIP": src_ip,
+                    "destinationIP": dst_ip,
+                    "sourcePort": src_port,
+                    "destinationPort": dst_port,
+                    "host": entry.domain.unwrap_or_default(),
+                    "dnsMode": "normal",
+                    "process": entry.process.unwrap_or_default(),
+                    "processPath": entry.process_path.unwrap_or_default(),
+                },
+                "upload": entry.upload,
+                "download": entry.download,
                 "start": start,
-                "chains": e.chains,
-                "rule": e.rule,
-                "rulePayload": e.rule_payload,
+                "chains": entry.chains,
+                "rule": entry.rule,
+                "rulePayload": entry.rule_payload,
             })
         })
         .collect();
 
-    let (upload, download) = snapshots
-        .iter()
-        .fold((0, 0), |(up, down), e| (up + e.upload, down + e.download));
-    serde_json::json!({
+    let mut document = serde_json::json!({
         "downloadTotal": download,
         "uploadTotal": upload,
-        "connections": connections,
         "memory": rss_bytes(),
-    })
+    });
+    document["connections"] = serde_json::Value::Array(connections);
+    document
 }
 
 async fn get_connections(
@@ -1300,34 +1285,16 @@ async fn get_connections(
 ) -> Response {
     if let Some(ws) = ws.0 {
         let interval = normalize_connection_interval(query.interval);
-        return ws.on_upgrade(move |socket| connections_ws(socket, s, interval));
+        return ws.on_upgrade(move |socket| {
+            let frames = subscribe_connection_sampler(
+                &s.stream_samplers,
+                Arc::clone(&s.connection_tracker),
+                interval,
+            );
+            stream_ws_frames(socket, frames)
+        });
     }
-    Json(connections_json(&s)).into_response()
-}
-
-/// Push the full connections snapshot every `interval` until the client
-/// disconnects.
-async fn connections_ws(mut socket: WebSocket, s: Arc<ClashState>, interval: Duration) {
-    let mut frames = connection_sampler(&s, interval);
-    loop {
-        match frames.recv().await {
-            Ok(frame) => {
-                if socket
-                    .send(Message::Text(
-                        std::str::from_utf8(frame.as_ref())
-                            .expect("connections JSON is UTF-8")
-                            .into(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    }
+    Json(connections_json_tracker(&s.connection_tracker)).into_response()
 }
 
 fn normalize_connection_interval(requested_ms: Option<u64>) -> Duration {
@@ -1340,84 +1307,87 @@ fn normalize_connection_interval(requested_ms: Option<u64>) -> Duration {
     Duration::from_millis(bucket_ms)
 }
 
-fn connection_sampler(
-    s: &Arc<ClashState>,
-    interval: Duration,
-) -> tokio::sync::broadcast::Receiver<Arc<Bytes>> {
-    subscribe_connection_sampler(
-        &s.stream_samplers,
-        Arc::clone(&s.connection_tracker),
-        interval,
-    )
-}
-
 fn subscribe_connection_sampler(
     samplers: &Arc<StreamSamplers>,
     tracker: Arc<crate::connection_tracker::ConnectionTracker>,
     interval: Duration,
-) -> tokio::sync::broadcast::Receiver<Arc<Bytes>> {
-    match samplers.connections.entry(interval) {
-        dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().subscribe(),
-        dashmap::mapref::entry::Entry::Vacant(entry) => {
-            let (tx, receiver) =
-                tokio::sync::broadcast::channel::<Arc<Bytes>>(STREAM_CHANNEL_CAPACITY);
-            entry.insert(tx.clone());
-            spawn_connection_sampler(Arc::downgrade(samplers), tracker, interval, tx);
-            receiver
-        }
+) -> broadcast::Receiver<Utf8Bytes> {
+    samplers.subscribe(StreamKey::Connections(interval), move || {
+        connections_json_tracker(&tracker)
+    })
+}
+
+struct SamplerTask {
+    samplers: Weak<StreamSamplers>,
+    key: StreamKey,
+    tx: broadcast::Sender<Utf8Bytes>,
+}
+
+impl StreamSamplers {
+    fn subscribe(
+        self: &Arc<Self>,
+        key: StreamKey,
+        sample: impl FnMut() -> serde_json::Value + Send + 'static,
+    ) -> broadcast::Receiver<Utf8Bytes> {
+        use dashmap::mapref::entry::Entry;
+
+        let vacant = match self.channels.entry(key) {
+            Entry::Occupied(entry) => return entry.get().subscribe(),
+            Entry::Vacant(entry) => entry,
+        };
+        let (tx, receiver) = broadcast::channel(STREAM_CHANNEL_CAPACITY);
+        vacant.insert(tx.clone());
+        let task = SamplerTask {
+            samplers: Arc::downgrade(self),
+            key,
+            tx,
+        };
+        tokio::spawn(task.run(sample));
+        receiver
     }
 }
 
-struct ConnectionSamplerTaskGuard {
-    samplers: Weak<StreamSamplers>,
-    interval: Duration,
-    tx: tokio::sync::broadcast::Sender<Arc<Bytes>>,
-}
-
-impl Drop for ConnectionSamplerTaskGuard {
-    fn drop(&mut self) {
-        if let Some(samplers) = self.samplers.upgrade() {
-            samplers
-                .connections
-                .remove_if(&self.interval, |_, current| current.same_channel(&self.tx));
+impl SamplerTask {
+    fn retire_if_idle(&self) -> bool {
+        if self.tx.receiver_count() != 0 {
+            return false;
         }
+        let Some(samplers) = self.samplers.upgrade() else {
+            return true;
+        };
+        samplers
+            .channels
+            .remove_if(&self.key, |_, current| {
+                current.same_channel(&self.tx) && current.receiver_count() == 0
+            })
+            .is_some()
     }
-}
 
-fn spawn_connection_sampler(
-    samplers: Weak<StreamSamplers>,
-    tracker: Arc<crate::connection_tracker::ConnectionTracker>,
-    interval: Duration,
-    tx: tokio::sync::broadcast::Sender<Arc<Bytes>>,
-) {
-    tokio::spawn(async move {
-        let _task_guard = ConnectionSamplerTaskGuard {
-            samplers: samplers.clone(),
-            interval,
-            tx: tx.clone(),
+    async fn run(self, mut sample: impl FnMut() -> serde_json::Value) {
+        let interval = match self.key {
+            StreamKey::Connections(interval) => interval,
+            StreamKey::Traffic | StreamKey::Memory => Duration::from_secs(1),
         };
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            if tx.receiver_count() == 0 {
-                let Some(samplers) = samplers.upgrade() else {
-                    break;
-                };
-                if samplers
-                    .connections
-                    .remove_if(&interval, |_, current| {
-                        current.same_channel(&tx) && current.receiver_count() == 0
-                    })
-                    .is_some()
-                {
-                    break;
-                }
+            if self.retire_if_idle() {
+                break;
             }
-            let frame = Arc::new(Bytes::from(connections_json_tracker(&tracker).to_string()));
-            let _ = tx.send(frame);
+            let _ = self.tx.send(sample().to_string().into());
         }
-    });
+    }
+}
+
+impl Drop for SamplerTask {
+    fn drop(&mut self) {
+        if let Some(samplers) = self.samplers.upgrade() {
+            samplers
+                .channels
+                .remove_if(&self.key, |_, current| current.same_channel(&self.tx));
+        }
+    }
 }
 
 async fn delete_connections(State(s): State<Arc<ClashState>>) -> StatusCode {
@@ -1442,98 +1412,46 @@ async fn delete_connection(State(s): State<Arc<ClashState>>, Path(id): Path<Stri
     }
 }
 
-async fn traffic_totals(s: &ClashState) -> (u64, u64) {
-    traffic_totals_stats(&s.stats)
-}
-
-fn traffic_totals_stats(stats: &crate::stats::StatsManager) -> (u64, u64) {
-    stats.traffic_totals().unwrap_or_else(|| {
-        stats.snapshot().values().fold((0, 0), |(up, down), value| {
-            (up + value.tx_bytes, down + value.rx_bytes)
-        })
-    })
+fn traffic_samples(stats: Arc<crate::stats::StatsManager>) -> impl FnMut() -> serde_json::Value {
+    let mut previous = None;
+    move || {
+        let current = stats.traffic_totals();
+        let (up, down) = current
+            .zip(previous)
+            .map_or((0, 0), |((up, down), (old_up, old_down))| {
+                (up.saturating_sub(old_up), down.saturating_sub(old_down))
+            });
+        previous = current;
+        serde_json::json!({ "up": up, "down": down })
+    }
 }
 
 async fn get_traffic(State(s): State<Arc<ClashState>>, ws: MaybeWs) -> Response {
-    let Some(ws) = ws.0 else {
-        return chunked_json_response(traffic_chunk_stream(s));
-    };
-    ws.on_upgrade(move |socket| traffic_ws(socket, s))
+    let frames = s
+        .stream_samplers
+        .subscribe(StreamKey::Traffic, traffic_samples(Arc::clone(&s.stats)));
+    sampler_response(ws, frames)
 }
 
-async fn stream_ws_frames(
-    mut socket: WebSocket,
-    mut frames: tokio::sync::broadcast::Receiver<Arc<Bytes>>,
-) {
+fn sampler_response(ws: MaybeWs, frames: broadcast::Receiver<Utf8Bytes>) -> Response {
+    let Some(ws) = ws.0 else {
+        return chunked_json_response(sampler_chunk_stream(frames));
+    };
+    ws.on_upgrade(move |socket| stream_ws_frames(socket, frames))
+}
+
+async fn stream_ws_frames(mut socket: WebSocket, mut frames: broadcast::Receiver<Utf8Bytes>) {
     loop {
         match frames.recv().await {
             Ok(frame) => {
-                if socket
-                    .send(Message::Text(
-                        std::str::from_utf8(frame.as_ref())
-                            .expect("sampler JSON is UTF-8")
-                            .into(),
-                    ))
-                    .await
-                    .is_err()
-                {
+                if socket.send(Message::Text(frame)).await.is_err() {
                     break;
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
-}
-
-async fn traffic_ws(socket: WebSocket, s: Arc<ClashState>) {
-    ensure_traffic_sampler(&s);
-    stream_ws_frames(socket, s.stream_samplers.traffic.subscribe()).await
-}
-
-fn ensure_traffic_sampler(s: &Arc<ClashState>) {
-    if s.stream_samplers
-        .traffic_started
-        .swap(true, std::sync::atomic::Ordering::AcqRel)
-    {
-        return;
-    }
-    let state = Arc::clone(s);
-    let tx = state.stream_samplers.traffic.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut previous = traffic_totals(&state).await;
-        loop {
-            tick.tick().await;
-            if tx.receiver_count() == 0 {
-                state
-                    .stream_samplers
-                    .traffic_started
-                    .store(false, std::sync::atomic::Ordering::Release);
-                if tx.receiver_count() == 0 {
-                    break;
-                }
-                if state
-                    .stream_samplers
-                    .traffic_started
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-                {
-                    break;
-                }
-            }
-            let current = traffic_totals(&state).await;
-            let frame = Arc::new(Bytes::from(
-                serde_json::json!({
-                    "up": current.0.saturating_sub(previous.0),
-                    "down": current.1.saturating_sub(previous.1),
-                })
-                .to_string(),
-            ));
-            let _ = tx.send(frame);
-            previous = current;
-        }
-    });
 }
 
 fn rss_bytes() -> u64 {
@@ -1553,78 +1471,26 @@ fn rss_bytes() -> u64 {
 }
 
 async fn get_memory(State(s): State<Arc<ClashState>>, ws: MaybeWs) -> Response {
-    ensure_memory_sampler(&s);
-    let Some(ws) = ws.0 else {
-        return chunked_json_response(sampler_chunk_stream(s.stream_samplers.memory.subscribe()));
-    };
-    ws.on_upgrade(move |socket| stream_ws_frames(socket, s.stream_samplers.memory.subscribe()))
-}
-
-fn ensure_memory_sampler(s: &Arc<ClashState>) {
-    if s.stream_samplers
-        .memory_started
-        .swap(true, std::sync::atomic::Ordering::AcqRel)
-    {
-        return;
-    }
-    let state = Arc::clone(s);
-    let tx = state.stream_samplers.memory.clone();
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            if tx.receiver_count() == 0 {
-                state
-                    .stream_samplers
-                    .memory_started
-                    .store(false, std::sync::atomic::Ordering::Release);
-                if tx.receiver_count() == 0 {
-                    break;
-                }
-                if state
-                    .stream_samplers
-                    .memory_started
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-                {
-                    break;
-                }
-            }
-            let frame = Arc::new(Bytes::from(
-                serde_json::json!({
-                    "inuse": rss_bytes(),
-                    "oslimit": 0,
-                })
-                .to_string(),
-            ));
-            let _ = tx.send(frame);
-        }
+    let frames = s.stream_samplers.subscribe(StreamKey::Memory, || {
+        serde_json::json!({ "inuse": rss_bytes(), "oslimit": 0 })
     });
-}
-
-/// Chunked-HTTP fallback for `/traffic`: the same per-second delta frames
-/// as the WS stream, one JSON document per line.
-fn traffic_chunk_stream(
-    s: Arc<ClashState>,
-) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
-    ensure_traffic_sampler(&s);
-    sampler_chunk_stream(s.stream_samplers.traffic.subscribe())
+    sampler_response(ws, frames)
 }
 
 fn sampler_chunk_stream(
-    receiver: tokio::sync::broadcast::Receiver<Arc<Bytes>>,
+    receiver: broadcast::Receiver<Utf8Bytes>,
 ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     futures::stream::unfold(receiver, |mut receiver| async move {
         loop {
             match receiver.recv().await {
                 Ok(frame) => {
                     let mut line = Vec::with_capacity(frame.len() + 1);
-                    line.extend_from_slice(frame.as_ref());
+                    line.extend_from_slice(frame.as_str().as_bytes());
                     line.push(b'\n');
                     return Some((Ok(Bytes::from(line)), receiver));
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     })
@@ -1945,11 +1811,11 @@ mod sampler_tests {
         for task in tasks {
             receivers.push(task.await.unwrap());
         }
-        assert_eq!(samplers.connections.len(), 1);
+        assert_eq!(samplers.channels.len(), 1);
         assert_eq!(
             samplers
-                .connections
-                .get(&interval)
+                .channels
+                .get(&StreamKey::Connections(interval))
                 .unwrap()
                 .receiver_count(),
             SUBSCRIBERS
@@ -1963,7 +1829,7 @@ mod sampler_tests {
 
         drop(receivers);
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(samplers.connections.is_empty());
+        assert!(samplers.channels.is_empty());
     }
 
     #[tokio::test]
@@ -1971,8 +1837,9 @@ mod sampler_tests {
         let samplers = Arc::new(StreamSamplers::new());
         let tracker = Arc::new(crate::connection_tracker::ConnectionTracker::new());
         let interval = Duration::from_millis(10);
+        let key = StreamKey::Connections(interval);
         let mut first = subscribe_connection_sampler(&samplers, Arc::clone(&tracker), interval);
-        let old_tx = samplers.connections.get(&interval).unwrap().clone();
+        let old_tx = samplers.channels.get(&key).unwrap().clone();
         tokio::time::timeout(Duration::from_millis(100), first.recv())
             .await
             .expect("first sampler frame")
@@ -1980,14 +1847,56 @@ mod sampler_tests {
         drop(first);
 
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(samplers.connections.is_empty());
+        assert!(samplers.channels.is_empty());
 
         let mut second = subscribe_connection_sampler(&samplers, tracker, interval);
-        let new_tx = samplers.connections.get(&interval).unwrap().clone();
+        let new_tx = samplers.channels.get(&key).unwrap().clone();
         assert!(!old_tx.same_channel(&new_tx));
         tokio::time::timeout(Duration::from_millis(100), second.recv())
             .await
             .expect("replacement sampler frame")
             .unwrap();
+    }
+
+    #[test]
+    fn traffic_requires_two_valid_totals_after_overflow() {
+        use crate::stats::{OutboundKind, StatsManager};
+
+        let stats = Arc::new(StatsManager::new());
+        let mut sample = traffic_samples(Arc::clone(&stats));
+        let zero = serde_json::json!({ "up": 0, "down": 0 });
+        stats.record_bytes("first", OutboundKind::Node, u64::MAX, 1);
+        assert_eq!(sample(), zero);
+        stats.record_bytes("second", OutboundKind::Node, 1, 2);
+        assert_eq!(sample(), zero);
+        stats.record_bytes("first", OutboundKind::Node, 1, 3);
+        assert_eq!(sample(), zero);
+        stats.record_bytes("second", OutboundKind::Node, 4, 5);
+        assert_eq!(sample(), serde_json::json!({ "up": 4, "down": 5 }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_stream_cleanup_cannot_remove_a_replacement() {
+        let samplers = Arc::new(StreamSamplers::new());
+        for key in [StreamKey::Traffic, StreamKey::Memory] {
+            let (tx, receiver) = broadcast::channel(STREAM_CHANNEL_CAPACITY);
+            samplers.channels.insert(key, tx.clone());
+            let old = SamplerTask {
+                samplers: Arc::downgrade(&samplers),
+                key,
+                tx,
+            };
+            drop(receiver);
+            let joined = samplers.subscribe(key, || serde_json::json!(0));
+            assert!(!old.retire_if_idle());
+            drop(joined);
+            assert!(old.retire_if_idle());
+
+            let mut replacement = samplers.subscribe(key, || serde_json::json!(1));
+            drop(old);
+            let mut joined = samplers.subscribe(key, || serde_json::json!(2));
+            assert_eq!(replacement.recv().await.unwrap().as_str(), "1");
+            assert_eq!(joined.recv().await.unwrap().as_str(), "1");
+        }
     }
 }

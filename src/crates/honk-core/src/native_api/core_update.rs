@@ -1,10 +1,10 @@
 //! Core self-check and atomic binary update against `Wcoom/honk-android` GitHub Releases.
 
-use std::fs::OpenOptions;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use axum::Json;
@@ -14,13 +14,13 @@ use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use url::Url;
 
 use super::{
     ApiError, ErrorCode, NativeState, body, error, parse_query, timestamp, types::RequestId,
 };
+use crate::configuration::digest as sha256_hex;
 use crate::download_route::{self, Detour, Failed, Outbounds};
 use crate::marked_http::{self, Deadline, Reply};
 
@@ -68,7 +68,7 @@ impl Default for CoreUpdateConfig {
             web_latest_url: DEFAULT_WEB_LATEST_URL.to_owned(),
             download_base_url: DEFAULT_DOWNLOAD_BASE_URL.to_owned(),
             asset_name: DEFAULT_ASSET_NAME,
-            expected_elf_machine: current_expected_elf_machine(),
+            expected_elf_machine: cfg!(target_arch = "aarch64").then_some(EM_AARCH64),
             verify_exec: true,
             skip_restart: false,
             target_path_override: None,
@@ -76,25 +76,13 @@ impl Default for CoreUpdateConfig {
     }
 }
 
-fn current_expected_elf_machine() -> Option<u16> {
-    if cfg!(target_arch = "aarch64") {
-        Some(EM_AARCH64)
-    } else {
-        None
-    }
-}
-
-fn current_arch_supported() -> bool {
-    cfg!(target_arch = "aarch64")
-}
-
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 struct CachedError {
     code: &'static str,
     message: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ReleaseMetadata {
     source: &'static str,
     tag_name: String,
@@ -102,25 +90,31 @@ struct ReleaseMetadata {
     published_at: Option<String>,
     notes: Option<String>,
     asset_url: String,
-    checksum_url: Option<String>,
+    checksum_url: String,
     asset_size: Option<u64>,
-    asset_sha256: Option<String>,
+    api_digest: Option<String>,
+    sums_sha256: Option<String>,
 }
 
 #[derive(Default)]
 struct CachedCheck {
     checked_at: Option<SystemTime>,
-    latest: Option<ReleaseMetadata>,
+    latest: Option<Arc<ReleaseMetadata>>,
     last_error: Option<CachedError>,
     installed_version: Option<String>,
+}
+
+impl CachedCheck {
+    fn has_update(&self, tag: &str) -> bool {
+        version_is_newer(self.installed_version.as_deref().unwrap_or(crate::VERSION), tag)
+    }
 }
 
 pub(crate) struct CoreUpdateService {
     config: CoreUpdateConfig,
     cache: Mutex<CachedCheck>,
     check_lock: tokio::sync::Mutex<()>,
-    apply_lock: tokio::sync::Mutex<()>,
-    applying: AtomicBool,
+    apply_lock: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for CoreUpdateService {
@@ -135,16 +129,15 @@ impl CoreUpdateService {
             config,
             cache: Mutex::new(CachedCheck::default()),
             check_lock: tokio::sync::Mutex::new(()),
-            apply_lock: tokio::sync::Mutex::new(()),
-            applying: AtomicBool::new(false),
+            apply_lock: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
     pub(super) fn capability(&self, admin_authorized: bool) -> Value {
-        let (_, can_apply, reason) = self.inspect_target(admin_authorized);
+        let (_, reason) = self.inspect_target(admin_authorized);
         json!({
             "available": true,
-            "can_apply": can_apply,
+            "can_apply": reason.is_none(),
             "cannot_apply_reason": reason,
             "repo": self.config.repo,
             "asset": self.config.asset_name,
@@ -152,43 +145,38 @@ impl CoreUpdateService {
         })
     }
 
-    fn inspect_target(&self, admin_authorized: bool) -> (Option<PathBuf>, bool, Option<&'static str>) {
+    fn inspect_target(&self, admin_authorized: bool) -> (Option<PathBuf>, Option<&'static str>) {
         let exe = self
             .config
             .target_path_override
             .clone()
             .or_else(resolve_current_executable_path);
         let Some(exe_path) = exe else {
-            return (None, false, Some("executable_unavailable"));
+            return (None, Some("executable_unavailable"));
         };
         if !admin_authorized {
-            return (Some(exe_path), false, Some("admin_authorization_required"));
+            return (Some(exe_path), Some("admin_authorization_required"));
         }
-        if self.config.target_path_override.is_none() && !current_arch_supported() {
-            return (Some(exe_path), false, Some("unsupported_target"));
+        if self.config.target_path_override.is_none() && !cfg!(target_arch = "aarch64") {
+            return (Some(exe_path), Some("unsupported_target"));
         }
         let Some(parent) = exe_path.parent() else {
-            return (Some(exe_path), false, Some("executable_dir_unavailable"));
+            return (Some(exe_path), Some("executable_dir_unavailable"));
         };
-        if !dir_is_writable(parent) {
-            return (Some(exe_path), false, Some("executable_dir_read_only"));
+        use nix::unistd::{AccessFlags, access};
+        if access(parent, AccessFlags::W_OK | AccessFlags::X_OK).is_err() {
+            return (Some(exe_path), Some("executable_dir_read_only"));
         }
-        (Some(exe_path), true, None)
+        (Some(exe_path), None)
     }
 
     fn status_json(&self, state: &NativeState) -> Value {
-        let admin = super::AdmissionProfile::Daemon.can_write(&state.settings);
-        let (exe_path, can_apply, cannot_apply_reason) = self.inspect_target(admin);
-        let applying = self.applying.load(Ordering::Acquire);
+        let admin = state.observation.configuration.profile.can_write(&state.settings);
+        let (exe_path, reason) = self.inspect_target(admin);
+        let applying = self.apply_lock.available_permits() == 0;
         let cache = self.cache.lock();
-        let active_version = cache
-            .installed_version
-            .as_deref()
-            .unwrap_or(crate::VERSION)
-            .to_owned();
-        let latest = cache.latest.as_ref();
-        let has_update = latest
-            .is_some_and(|rel| version_is_newer(&active_version, &rel.tag_name));
+        let latest = cache.latest.as_deref();
+        let has_update = latest.is_some_and(|rel| cache.has_update(&rel.tag_name));
         json!({
             "observed_at": timestamp(SystemTime::now()),
             "repo": self.config.repo,
@@ -197,8 +185,8 @@ impl CoreUpdateService {
             "target": crate::TARGET,
             "asset_name": self.config.asset_name,
             "executable_path": exe_path.as_ref().map(|p| p.display().to_string()),
-            "can_apply": can_apply,
-            "cannot_apply_reason": cannot_apply_reason,
+            "can_apply": reason.is_none(),
+            "cannot_apply_reason": reason,
             "applying": applying,
             "checked_at": cache.checked_at.map(timestamp),
             "source": latest.map(|rel| rel.source),
@@ -208,19 +196,47 @@ impl CoreUpdateService {
             "published_at": latest.and_then(|rel| rel.published_at.as_deref()),
             "notes": latest.and_then(|rel| rel.notes.as_deref()),
             "asset_size_bytes": latest.and_then(|rel| rel.asset_size.map(|n| n.to_string())),
-            "asset_sha256": latest.and_then(|rel| rel.asset_sha256.as_deref()),
+            "asset_sha256": latest.and_then(|rel| rel.api_digest.as_ref().or(rel.sums_sha256.as_ref())),
             "last_error": cache.last_error.as_ref(),
         })
     }
 
-    async fn check_latest(&self, state: &NativeState) -> Result<ReleaseMetadata, UpdateFailure> {
+    async fn check_latest(
+        &self,
+        state: &NativeState,
+        apply: Option<ApplyBody>,
+    ) -> Result<(Arc<ReleaseMetadata>, bool), UpdateFailure> {
         let _guard = self.check_lock.lock().await;
-        let result = fetch_latest_release(state, &self.config).await;
+        let result: Result<_, UpdateFailure> = async {
+            let mut release = fetch_latest_release(state, &self.config).await?;
+            let install = apply.is_some_and(|params| {
+                params.force || self.cache.lock().has_update(&release.tag_name)
+            });
+            // Discovery can use the API digest alone. Installation cross-checks both
+            // sources when available, without treating a sums entry as an API digest.
+            if install || release.api_digest.is_none() {
+                match fetch_sha256_from_sums(state, &release.checksum_url, self.config.asset_name).await {
+                    Ok(sum) => {
+                        if release.api_digest.as_ref().is_some_and(|api| api != &sum) {
+                            return Err(UpdateFailure::new(
+                                "checksum_mismatch",
+                                "SHA256SUMS.txt disagrees with release asset digest",
+                            ));
+                        }
+                        release.sums_sha256 = Some(sum);
+                    }
+                    Err(err) if install && release.api_digest.is_none() => return Err(err),
+                    Err(err) => tracing::debug!(error = ?err, "release checksum file unavailable"),
+                }
+            }
+            Ok((Arc::new(release), install))
+        }
+        .await;
         let mut cache = self.cache.lock();
         cache.checked_at = Some(SystemTime::now());
         match &result {
-            Ok(metadata) => {
-                cache.latest = Some(metadata.clone());
+            Ok((metadata, _)) => {
+                cache.latest = Some(Arc::clone(metadata));
                 cache.last_error = None;
             }
             Err(failure) => {
@@ -250,21 +266,14 @@ pub(super) async fn get(
     let refresh = match query.get("refresh").map(String::as_str) {
         None | Some("0" | "false") => false,
         Some("1" | "true") => true,
-        Some(_) => {
-            return Err(error(
-                StatusCode::BAD_REQUEST,
-                ErrorCode::InvalidRequest,
-                "Invalid query parameters",
-                id,
-            ));
-        }
+        Some(_) => return Err(super::invalid_query(id)),
     };
     if refresh {
         state
             .core_update
-            .check_latest(state)
+            .check_latest(state, None)
             .await
-            .map_err(|failure| failure.into_api_error())?;
+            .map_err(|failure| failure.into_api_error(id))?;
     }
     Ok(Json(state.core_update.status_json(state)).into_response())
 }
@@ -275,13 +284,13 @@ pub(super) async fn apply(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(request.uri(), &[], id)?;
-    let admin = super::AdmissionProfile::Daemon.can_write(&state.settings);
+    let admin = state.observation.configuration.profile.can_write(&state.settings);
     if !admin {
-        return Err(ApiError::new(
+        return Err(error(
             StatusCode::FORBIDDEN,
             ErrorCode::PermissionDenied,
             "Core updates require administrative write authorization",
-            None,
+            id,
         ));
     }
     let bytes = body::buffered(request.into_body()).await;
@@ -289,53 +298,42 @@ pub(super) async fn apply(
         ApplyBody { force: false }
     } else {
         body::decode(&bytes, || {
-            ApiError::new(
+            error(
                 StatusCode::BAD_REQUEST,
                 ErrorCode::InvalidRequest,
                 "Invalid core update request body",
-                None,
+                id,
             )
         })?
     };
 
-    let (exe_path, can_apply, cannot_apply_reason) =
-        state.core_update.inspect_target(admin);
-    let Some(exe_path) = exe_path.filter(|_| can_apply) else {
-        return Err(ApiError::new(
+    let updater = Arc::clone(&state.core_update);
+    let (exe_path, reason) = updater.inspect_target(admin);
+    if let Some(reason) = reason {
+        return Err(error(
             StatusCode::CONFLICT,
             ErrorCode::StateConflict,
             "Core self-update cannot be applied in this environment",
-            None,
+            id,
         )
-        .with_details(json!({"reason": cannot_apply_reason.unwrap_or("unavailable")})));
-    };
-
-    let Ok(_apply_guard) = state.core_update.apply_lock.try_lock() else {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::StateConflict,
-            "A core update is already in progress",
-            None,
-        ));
-    };
-
-    struct ApplyingReset<'a>(&'a AtomicBool);
-    impl Drop for ApplyingReset<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
+        .with_details(json!({"reason": reason})));
     }
-    state.core_update.applying.store(true, Ordering::Release);
-    let _applying_reset = ApplyingReset(&state.core_update.applying);
-
-    let metadata = state
-        .core_update
-        .check_latest(state)
+    let exe_path = exe_path.expect("a writable target has an executable path");
+    let permit = Arc::clone(&updater.apply_lock)
+        .try_acquire_owned()
+        .map_err(|_| {
+            error(
+                StatusCode::CONFLICT,
+                ErrorCode::StateConflict,
+                "A core update is already in progress",
+                id,
+            )
+        })?;
+    let (metadata, install) = updater
+        .check_latest(state, Some(params))
         .await
-        .map_err(|failure| failure.into_api_error())?;
-
-    let has_update = version_is_newer(crate::VERSION, &metadata.tag_name);
-    if !has_update && !params.force {
+        .map_err(|failure| failure.into_api_error(id))?;
+    if !install {
         return Ok(Json(json!({
             "status": "up_to_date",
             "restarting": false,
@@ -347,80 +345,48 @@ pub(super) async fn apply(
         .into_response());
     }
 
-    let expected_sha256 = resolve_expected_sha256(state, &state.core_update.config, &metadata)
-        .await
-        .map_err(|failure| failure.into_api_error())?;
-
     let downloaded = download_release_asset(state, &metadata.asset_url)
         .await
-        .map_err(|failure| failure.into_api_error())?;
-
-    let actual_sha256 = sha256_hex(&downloaded);
-    if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
-        return Err(UpdateFailure::new(
-            "checksum_mismatch",
-            format!("expected {expected_sha256}, got {actual_sha256}"),
-        )
-        .into_api_error());
-    }
-
-    validate_elf_binary(&downloaded, state.core_update.config.expected_elf_machine)
-        .map_err(|failure| failure.into_api_error())?;
-
-    let staged_path = stage_path_for(&exe_path)?;
-    struct StagedCleanup(Option<PathBuf>);
-    impl Drop for StagedCleanup {
-        fn drop(&mut self) {
-            if let Some(path) = self.0.take() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-    let mut cleanup = StagedCleanup(Some(staged_path.clone()));
-
-    let exe_clone = exe_path.clone();
-    let staged_clone = staged_path.clone();
-    let verify_exec = state.core_update.config.verify_exec;
+        .map_err(|failure| failure.into_api_error(id))?;
     let payload_len = downloaded.len();
-    tokio::task::spawn_blocking(move || -> Result<(), UpdateFailure> {
-        write_staged_executable(&staged_clone, &downloaded)?;
-        drop(downloaded);
-        if verify_exec {
-            verify_staged_binary(&staged_clone)?;
+    let restarting = !updater.config.skip_restart;
+    // A dropped HTTP future must not unlock an in-flight rename or skip its restart.
+    let (metadata, actual_sha256) = tokio::task::spawn_blocking(move || {
+        let expected = metadata
+            .api_digest
+            .as_ref()
+            .or(metadata.sums_sha256.as_ref())
+            .expect("installation requires a verified release checksum");
+        let actual = sha256_hex(&downloaded);
+        if &actual != expected {
+            return Err(UpdateFailure::new(
+                "checksum_mismatch",
+                format!("expected {expected}, got {actual}"),
+            ));
         }
-        preserve_owner_if_root(&exe_clone, &staged_clone);
-        std::fs::rename(&staged_clone, &exe_clone).map_err(|error| {
-            UpdateFailure::new(
-                "install_failed",
-                format!("atomic replace {} failed: {error}", exe_clone.display()),
-            )
-        })?;
-        sync_parent_dir(&exe_clone);
-        Ok(())
+        validate_elf_binary(&downloaded, updater.config.expected_elf_machine)?;
+        install_binary(&exe_path, downloaded, updater.config.verify_exec)?;
+        updater.cache.lock().installed_version = Some(metadata.tag_name.clone());
+        if restarting {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let result = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    restart_self(&exe_path)
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::error!(%error, "failed to launch updated honk-core process"),
+                    Err(error) => tracing::error!(%error, "core restart worker failed"),
+                }
+            });
+        }
+        Ok((metadata, actual))
     })
     .await
-    .map_err(|error| UpdateFailure::new("install_failed", error.to_string()).into_api_error())?
-    .map_err(|failure| failure.into_api_error())?;
-
-    cleanup.0 = None;
-    {
-        let mut cache = state.core_update.cache.lock();
-        cache.installed_version = Some(metadata.tag_name.clone());
-        if let Some(rel) = cache.latest.as_mut() {
-            rel.asset_sha256.get_or_insert_with(|| actual_sha256.clone());
-        }
-    }
-
-    let restarting = !state.core_update.config.skip_restart;
-    if restarting {
-        let restart_exe = exe_path.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if let Err(error) = restart_self(&restart_exe) {
-                tracing::error!(%error, "failed to launch updated honk-core process");
-            }
-        });
-    }
+    .map_err(|err| UpdateFailure::new("install_failed", err.to_string()).into_api_error(id))?
+    .map_err(|failure| failure.into_api_error(id))?;
 
     Ok(Json(json!({
         "status": if restarting { "restarting" } else { "updated" },
@@ -448,7 +414,7 @@ impl UpdateFailure {
         }
     }
 
-    fn into_api_error(self) -> ApiError {
+    fn into_api_error(self, id: &RequestId) -> ApiError {
         let (status, code, msg): (StatusCode, ErrorCode, &'static str) = match self.stage {
             "checksum_mismatch" | "checksum_unavailable" | "invalid_binary" | "asset_missing"
             | "no_release_found" => (
@@ -467,7 +433,7 @@ impl UpdateFailure {
                 "Failed to fetch core update information",
             ),
         };
-        ApiError::new(status, code, msg, None)
+        error(status, code, msg, id)
             .with_details(json!({"stage": self.stage, "reason": self.detail}))
     }
 }
@@ -480,8 +446,6 @@ struct GithubRelease {
     body: Option<String>,
     #[serde(default)]
     draft: bool,
-    #[serde(default)]
-    prerelease: bool,
     #[serde(default)]
     assets: Vec<GithubAsset>,
 }
@@ -498,33 +462,11 @@ async fn fetch_latest_release(
     state: &NativeState,
     config: &CoreUpdateConfig,
 ) -> Result<ReleaseMetadata, UpdateFailure> {
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::USER_AGENT,
-        format!("honk-core/{}", crate::VERSION)
-            .parse()
-            .expect("valid header"),
-    );
-    headers.insert(
-        http::header::ACCEPT,
-        "application/vnd.github+json".parse().expect("valid header"),
-    );
-
     let api_url = Url::parse(&config.api_latest_url)
         .map_err(|e| UpdateFailure::new("invalid_url", e.to_string()))?;
-    let api_reply = fetch_with_fallback(
-        state,
-        &api_url,
-        &headers,
-        Instant::now() + CHECK_TIMEOUT,
-        MAX_API_JSON_BYTES,
-        true,
-        false,
-    )
-    .await;
-
-    match api_reply {
-        Ok(reply) if reply.status == StatusCode::OK => {
+    let reply = fetch_with_fallback(state, api_url, FetchKind::Release).await?;
+    match reply.status {
+        StatusCode::OK => {
             let release: GithubRelease = serde_json::from_slice(&reply.body)
                 .map_err(|e| UpdateFailure::new("invalid_response", e.to_string()))?;
             if release.draft || release.tag_name.trim().is_empty() {
@@ -545,29 +487,21 @@ async fn fetch_latest_release(
                 .iter()
                 .find(|a| a.name == CHECKSUM_FILE_NAME)
                 .map(|a| a.browser_download_url.clone())
-                .or_else(|| {
-                    Some(format!(
+                .unwrap_or_else(|| {
+                    format!(
                         "{}/{}/{}",
                         config.download_base_url.trim_end_matches('/'),
                         release.tag_name,
                         CHECKSUM_FILE_NAME
-                    ))
+                    )
                 });
-            let mut sha256 = asset
+            let api_digest = asset
                 .digest
                 .as_deref()
                 .and_then(|d| d.strip_prefix("sha256:"))
                 .filter(|hex| is_valid_sha256_hex(hex))
                 .map(str::to_ascii_lowercase);
-            if sha256.is_none()
-                && let Some(ref sum_url) = checksum_url
-                && let Ok(parsed_sum) =
-                    fetch_sha256_from_sums(state, sum_url, config.asset_name).await
-            {
-                sha256 = Some(parsed_sum);
-            }
-            let _ = release.prerelease;
-            return Ok(ReleaseMetadata {
+            Ok(ReleaseMetadata {
                 source: "github_api",
                 tag_name: release.tag_name,
                 release_url: release.html_url,
@@ -576,62 +510,35 @@ async fn fetch_latest_release(
                 asset_url: asset.browser_download_url.clone(),
                 checksum_url,
                 asset_size: asset.size,
-                asset_sha256: sha256,
-            });
+                api_digest,
+                sums_sha256: None,
+            })
         }
-        Ok(reply)
-            if matches!(
-                reply.status,
-                StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
-            ) =>
-        {
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
             tracing::info!(
                 status = reply.status.as_u16(),
                 "GitHub API rate-limited; falling back to releases/latest redirect"
             );
+            fetch_latest_via_web_redirect(state, config).await
         }
-        Ok(reply) if reply.status == StatusCode::NOT_FOUND => {
-            return Err(UpdateFailure::new(
-                "no_release_found",
-                "GitHub release endpoint returned 404",
-            ));
-        }
-        Ok(reply) => {
-            return Err(UpdateFailure::new(
-                download_route::status_stage(reply.status),
-                format!("HTTP {}", reply.status),
-            ));
-        }
-        Err(err) => return Err(err),
+        StatusCode::NOT_FOUND => Err(UpdateFailure::new(
+            "no_release_found",
+            "GitHub release endpoint returned 404",
+        )),
+        status => Err(UpdateFailure::new(
+            download_route::status_stage(status),
+            format!("HTTP {status}"),
+        )),
     }
-
-    fetch_latest_via_web_redirect(state, config).await
 }
 
 async fn fetch_latest_via_web_redirect(
     state: &NativeState,
     config: &CoreUpdateConfig,
 ) -> Result<ReleaseMetadata, UpdateFailure> {
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::USER_AGENT,
-        format!("honk-core/{}", crate::VERSION)
-            .parse()
-            .expect("valid header"),
-    );
     let web_url = Url::parse(&config.web_latest_url)
         .map_err(|e| UpdateFailure::new("invalid_url", e.to_string()))?;
-    let reply = fetch_with_fallback(
-        state,
-        &web_url,
-        &headers,
-        Instant::now() + CHECK_TIMEOUT,
-        64 * 1024,
-        false,
-        true,
-    )
-    .await?;
-
+    let reply = fetch_with_fallback(state, web_url.clone(), FetchKind::LatestRedirect).await?;
     if !marked_http::followed_redirect(reply.status) {
         return Err(UpdateFailure::new(
             "http_status_rejected",
@@ -646,7 +553,10 @@ async fn fetch_latest_via_web_redirect(
     let next = web_url
         .join(location)
         .map_err(|e| UpdateFailure::new("invalid_response", e.to_string()))?;
-    let tag_name = extract_tag_from_release_url(next.as_str()).ok_or_else(|| {
+    if next.origin() != web_url.origin() {
+        return Err(UpdateFailure::new("invalid_redirect", "unexpected release origin"));
+    }
+    let tag_name = extract_tag_from_release_url(next.path()).ok_or_else(|| {
         UpdateFailure::new(
             "no_release_found",
             format!("no release tag in redirect target {}", next),
@@ -654,19 +564,18 @@ async fn fetch_latest_via_web_redirect(
     })?;
     let base = config.download_base_url.trim_end_matches('/');
     let checksum_url = format!("{base}/{tag_name}/{CHECKSUM_FILE_NAME}");
-    let sha256 = fetch_sha256_from_sums(state, &checksum_url, config.asset_name)
-        .await
-        .ok();
+    let asset_url = format!("{base}/{tag_name}/{}", config.asset_name);
     Ok(ReleaseMetadata {
         source: "github_web",
-        tag_name: tag_name.clone(),
+        tag_name,
         release_url: Some(next.into()),
         published_at: None,
         notes: None,
-        asset_url: format!("{base}/{tag_name}/{}", config.asset_name),
-        checksum_url: Some(checksum_url),
+        asset_url,
+        checksum_url,
         asset_size: None,
-        asset_sha256: sha256,
+        api_digest: None,
+        sums_sha256: None,
     })
 }
 
@@ -676,65 +585,13 @@ fn extract_tag_from_release_url(url: &str) -> Option<String> {
     (!tag.is_empty()).then(|| tag.to_owned())
 }
 
-async fn resolve_expected_sha256(
-    state: &NativeState,
-    config: &CoreUpdateConfig,
-    metadata: &ReleaseMetadata,
-) -> Result<String, UpdateFailure> {
-    let from_sums = match metadata.checksum_url.as_deref() {
-        Some(url) => match fetch_sha256_from_sums(state, url, config.asset_name).await {
-            Ok(hex) => Some(hex),
-            Err(err) if metadata.asset_sha256.is_some() => {
-                tracing::debug!(error = ?err, "SHA256SUMS.txt fetch failed; using API digest");
-                None
-            }
-            Err(err) => return Err(err),
-        },
-        None => None,
-    };
-
-    match (from_sums, metadata.asset_sha256.as_deref()) {
-        (Some(sum), Some(api)) => {
-            if !sum.eq_ignore_ascii_case(api) {
-                return Err(UpdateFailure::new(
-                    "checksum_mismatch",
-                    "SHA256SUMS.txt disagrees with release asset digest",
-                ));
-            }
-            Ok(sum)
-        }
-        (Some(sum), None) => Ok(sum),
-        (None, Some(api)) => Ok(api.to_ascii_lowercase()),
-        (None, None) => Err(UpdateFailure::new(
-            "checksum_unavailable",
-            "release provides neither SHA256SUMS.txt nor asset digest",
-        )),
-    }
-}
-
 async fn fetch_sha256_from_sums(
     state: &NativeState,
     url: &str,
     asset_name: &str,
 ) -> Result<String, UpdateFailure> {
     let parsed = Url::parse(url).map_err(|e| UpdateFailure::new("invalid_url", e.to_string()))?;
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::USER_AGENT,
-        format!("honk-core/{}", crate::VERSION)
-            .parse()
-            .expect("valid header"),
-    );
-    let reply = fetch_with_fallback(
-        state,
-        &parsed,
-        &headers,
-        Instant::now() + CHECKSUM_TIMEOUT,
-        MAX_CHECKSUM_BYTES,
-        true,
-        false,
-    )
-    .await?;
+    let reply = fetch_with_fallback(state, parsed, FetchKind::Checksums).await?;
     if reply.status != StatusCode::OK {
         return Err(UpdateFailure::new(
             "checksum_unavailable",
@@ -756,28 +613,7 @@ async fn download_release_asset(
     url: &str,
 ) -> Result<Arc<[u8]>, UpdateFailure> {
     let parsed = Url::parse(url).map_err(|e| UpdateFailure::new("invalid_url", e.to_string()))?;
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::USER_AGENT,
-        format!("honk-core/{}", crate::VERSION)
-            .parse()
-            .expect("valid header"),
-    );
-    let started = Instant::now();
-    let deadline = Deadline {
-        headers: started + DOWNLOAD_IDLE_TIMEOUT,
-        idle: Some((DOWNLOAD_IDLE_TIMEOUT, started + DOWNLOAD_TOTAL_TIMEOUT)),
-    };
-    let reply = fetch_with_fallback(
-        state,
-        &parsed,
-        &headers,
-        deadline,
-        MAX_CORE_BINARY_BYTES,
-        true,
-        false,
-    )
-    .await?;
+    let reply = fetch_with_fallback(state, parsed, FetchKind::Asset).await?;
     if reply.status != StatusCode::OK {
         return Err(UpdateFailure::new(
             download_route::status_stage(reply.status),
@@ -787,40 +623,64 @@ async fn download_release_asset(
     Ok(reply.body)
 }
 
+enum FetchKind {
+    Release,
+    LatestRedirect,
+    Checksums,
+    Asset,
+}
+
 async fn fetch_with_fallback(
     state: &NativeState,
-    initial_url: &Url,
-    base_headers: &http::HeaderMap,
-    deadline: impl Into<Deadline>,
-    max_bytes: usize,
-    follow_redirects: bool,
-    allow_error_status_body: bool,
+    mut url: Url,
+    kind: FetchKind,
 ) -> Result<Reply, UpdateFailure> {
-    let deadline = deadline.into();
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::USER_AGENT,
+        format!("honk-core/{}", crate::VERSION)
+            .parse()
+            .expect("valid header"),
+    );
+    let started = Instant::now();
+    let (deadline, max_bytes) = match kind {
+        FetchKind::Release => {
+            headers.insert(
+                http::header::ACCEPT,
+                http::HeaderValue::from_static("application/vnd.github+json"),
+            );
+            (Deadline::from(started + CHECK_TIMEOUT), MAX_API_JSON_BYTES)
+        }
+        FetchKind::LatestRedirect => (Deadline::from(started + CHECK_TIMEOUT), 0),
+        FetchKind::Checksums => (Deadline::from(started + CHECKSUM_TIMEOUT), MAX_CHECKSUM_BYTES),
+        FetchKind::Asset => (
+            Deadline {
+                headers: started + DOWNLOAD_IDLE_TIMEOUT,
+                idle: Some((DOWNLOAD_IDLE_TIMEOUT, started + DOWNLOAD_TOTAL_TIMEOUT)),
+            },
+            MAX_CORE_BINARY_BYTES,
+        ),
+    };
     let outbounds = Outbounds {
         published: &state.published,
         proxy_registry: &state.proxy_registry,
     };
-    let mut url = initial_url.clone();
-    let mut headers = base_headers.clone();
     let mut continuation = None;
 
     let mut redirect_count = 0usize;
     loop {
+        // Only local HTTP fixtures may use cleartext. Check every redirect too.
+        if url.scheme() != "https"
+            && !(cfg!(test) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+        {
+            return Err(UpdateFailure::new("invalid_url", "core updates require HTTPS"));
+        }
         let req = download_route::Request {
             url: &url,
             headers: &headers,
-            wants_body: if allow_error_status_body {
-                |status, headers| {
-                    !(marked_http::followed_redirect(status)
-                        && headers.contains_key(http::header::LOCATION))
-                }
-            } else {
-                |status, headers| {
-                    status.is_success()
-                        && !(marked_http::followed_redirect(status)
-                            && headers.contains_key(http::header::LOCATION))
-                }
+            wants_body: match kind {
+                FetchKind::LatestRedirect => |_, _| false,
+                _ => |status, _| status == StatusCode::OK,
             },
             deadline,
             max_bytes,
@@ -848,10 +708,12 @@ async fn fetch_with_fallback(
             }
         };
 
-        if follow_redirects
-            && marked_http::followed_redirect(reply.status)
-            && let Some(location) = reply.location.as_ref().and_then(|v| v.to_str().ok())
-        {
+        if !matches!(kind, FetchKind::LatestRedirect) && marked_http::followed_redirect(reply.status) {
+            let location = reply
+                .location
+                .as_ref()
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| UpdateFailure::new("invalid_redirect", "missing or invalid Location"))?;
             if redirect_count >= MAX_REDIRECTS {
                 return Err(UpdateFailure::new(
                     "too_many_redirects",
@@ -862,12 +724,6 @@ async fn fetch_with_fallback(
             let next = url
                 .join(location)
                 .map_err(|e| UpdateFailure::new("invalid_redirect", e.to_string()))?;
-            if !matches!(next.scheme(), "https" | "http") {
-                return Err(UpdateFailure::new(
-                    "invalid_redirect",
-                    "unsupported redirect scheme",
-                ));
-            }
             if next.origin() != url.origin() {
                 headers.remove(http::header::AUTHORIZATION);
                 headers.remove(http::header::COOKIE);
@@ -883,34 +739,20 @@ fn is_valid_sha256_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
 pub(crate) fn parse_sha256sums_for_asset(text: &str, asset_name: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let Some(hex) = parts.next() else { continue };
-        let Some(rest) = parts.next() else { continue };
+        let Some((hex, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
         if !is_valid_sha256_hex(hex) {
             continue;
         }
         let candidate = rest.trim_start().trim_start_matches('*').trim();
-        let file_name = Path::new(candidate)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(candidate);
-        if candidate == asset_name || file_name == asset_name {
+        if Path::new(candidate).file_name() == Some(std::ffi::OsStr::new(asset_name)) {
             return Some(hex.to_ascii_lowercase());
         }
     }
@@ -930,7 +772,7 @@ fn parse_version(raw: &str) -> Option<ParsedVersion> {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let no_build = trimmed.split_once('+').map_or(trimmed, |(version, _)| version);
     let (core_str, suffix) = match no_build.split_once('-') {
         Some((core, rest)) => (core, Some(rest)),
         None => (no_build, None),
@@ -960,18 +802,10 @@ fn parse_version(raw: &str) -> Option<ParsedVersion> {
 }
 
 fn is_git_describe_suffix(suffix: &str) -> bool {
-    let mut parts = suffix.split('-');
-    let Some(commits) = parts.next() else { return false };
-    let Some(hash_part) = parts.next() else { return false };
-    let third = parts.next();
-    if let Some(extra) = third
-        && extra != "dirty"
-    {
+    let suffix = suffix.strip_suffix("-dirty").unwrap_or(suffix);
+    let Some((commits, hash_part)) = suffix.split_once('-') else {
         return false;
-    }
-    if parts.next().is_some() {
-        return false;
-    }
+    };
     !commits.is_empty()
         && commits.bytes().all(|b| b.is_ascii_digit())
         && hash_part
@@ -1047,108 +881,109 @@ fn validate_elf_binary(
 
 fn resolve_current_executable_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let text = exe.to_string_lossy();
-    let cleaned = text
-        .strip_suffix(" (deleted)")
-        .map(PathBuf::from)
+    use std::os::unix::ffi::OsStrExt as _;
+    let cleaned = exe
+        .as_os_str()
+        .as_bytes()
+        .strip_suffix(b" (deleted)")
+        .map(|bytes| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
         .unwrap_or(exe);
     cleaned.is_absolute().then_some(cleaned)
 }
 
-fn dir_is_writable(dir: &Path) -> bool {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-    let Ok(cstr) = CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: NUL-terminated path passed to POSIX access(2).
-    unsafe { libc::access(cstr.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+/// Own only files we created exclusively, including on a failed write or self-check.
+struct StagedFile {
+    path: PathBuf,
+    installed: bool,
 }
 
-fn stage_path_for(exe_path: &Path) -> Result<PathBuf, ApiError> {
-    let parent = exe_path.parent().ok_or_else(|| {
-        UpdateFailure::new("install_failed", "executable has no parent directory").into_api_error()
-    })?;
-    let name = exe_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("honk");
-    Ok(parent.join(format!(".{name}.update.{}", std::process::id())))
+impl StagedFile {
+    fn create(target: &Path) -> std::io::Result<(Self, File)> {
+        let path = target.with_file_name(format!(".honk.update.{}", uuid::Uuid::new_v4()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok((Self { path, installed: false }, file))
+    }
+
+    fn replace(mut self, target: &Path) -> std::io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.installed = true;
+        // Once renamed, reporting failure would invite an unsafe second install.
+        let parent = target.parent().expect("target directory checked before staging");
+        if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(%error, path = %parent.display(), "could not sync update directory");
+        }
+        Ok(())
+    }
 }
 
-fn write_staged_executable(staged: &Path, bytes: &[u8]) -> Result<(), UpdateFailure> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o755)
-        .open(staged)
-        .map_err(|error| {
-            UpdateFailure::new(
-                "install_failed",
-                format!("create staged binary {} failed: {error}", staged.display()),
-            )
-        })?;
-    file.write_all(bytes).map_err(|error| {
-        UpdateFailure::new(
-            "install_failed",
-            format!("write staged binary failed: {error}"),
-        )
-    })?;
-    file.sync_all().map_err(|error| {
-        UpdateFailure::new(
-            "install_failed",
-            format!("fsync staged binary failed: {error}"),
-        )
-    })?;
-    Ok(())
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.installed && let Err(error) = fs::remove_file(&self.path) {
+            tracing::warn!(%error, path = %self.path.display(), "could not remove staged update");
+        }
+    }
+}
+
+fn install_binary(
+    exe_path: &Path,
+    bytes: Arc<[u8]>,
+    verify_exec: bool,
+) -> Result<(), UpdateFailure> {
+    let failed = |err: std::io::Error| UpdateFailure::new("install_failed", err.to_string());
+    let meta = fs::symlink_metadata(exe_path).map_err(failed)?;
+    if !meta.is_file() {
+        return Err(UpdateFailure::new("install_failed", "target is not a regular file"));
+    }
+    let (staged, mut file) = StagedFile::create(exe_path).map_err(failed)?;
+    file.write_all(&bytes).map_err(failed)?;
+    drop(bytes);
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        chown(&staged.path, Some(meta.uid()), Some(meta.gid())).map_err(failed)?;
+    }
+    // Preserve ordinary access bits without carrying setuid/setgid into a new executable.
+    file.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777))
+        .map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    drop(file);
+    if verify_exec {
+        verify_staged_binary(&staged.path)?;
+    }
+    staged.replace(exe_path).map_err(failed)
 }
 
 fn verify_staged_binary(staged: &Path) -> Result<(), UpdateFailure> {
-    let output = std::process::Command::new(staged)
+    use std::process::{Command, Stdio};
+    let failed = |err: std::io::Error| UpdateFailure::new("self_check_failed", err.to_string());
+    let mut child = Command::new(staged)
         .arg("--version")
-        .output()
-        .map_err(|error| {
-            UpdateFailure::new(
-                "self_check_failed",
-                format!("staged --version exec failed: {error}"),
-            )
-        })?;
-    if !output.status.success() {
-        return Err(UpdateFailure::new(
-            "self_check_failed",
-            format!("staged --version exited with {}", output.status),
-        ));
-    }
-    Ok(())
-}
-
-fn preserve_owner_if_root(existing: &Path, staged: &Path) {
-    use std::os::unix::fs::MetadataExt as _;
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return;
-    }
-    let Ok(meta) = std::fs::metadata(existing) else {
-        return;
-    };
-    let Ok(cstr) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
-        staged.as_os_str(),
-    )) else {
-        return;
-    };
-    // SAFETY: NUL-terminated path passed to chown(2).
-    unsafe {
-        libc::chown(cstr.as_ptr(), meta.uid(), meta.gid());
-    }
-}
-
-fn sync_parent_dir(exe_path: &Path) {
-    if let Some(parent) = exe_path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(failed)?;
+    let deadline = std::time::Instant::now() + CHECK_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(UpdateFailure::new(
+                    "self_check_failed",
+                    format!("staged --version exited with {status}"),
+                ))
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().map_err(failed)?;
+            child.wait().map_err(failed)?;
+            return Err(UpdateFailure::new("self_check_failed", "staged --version timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1182,14 +1017,9 @@ fn restart_self(exe_path: &Path) -> anyhow::Result<()> {
         && std::env::var_os("HONK_RUN_DIR").is_none_or(|v| v.is_empty());
     if in_systemd {
         tracing::info!("core updated; sending SIGTERM for systemd restart");
-        // SAFETY: sending SIGTERM to self triggers clean shutdown.
-        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        return Ok(());
+        return terminate_current_process();
     }
 
-    let args: Vec<std::ffi::OsString> = crate::startup_args()
-        .map(|slice| slice.to_vec())
-        .unwrap_or_else(|| std::env::args_os().skip(1).collect());
     let run_dir = resolve_run_dir(exe_path);
     let log_name = format!(
         "{}.log",
@@ -1202,10 +1032,19 @@ fn restart_self(exe_path: &Path) -> anyhow::Result<()> {
         .as_ref()
         .map(|dir| dir.join(&log_name))
         .filter(|path| path.is_file())
-        .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
+        .and_then(|path| {
+            OpenOptions::new().append(true).open(&path).inspect_err(|error| {
+                tracing::warn!(%error, path = %path.display(), "could not reopen core log");
+            }).ok()
+        });
 
     let mut cmd = std::process::Command::new(exe_path);
-    cmd.args(&args).stdin(std::process::Stdio::null());
+    if let Some(args) = crate::startup_args() {
+        cmd.args(args);
+    } else {
+        cmd.args(std::env::args_os().skip(1));
+    }
+    cmd.stdin(std::process::Stdio::null());
     if let Some(log_file) = log_stdio {
         let stderr_file = log_file.try_clone()?;
         cmd.stdout(std::process::Stdio::from(log_file))
@@ -1216,18 +1055,29 @@ fn restart_self(exe_path: &Path) -> anyhow::Result<()> {
     }
 
     let max_fd = open_max_fd_limit();
-    // SAFETY: pre_exec calls only async-signal-safe syscalls (setsid, syscall(close_range), close).
+    // Keep Command's exec error pipe open until exec succeeds.
+    // SAFETY: only async-signal-safe syscalls run after fork.
     unsafe {
         use std::os::unix::process::CommandExt as _;
         cmd.pre_exec(move || {
-            let _ = libc::setsid();
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             #[cfg(target_os = "linux")]
-            let closed = libc::syscall(libc::SYS_close_range, 3usize, libc::c_uint::MAX as usize, 0usize);
-            #[cfg(not(target_os = "linux"))]
-            let closed = -1;
-            if closed != 0 {
-                for fd in 3..max_fd {
-                    libc::close(fd);
+            if libc::syscall(
+                libc::SYS_close_range,
+                3usize,
+                libc::c_uint::MAX as usize,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) == 0 {
+                return Ok(());
+            }
+            for fd in 3..max_fd {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error);
+                    }
                 }
             }
             Ok(())
@@ -1237,11 +1087,13 @@ fn restart_self(exe_path: &Path) -> anyhow::Result<()> {
     let child = cmd.spawn()?;
     if let Some(dir) = run_dir {
         let box_pid = dir.join("box.pid");
-        if box_pid.is_file() {
-            let tmp_pid = dir.join(".box.pid.update.tmp");
-            if std::fs::write(&tmp_pid, child.id().to_string()).is_ok() {
-                let _ = std::fs::rename(&tmp_pid, &box_pid);
-            }
+        if box_pid.is_file()
+            && let Err(error) = StagedFile::create(&box_pid).and_then(|(staged, mut file)| {
+                write!(file, "{}", child.id())?;
+                staged.replace(&box_pid)
+            })
+        {
+            tracing::warn!(%error, "could not publish updated core PID");
         }
     }
     tracing::info!(
@@ -1249,8 +1101,14 @@ fn restart_self(exe_path: &Path) -> anyhow::Result<()> {
         path = %exe_path.display(),
         "spawned updated honk-core successor; draining current instance"
     );
+    terminate_current_process()
+}
+
+fn terminate_current_process() -> anyhow::Result<()> {
     // SAFETY: sending SIGTERM to self triggers clean shutdown and lock release.
-    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+    if unsafe { libc::kill(libc::getpid(), libc::SIGTERM) } == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok(())
 }
 

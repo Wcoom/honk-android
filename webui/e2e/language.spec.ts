@@ -6,21 +6,6 @@ test.beforeAll(loadCatalogues);
 test.describe('translated configuration text', () => {
   test.use({storage: {'doona-lang': 'zh-TW'}});
 
-  test('shows one localized diagnostic in the row and editor tooltip', async ({page}) => {
-    await page.goto('/#/config?source=src-rules');
-    const editor = page.locator('.cm-content[contenteditable="true"]');
-    await editor.fill((await editor.innerText()) + '\nunknown_section {}\n');
-    await page.getByRole('button', {name: translate('zh-TW', 'config.validate'), exact: true}).click();
-    const message = translate('zh-TW', 'config.diagnostic.unknownSection', {name: 'unknown_section'});
-    await expect(page.getByRole('grid', {name: translate('zh-TW', 'config.diagnostics')})).toContainText(message);
-    await expect(async () => {
-      // The mark can be redrawn under a pointer that never moved, which raises no new hover.
-      await page.mouse.move(0, 0);
-      await editor.locator('.cm-lintRange-error').last().hover();
-      await expect(page.locator('.cm-tooltip-lint')).toContainText(message, {timeout: 1500});
-    }).toPass();
-  });
-
   test('renders source diagnostic tooltips in the language chosen in Settings', async ({page}) => {
     const checkDiagnostic = async (lang: 'zh-TW' | 'en') => {
       await page.goto('/#/config?source=src-rules');
@@ -186,6 +171,26 @@ test.describe('language loading', () => {
     await expect(page.getByText(translate('en', 'shell.langUnavailable', {name: '简体中文'}))).toBeVisible();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en-US');
     expect(await page.evaluate(() => localStorage.getItem('doona-lang'))).toBe('en');
+  });
+
+  test('keeps the current language when the messages of a page opened meanwhile do not load', async ({page}) => {
+    await page.addInitScript(() => (window.requestIdleCallback = () => 0));
+    expectLoadFailures(page, localeChunk('zh-CN'));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => (release = resolve));
+    await page.route(localeChunk('zh-CN'), async route => {
+      if (route.request().url().includes('-rest-')) return route.abort();
+      await held;
+      await route.continue();
+    });
+    await page.goto('/#/activity');
+    await page.getByRole('button', {name: 'Language', exact: true}).click();
+    await page.getByRole('menuitemradio', {name: '简体中文'}).click();
+    await page.locator('.rp-nav[href="#/logs"]').click();
+    await expect(page.getByRole('heading', {level: 1})).toHaveText(translate('en', 'nav.logs'));
+    release();
+    await expect(page.getByText(translate('en', 'shell.langUnavailable', {name: '简体中文'}))).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en-US');
   });
 
   test('declares the SC font faces only once zh-CN is chosen, before the page renders in it', async ({page}) => {

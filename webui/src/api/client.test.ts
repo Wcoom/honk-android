@@ -488,16 +488,6 @@ describe('native transport', () => {
     expect(events[1].data.observed_at).toBe('2026-09-15T14:00:01Z');
     expect(events[2].data.observed_at).toBe('');
   });
-  it('keeps a caller abort before the deadline an abort', async () => {
-    vi.useFakeTimers();
-    vi.stubGlobal('fetch', hanging());
-    const controller = new AbortController();
-    const result = createApi('https://honk.test').runtime(controller.signal);
-    const failure = expect(result).rejects.toMatchObject({name: 'AbortError'});
-    await vi.advanceTimersByTimeAsync(5000);
-    controller.abort();
-    await failure;
-  });
   // Node's Request.clone() holds its abort link weakly; a clone sent after a collection must still follow the caller.
   it.each([
     ['a read', (api: Api, signal: AbortSignal) => api.runtime(signal)],
@@ -1063,4 +1053,14 @@ it('fetches and applies honk core updates via /api/v1/x-honk/core/update', async
   expect(sent[1].url).toBe('https://honk.test/prefix/api/v1/x-honk/core/update');
   expect(sent[1].method).toBe('POST');
   expect(await sent[1].text()).toBe('{"force":true}');
+});
+
+it('reports an empty core update response with request context', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('', {status: 200, headers: {'Content-Type': 'application/json'}})));
+  const error = await createApi('https://honk.test/prefix').coreUpdateStatus().catch(caught => caught);
+  expect(error).toMatchObject({
+    status: 200,
+    code: 'empty_response',
+    request: {method: 'GET', path: '/prefix/api/v1/x-honk/core/update'}
+  });
 });

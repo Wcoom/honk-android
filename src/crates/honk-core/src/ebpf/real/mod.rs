@@ -8,7 +8,7 @@ use aya::maps::{
 use aya::{Ebpf, EbpfLoader, Pod};
 
 use honk_ebpf_common::*;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -23,27 +23,45 @@ use super::{
     UdpDecisionTransition, probe::BatchCapability, validate_udp_decision_transition,
 };
 
-/// Parse the running kernel version from /proc/version.
-/// Returns `(major, minor, patch)` on success; `patch` defaults to 0
-/// if the version string only carries two components.
+/// Parse a Linux release string (such as `7.4`, `7.4-rc1`, `6.12.5-arch1`) into
+/// `(major, minor, patch)`, defaulting an omitted patch component to `0`.
+fn parse_kernel_release(release: &str) -> Option<(u32, u32, u32)> {
+    let prefix = release
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    let mut parts = prefix.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = match parts.next() {
+        Some(patch) => patch.parse::<u32>().ok()?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
 fn kernel_version() -> Option<(u32, u32, u32)> {
     let version = std::fs::read_to_string("/proc/version").ok()?;
-    let ver_str = version.split_whitespace().nth(2)?;
-    let parts: Vec<&str> = ver_str.split('.').collect();
-    if parts.len() >= 2 {
-        let major = parts[0].parse::<u32>().ok()?;
-        let minor = parts[1].parse::<u32>().ok()?;
-        let patch = parts
-            .get(2)
-            .and_then(|s| {
-                let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-                digits.parse::<u32>().ok()
-            })
-            .unwrap_or(0);
-        Some((major, minor, patch))
-    } else {
-        None
-    }
+    let release = version.split_whitespace().nth(2)?;
+    parse_kernel_release(release)
+}
+
+pub(super) enum CgroupLinkHandle {
+    Raw { _fd: OwnedFd },
+    Sock {
+        _link: aya::programs::cgroup_sock::CgroupSockLink,
+    },
+    SockAddr {
+        _link: aya::programs::cgroup_sock_addr::CgroupSockAddrLink,
+    },
+    SockOps {
+        _link: aya::programs::sock_ops::SockOpsLink,
+    },
+}
+
+pub(super) struct CgroupLink {
+    pub(super) program: &'static str,
+    pub(super) attach_type: aya_obj::generated::bpf_attach_type,
+    pub(super) _handle: CgroupLinkHandle,
 }
 
 /// Real eBPF backend backed by Aya and kernel BPF maps.
@@ -63,11 +81,9 @@ pub struct RealEbpfBackend {
     /// plus the loaded TC program FDs. Created and replaced only through
     /// `bindings::apply`; dropped by `detach_hooks`.
     bindings: bindings::InterfaceBindings,
-    /// cgroup sock_create identity-capture link, held for the backend lifetime.
-    /// Dropping the link detaches the program in the kernel.
-    cgroup_sock_links: Vec<aya::programs::cgroup_sock::CgroupSockLink>,
-    /// cgroup connect4/6 + sendmsg4/6 links; same lifetime rule as above.
-    cgroup_sock_addr_links: Vec<aya::programs::cgroup_sock_addr::CgroupSockAddrLink>,
+    /// FD-owned cgroup identity-capture links (sock_create, connect4/6, sendmsg4/6),
+    /// held for the backend lifetime. Dropping each FD detaches the link in the kernel.
+    cgroup_links: Vec<CgroupLink>,
     pname_mode: PnameCaptureMode,
     dae0_ingress_link: Option<aya::programs::tc::SchedClassifierLink>,
     dae0peer_ingress_link: Option<aya::programs::tc::SchedClassifierLink>,
@@ -83,7 +99,7 @@ pub struct RealEbpfBackend {
     retirement_failed: bool,
     #[cfg(test)]
     retirement_faults: retirement::RetirementFaults,
-    tcp_proof_link: Option<aya::programs::sock_ops::SockOpsLink>,
+    tcp_proof_link: Option<CgroupLink>,
     /// Runtime probe for `BPF_MAP_LOOKUP_BATCH` (janitor map scans).
     cap_lookup_batch: BatchCapability,
     cap_flow_lookup_batch: BatchCapability,
@@ -102,6 +118,8 @@ pub struct RealEbpfBackend {
     compat_5x: bool,
     /// Present only in `compat_5x` mode; drives standalone `SCHED_CLS` routing loads.
     tail_call_routing: Option<routing::TailCallRoutingTarget>,
+    /// Whether TC attachments use the native TCX link API on this kernel.
+    use_tcx: bool,
 }
 
 /// Find cgroup2 in the calling thread's mount namespace, not its thread-group leader's.
@@ -135,7 +153,7 @@ impl RealEbpfBackend {
                 has_tcp6 = tcp6_fd.is_some(),
                 udp4_count = udp4_fds.len(),
                 udp6_count = udp6_fds.len(),
-                "[K5X-DIAG] compat-5x mode: daens xt_TPROXY delivers to bound listeners directly (skipping LISTEN_SOCKET_MAP)"
+                "compat-5x mode: daens xt_TPROXY delivers to bound listeners directly (skipping LISTEN_SOCKET_MAP)"
             );
             self.listeners_published = true;
             return Ok(());
@@ -686,7 +704,7 @@ impl PolicyBackend for RealEbpfBackend {
     /// Without the cgroup hooks `pname()` never matches and `!pname()`
     /// always does; without argv capture they see the thread name.
     fn pname_support(&self) -> super::PnameSupport {
-        if self.cgroup_sock_links.is_empty() && self.cgroup_sock_addr_links.is_empty() {
+        if self.cgroup_links.is_empty() {
             super::PnameSupport::Unavailable
         } else if self.pname_mode == PnameCaptureMode::Comm {
             super::PnameSupport::ThreadName
@@ -1038,8 +1056,7 @@ impl EbpfBackend for RealEbpfBackend {
         // Idempotent: teardown, cleanup(), and Drop all invoke detach_hooks().
         if !self.bindings.has_links()
             && self.tcp_proof_link.is_none()
-            && self.cgroup_sock_links.is_empty()
-            && self.cgroup_sock_addr_links.is_empty()
+            && self.cgroup_links.is_empty()
             && self.dae0_ingress_link.is_none()
             && self.dae0peer_ingress_link.is_none()
             && self.sk_lookup_link.is_none()
@@ -1051,8 +1068,7 @@ impl EbpfBackend for RealEbpfBackend {
         info!("Detaching BPF hooks (interface bindings, cgroup, dae0, sk_lookup)");
         self.bindings.release();
         self.tcp_proof_link = None;
-        self.cgroup_sock_links.clear();
-        self.cgroup_sock_addr_links.clear();
+        self.cgroup_links.clear();
         self.dae0_ingress_link = None;
         self.dae0peer_ingress_link = None;
         self.sk_lookup_link = None;
@@ -1062,7 +1078,8 @@ impl EbpfBackend for RealEbpfBackend {
 
     fn attach_dae0_programs(&mut self) -> anyhow::Result<()> {
         // Both LAN and WAN-only deployments need this link to deliver proxied replies.
-        let id = Self::attach_tc(self.startup_object_mut()?, "dae0_ingress", "dae0")
+        let use_tcx = self.use_tcx;
+        let id = Self::attach_tc(self.startup_object_mut()?, "dae0_ingress", "dae0", use_tcx)
             .map_err(|error| anyhow::anyhow!("attach dae0_ingress: {error}"))?;
         let program: &mut aya::programs::SchedClassifier = self
             .startup_object_mut()?
@@ -1086,7 +1103,13 @@ impl EbpfBackend for RealEbpfBackend {
         // in the attaching thread's netns; the link handle persists after
         // switching back to the host netns.
         crate::daens::with_daens_netns("attach dae0peer_ingress", move || {
-            let id = Self::attach_tc(self.startup_object_mut()?, "dae0peer_ingress", "dae0peer")
+            let use_tcx = self.use_tcx;
+            let id = Self::attach_tc(
+                self.startup_object_mut()?,
+                "dae0peer_ingress",
+                "dae0peer",
+                use_tcx,
+            )
                 .map_err(|error| anyhow::anyhow!("attach dae0peer_ingress: {error}"))?;
             let program: &mut aya::programs::SchedClassifier = self
                 .startup_object_mut()?
@@ -1106,7 +1129,7 @@ impl EbpfBackend for RealEbpfBackend {
     fn attach_sk_lookup(&mut self) -> anyhow::Result<()> {
         if self.compat_5x {
             info!(
-                "[K5X-DIAG] compat-5x mode: skipping tproxy_sk_lookup (daens xt_TPROXY handles socket dispatch)"
+                "compat-5x mode: skipping tproxy_sk_lookup (daens xt_TPROXY handles socket dispatch)"
             );
             return Ok(());
         }
@@ -1120,7 +1143,7 @@ impl EbpfBackend for RealEbpfBackend {
             let netns = crate::daens::daens_fd()?;
             info!(
                 daens_fd = netns.as_raw_fd(),
-                "[K5X-DIAG] loading & attaching tproxy_sk_lookup to daens netns"
+                "loading & attaching tproxy_sk_lookup to daens netns"
             );
             let p: &mut aya::programs::SkLookup = self
                 .startup_object_mut()?
@@ -1129,7 +1152,11 @@ impl EbpfBackend for RealEbpfBackend {
                 .try_into()?;
             if let Err(e) = p.load() {
                 if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &e {
-                    kernel_diag::log_verifier_chunks("SK_LOOKUP", "tproxy_sk_lookup", &verifier_log.to_string());
+                    kernel_diag::log_verifier_chunks(
+                        "SK_LOOKUP",
+                        "tproxy_sk_lookup",
+                        &verifier_log.to_string(),
+                    );
                 }
                 return Err(anyhow::anyhow!("load tproxy_sk_lookup: {e} (debug={e:?})"));
             }

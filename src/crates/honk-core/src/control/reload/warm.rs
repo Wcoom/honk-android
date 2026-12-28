@@ -1,28 +1,38 @@
 use super::*;
+use honk_outbound::runtime::OutboundRuntimeRegistry;
+use tokio::time::Instant;
 
 pub(in crate::control) struct WarmTask {
+    generation: u64,
     stop: tokio::sync::watch::Sender<bool>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl WarmTask {
-    async fn stop_and_join(&mut self) -> bool {
-        self.stop.send_replace(true);
-        let Some(task) = self.task.as_mut() else {
+    // Keep the handle in its slot until joined. If the caller is cancelled,
+    // the next stop or start can still join the same task.
+    async fn stop_and_join(owner: &mut Option<Self>) -> bool {
+        let Some(active) = owner.as_mut() else {
             return true;
         };
-        let joined = task.await;
-        self.task.take();
-        joined.is_ok()
+        active.stop.send_replace(true);
+        let joined = (&mut active.task).await;
+        *owner = None;
+        if let Err(error) = joined {
+            warn!(%error, "Warm coordinator failed to join");
+            return false;
+        }
+        true
     }
 }
 
 const SELECTOR_WARM_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 const SELECTOR_WARM_IDLE_CUTOFF: Duration = Duration::from_secs(60);
 const SELECTOR_WARM_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 pub(in crate::control) struct SelectorWarmResources {
-    pub(in crate::control) generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    pub(in crate::control) generation: Arc<OutboundRuntimeRegistry>,
     pub(in crate::control) proxy_registry: Arc<ProxyRegistry>,
     pub(in crate::control) connection_pool: Arc<ConnectionPool>,
     pub(in crate::control) stats: Arc<StatsManager>,
@@ -45,7 +55,7 @@ pub(super) struct SelectorWarmCoordinator {
 pub(in crate::control) fn selector_warm_candidates(
     config: &Config,
     group_manager: &GroupManager,
-    generation: &honk_outbound::runtime::OutboundRuntimeRegistry,
+    generation: &OutboundRuntimeRegistry,
 ) -> Vec<Node> {
     if generation.is_shutdown() {
         return Vec::new();
@@ -64,7 +74,7 @@ pub(in crate::control) fn selector_warm_candidates(
         .filter(|node| {
             !matches!(node.protocol(), NodeProtocol::Direct | NodeProtocol::Block)
                 && configured.contains(&node.id)
-                && generation.get(&node.id).is_some()
+                && generation.get_ref(&node.id).is_some()
                 && seen.insert(node.id)
         })
         .cloned()
@@ -78,9 +88,8 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
         resources,
         mut stop,
     } = context;
-    let mut last_totals: Option<(u64, u64)> = None;
-    let mut last_traffic_at = std::time::Instant::now();
-    let mut woken_by_notify = true;
+    let mut last_sample = None;
+    let mut woken_by_notify = false;
     loop {
         let changed = notify.notified();
         tokio::pin!(changed);
@@ -90,19 +99,29 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
         }
         #[cfg(test)]
         crate::test_support::autonomous_turn();
-        let totals = resources.stats.traffic_totals();
-        let now = std::time::Instant::now();
-        if totals.is_some() && totals != last_totals {
-            last_totals = totals;
-            last_traffic_at = now;
-        }
-        let idle = !cfg!(test)
-            && !woken_by_notify
-            && totals.is_some()
-            && now.saturating_duration_since(last_traffic_at) >= SELECTOR_WARM_IDLE_CUTOFF;
+        // Only an uninterrupted run of equal, valid samples establishes idleness.
+        // A manual choice forces one pass without counting as traffic.
+        let idle = match resources.stats.traffic_totals() {
+            Some(totals) => {
+                let now = Instant::now();
+                let since = match last_sample {
+                    Some((previous, since)) if previous == totals && since <= now => since,
+                    _ => now,
+                };
+                last_sample = Some((totals, since));
+                !woken_by_notify && now.duration_since(since) >= SELECTOR_WARM_IDLE_CUTOFF
+            }
+            None => {
+                last_sample = None;
+                false
+            }
+        };
         if !idle {
             let (connect_timeout, candidates) = {
                 let current = published.load();
+                if !Arc::ptr_eq(&current.runtime_registry, &resources.generation) {
+                    return;
+                }
                 let config = &current.config;
                 let manager = &current.group_manager;
                 (
@@ -121,6 +140,7 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
             SELECTOR_WARM_RECONCILE_INTERVAL
         };
         woken_by_notify = tokio::select! {
+            biased;
             _ = stop.changed() => return,
             _ = changed => true,
             _ = tokio::time::sleep(sleep_for) => false,
@@ -144,31 +164,25 @@ async fn reconcile_selector_warm(
     } = resources;
     let desired: std::collections::HashSet<uuid::Uuid> =
         candidates.iter().map(|node| node.id).collect();
-    let previous = selected_ids.lock().clone();
-    for node_id in previous.difference(&desired) {
-        if let Some(runtime) = generation.get(node_id) {
+    // Leave the previous set intact until cancellable releases have completed.
+    let removed: Vec<_> = selected_ids.lock().difference(&desired).copied().collect();
+    for node_id in removed {
+        if let Some(runtime) = generation.get_ref(&node_id) {
             tokio::select! {
                 biased;
                 _ = stop.changed() => return,
                 _ = runtime.release_warm(honk_outbound::runtime::WarmRetention::Selector) => {}
             }
         }
-        stats.clear_warm(*node_id, crate::stats::WarmReason::Selector);
+        stats.clear_warm(node_id, crate::stats::WarmReason::Selector);
     }
-    *selected_ids.lock() = desired.clone();
 
-    let stale_bare: Vec<String> = {
-        let mut retained = bare_warm.lock();
-        let stale: Vec<uuid::Uuid> = retained
-            .keys()
-            .filter(|id| !desired.contains(id))
-            .copied()
-            .collect();
-        stale
-            .into_iter()
-            .filter_map(|id| retained.remove(&id))
-            .collect()
-    };
+    let stale_bare: Vec<_> = bare_warm
+        .lock()
+        .extract_if(|id, _| !desired.contains(id))
+        .map(|(_, addr)| addr)
+        .collect();
+    *selected_ids.lock() = desired;
     for addr in stale_bare {
         connection_pool.purge_bare(&addr);
     }
@@ -177,8 +191,7 @@ async fn reconcile_selector_warm(
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         if *stop.borrow() {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
+            tasks.shutdown().await;
             return;
         }
         while tasks.len() < 4 {
@@ -195,10 +208,11 @@ async fn reconcile_selector_warm(
                 }
             });
         }
-        if tasks.is_empty() {
-            break;
+        match tasks.join_next().await {
+            Some(Ok(())) => {}
+            Some(Err(error)) => warn!(%error, "Selector warm dispatch failed to join"),
+            None => return,
         }
-        let _ = tasks.join_next().await;
     }
 }
 
@@ -207,8 +221,10 @@ pub(in crate::control) async fn warm_selector_candidate(
     resources: SelectorWarmResources,
     connect_timeout: Duration,
 ) {
-    let runtime = resources.generation.get(&node.id);
-    let work = async move {
+    let Some(runtime) = resources.generation.get_ref(&node.id) else {
+        return;
+    };
+    let work = async {
         let SelectorWarmResources {
             generation,
             proxy_registry,
@@ -216,7 +232,7 @@ pub(in crate::control) async fn warm_selector_candidate(
             stats,
             bare_warm,
             ..
-        } = resources;
+        } = &resources;
         // Purge a moved endpoint before redial: failure must not keep the old
         // socket pinned under a stable node ID.
         let descriptor = honk_outbound::descriptor::descriptor(node.protocol());
@@ -237,11 +253,12 @@ pub(in crate::control) async fn warm_selector_candidate(
 
         if descriptor.supports_warm(&node, honk_outbound::proxy::WarmRequirement::Session) {
             match proxy_registry
-                .warm_session(Arc::clone(&generation), node.id, connect_timeout)
+                .warm_session(Arc::clone(generation), node.id, connect_timeout)
                 .await
             {
                 Ok(honk_outbound::proxy::WarmOutcome::Ready) => {
-                    if let Some(addr) = bare_warm.lock().remove(&node.id) {
+                    let stale = bare_warm.lock().remove(&node.id);
+                    if let Some(addr) = stale {
                         connection_pool.purge_bare(&addr);
                     }
                     stats.mark_warm(node.id, crate::stats::WarmReason::Selector);
@@ -280,25 +297,24 @@ pub(in crate::control) async fn warm_selector_candidate(
                     return;
                 }
             };
-            if !connection_pool.deposit_tcp(epoch, &addr, stream).await {
+            // A full pool may accept the deposit without retaining the stream.
+            if !connection_pool.deposit_tcp(epoch, &addr, stream).await
+                || !connection_pool.has_live_bare_entry(&addr)
+            {
                 return;
             }
         }
-        if connection_pool.has_live_bare_entry(&addr) {
-            let old = bare_warm.lock().insert(node.id, addr.clone());
-            if let Some(old) = old.filter(|old| old != &addr) {
-                connection_pool.purge_bare(&old);
-            }
-            stats.mark_warm(node.id, crate::stats::WarmReason::Selector);
-        }
+        bare_warm.lock().insert(node.id, addr);
+        stats.mark_warm(node.id, crate::stats::WarmReason::Selector);
     };
-    if let Some(runtime) = runtime {
-        let _ = runtime
-            .scope_tasks(async {
-                work.await;
-                Ok(())
-            })
-            .await;
+    if let Err(error) = runtime
+        .scope_tasks(async {
+            work.await;
+            Ok(())
+        })
+        .await
+    {
+        debug!(node = %node.name, %error, "Selector warm task scope ended");
     }
 }
 
@@ -317,7 +333,7 @@ pub(in crate::control) async fn warm_selector_candidate(
 pub(in crate::control) fn udp_warm_candidates(
     config: &Config,
     group_manager: &GroupManager,
-    generation: &honk_outbound::runtime::OutboundRuntimeRegistry,
+    generation: &OutboundRuntimeRegistry,
     count: usize,
 ) -> Vec<uuid::Uuid> {
     if count == 0 || generation.is_shutdown() {
@@ -332,21 +348,11 @@ pub(in crate::control) fn udp_warm_candidates(
         for ipver in [IpVersion::V4, IpVersion::V6] {
             let leaves = group_manager.ranked_udp_leaves(&group.name, ipver, per_group);
             for node in leaves {
-                if matches!(
-                    node.protocol(),
-                    honk_config::types::NodeProtocol::Direct
-                        | honk_config::types::NodeProtocol::Block
-                ) {
-                    continue;
-                }
-                if !configured_ids.contains(&node.id) {
-                    continue;
-                }
-                if generation.get(&node.id).is_none() {
-                    continue;
-                }
-                if !honk_outbound::descriptor::descriptor(node.protocol())
-                    .supports_warm(node, honk_outbound::proxy::WarmRequirement::Udp)
+                if matches!(node.protocol(), NodeProtocol::Direct | NodeProtocol::Block)
+                    || !configured_ids.contains(&node.id)
+                    || generation.get_ref(&node.id).is_none()
+                    || !honk_outbound::descriptor::descriptor(node.protocol())
+                        .supports_warm(node, honk_outbound::proxy::WarmRequirement::Udp)
                 {
                     continue;
                 }
@@ -367,19 +373,19 @@ pub(in crate::control) fn udp_warm_candidates(
 
 pub(super) async fn reconcile_udp_warm_retention(
     candidates: &[uuid::Uuid],
-    generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
-    stats: &Arc<StatsManager>,
-    retained_ids: &Arc<parking_lot::Mutex<std::collections::HashSet<uuid::Uuid>>>,
+    generation: &OutboundRuntimeRegistry,
+    stats: &StatsManager,
+    retained_ids: &parking_lot::Mutex<std::collections::HashSet<uuid::Uuid>>,
 ) {
     let desired: std::collections::HashSet<uuid::Uuid> = candidates.iter().copied().collect();
-    let previous = retained_ids.lock().clone();
-    for node_id in previous.difference(&desired) {
-        if let Some(runtime) = generation.get(node_id) {
+    let removed: Vec<_> = retained_ids.lock().difference(&desired).copied().collect();
+    for node_id in removed {
+        if let Some(runtime) = generation.get_ref(&node_id) {
             runtime
                 .release_warm(honk_outbound::runtime::WarmRetention::Udp)
                 .await;
         }
-        stats.clear_warm(*node_id, crate::stats::WarmReason::Udp);
+        stats.clear_warm(node_id, crate::stats::WarmReason::Udp);
     }
     *retained_ids.lock() = desired;
 }
@@ -389,20 +395,16 @@ pub(super) async fn reconcile_udp_warm_retention(
 /// re-ranks the per-group top-N from current probe data; handlers reuse live
 /// sessions/clients, so repeat dispatch is cheap. Exits when the count is
 /// disabled or the generation turns terminal (reload/shutdown replaces it).
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_udp_warm_coordinator<F, Fut>(
     published: PublishedGenerationHandle,
-    generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    generation: Arc<OutboundRuntimeRegistry>,
     stats: Arc<StatsManager>,
     dispatch: Arc<F>,
     retained_ids: Arc<parking_lot::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     notify: Arc<tokio::sync::Notify>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) where
-    F: Fn(Arc<honk_outbound::runtime::OutboundRuntimeRegistry>, uuid::Uuid) -> Fut
-        + Send
-        + Sync
-        + 'static,
+    F: Fn(Arc<OutboundRuntimeRegistry>, uuid::Uuid) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = anyhow::Result<honk_outbound::proxy::WarmOutcome>> + Send + 'static,
 {
     loop {
@@ -414,6 +416,9 @@ pub(super) async fn run_udp_warm_coordinator<F, Fut>(
         }
         let (interval, has_work, candidates) = {
             let current = published.load();
+            if !Arc::ptr_eq(&current.runtime_registry, &generation) {
+                return;
+            }
             let cfg = &current.config;
             let count = cfg.global.udp_warm_node_count;
             let interval = Duration::from_secs(cfg.global.check_interval_secs.max(10));
@@ -440,6 +445,7 @@ pub(super) async fn run_udp_warm_coordinator<F, Fut>(
             return;
         }
         tokio::select! {
+            biased;
             _ = stop.changed() => return,
             _ = changed => {},
             _ = tokio::time::sleep(interval) => {},
@@ -452,26 +458,19 @@ pub(super) async fn run_udp_warm_coordinator<F, Fut>(
 /// outbound health or per-node error state.
 pub(in crate::control) async fn run_udp_warm_dispatches<F, Fut>(
     candidates: Vec<uuid::Uuid>,
-    generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    generation: Arc<OutboundRuntimeRegistry>,
     stats: Arc<StatsManager>,
     dispatch: Arc<F>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) where
-    F: Fn(Arc<honk_outbound::runtime::OutboundRuntimeRegistry>, uuid::Uuid) -> Fut
-        + Send
-        + Sync
-        + 'static,
+    F: Fn(Arc<OutboundRuntimeRegistry>, uuid::Uuid) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = anyhow::Result<honk_outbound::proxy::WarmOutcome>> + Send + 'static,
 {
-    if candidates.is_empty() {
-        return;
-    }
     let mut pending = candidates.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         if *stop.borrow() {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
+            tasks.shutdown().await;
             return;
         }
         while tasks.len() < 4 {
@@ -505,10 +504,10 @@ pub(in crate::control) async fn run_udp_warm_dispatches<F, Fut>(
                 }
             });
         }
-        if tasks.is_empty() {
-            break;
-        }
-        if let Some(Err(err)) = tasks.join_next().await
+        let Some(result) = tasks.join_next().await else {
+            return;
+        };
+        if let Err(err) = result
             && err.is_panic()
             && !generation.is_shutdown()
         {
@@ -519,36 +518,62 @@ pub(in crate::control) async fn run_udp_warm_dispatches<F, Fut>(
 }
 
 impl ControlPlane {
-    pub(in crate::control) async fn stop_udp_warm_coordinator(&self) -> bool {
-        let mut owner = self.udp_warm_task.lock().await;
-        let clean = match owner.as_mut() {
-            Some(task) => task.stop_and_join().await,
-            None => true,
+    // Serialize spawn and handle installation with stop. Never let a stale
+    // starter replace a coordinator for the currently published registry.
+    async fn reserve_warm_task<'a>(
+        &self,
+        slot: &'a tokio::sync::Mutex<Option<WarmTask>>,
+        generation: &Arc<OutboundRuntimeRegistry>,
+    ) -> Option<(
+        tokio::sync::MutexGuard<'a, Option<WarmTask>>,
+        Arc<PublishedGeneration>,
+    )> {
+        let mut owner = slot.lock().await;
+        let snapshot = || {
+            let current = self.published.load();
+            (!self.shutdown_requested.requested()
+                && !generation.is_shutdown()
+                && Arc::ptr_eq(&current.runtime_registry, generation))
+            .then_some(current)
         };
-        owner.take();
-        clean
+        let mut current = snapshot()?;
+        if let Some(active) = owner.as_ref() {
+            if active.generation == generation.generation()
+                && !active.task.is_finished()
+                && !*active.stop.borrow()
+            {
+                return None;
+            }
+            WarmTask::stop_and_join(&mut owner).await;
+            current = snapshot()?;
+        }
+        Some((owner, current))
+    }
+
+    pub(in crate::control) async fn stop_udp_warm_coordinator(&self) -> bool {
+        WarmTask::stop_and_join(&mut *self.udp_warm_task.lock().await).await
     }
 
     pub(in crate::control) async fn start_udp_warm_coordinator(
         &self,
-        generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+        generation: Arc<OutboundRuntimeRegistry>,
     ) {
-        if generation.is_shutdown() {
+        let Some((mut owner, current)) = self
+            .reserve_warm_task(&self.udp_warm_task, &generation)
+            .await
+        else {
             return;
-        }
-        let has_work = self.published.load().config.global.udp_warm_node_count != 0;
-        if !has_work {
-            reconcile_udp_warm_retention(&[], &generation, &self.stats, &self.udp_warm_ids).await;
-            return;
-        }
-        let connect_timeout = {
-            let config = self.published.load().config.clone();
-            Duration::from_millis(config.global.connect_timeout_ms)
         };
+        let global = &current.config.global;
+        // After disabling UDP warm, let the cancellable first pass release
+        // any pins inherited from the old generation without blocking reload.
+        if global.udp_warm_node_count == 0 && self.udp_warm_ids.lock().is_empty() {
+            return;
+        }
+        let connect_timeout = Duration::from_millis(global.connect_timeout_ms);
         let proxy_registry = self.proxy_registry.clone();
         let dispatch = Arc::new(
-            move |generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
-                  node_id: uuid::Uuid| {
+            move |generation: Arc<OutboundRuntimeRegistry>, node_id: uuid::Uuid| {
                 let proxy_registry = proxy_registry.clone();
                 async move {
                     proxy_registry
@@ -558,7 +583,7 @@ impl ControlPlane {
             },
         );
         let (stop, stopping) = tokio::sync::watch::channel(false);
-        let handle = tokio::spawn(run_udp_warm_coordinator(
+        let task = tokio::spawn(run_udp_warm_coordinator(
             self.published(),
             generation,
             self.stats.clone(),
@@ -567,20 +592,15 @@ impl ControlPlane {
             self.selector_warm_notify.clone(),
             stopping,
         ));
-        *self.udp_warm_task.lock().await = Some(WarmTask {
+        *owner = Some(WarmTask {
+            generation: current.runtime_registry.generation(),
             stop,
-            task: Some(handle),
+            task,
         });
     }
 
     pub(in crate::control) async fn stop_selector_warm_coordinator(&self) -> bool {
-        let mut owner = self.selector_warm_task.lock().await;
-        let clean = match owner.as_mut() {
-            Some(task) => task.stop_and_join().await,
-            None => true,
-        };
-        owner.take();
-        clean
+        WarmTask::stop_and_join(&mut *self.selector_warm_task.lock().await).await
     }
 
     /// Pin every configured Selector leaf in this immutable runtime
@@ -588,13 +608,16 @@ impl ControlPlane {
     /// pass repairs independently lost sessions and consumed bare sockets.
     pub(in crate::control) async fn start_selector_warm_coordinator(
         &self,
-        generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+        generation: Arc<OutboundRuntimeRegistry>,
     ) {
-        if generation.is_shutdown() {
+        let Some((mut owner, current)) = self
+            .reserve_warm_task(&self.selector_warm_task, &generation)
+            .await
+        else {
             return;
-        }
+        };
         let (stop, stopping) = tokio::sync::watch::channel(false);
-        let handle = tokio::spawn(run_selector_warm_coordinator(SelectorWarmCoordinator {
+        let task = tokio::spawn(run_selector_warm_coordinator(SelectorWarmCoordinator {
             published: self.published(),
             notify: self.selector_warm_notify.clone(),
             stop: stopping,
@@ -607,9 +630,10 @@ impl ControlPlane {
                 bare_warm: self.selector_bare_warm.clone(),
             },
         }));
-        *self.selector_warm_task.lock().await = Some(WarmTask {
+        *owner = Some(WarmTask {
+            generation: current.runtime_registry.generation(),
             stop,
-            task: Some(handle),
+            task,
         });
     }
 }

@@ -77,17 +77,6 @@ fn unwritten_receipt(kind: &'static str) -> AssetWrite {
     }
 }
 
-fn unwritten(assets: &[GeoAssetSnapshot]) -> Vec<AssetWrite> {
-    assets
-        .iter()
-        .map(|asset| AssetWrite {
-            kind: asset.kind,
-            written: Some(false),
-            durability_confirmed: Some(false),
-        })
-        .collect()
-}
-
 impl Worker {
     pub(super) async fn perform_geodata(
         &mut self,
@@ -166,7 +155,7 @@ impl Worker {
         cancel: watch::Sender<bool>,
         activated: &mut bool,
     ) -> Result<geodata::GeoData, UpdateFailure> {
-        let writes = unwritten(&plan.assets);
+        let writes = || plan.assets.iter().map(|asset| unwritten_receipt(asset.kind));
         let active = self.active.load().config.clone();
         let accepted = self
             .service
@@ -174,16 +163,16 @@ impl Worker {
             .accepted
             .read()
             .clone()
-            .ok_or_else(|| failure("source_authority_lost", &writes))?;
+            .ok_or_else(|| failure("source_authority_lost", writes()))?;
         if accepted.revision != plan.revision
             || !self.service.writable()
             || geodata::capture_assets(&self.active, &plan.dns)
                 .await
-                .map_err(|_| failure("loaded_assets_unavailable", &writes))?
+                .map_err(|_| failure("loaded_assets_unavailable", writes()))?
                 .0
                 != plan.assets
         {
-            return Err(failure("revision_conflict", &writes).into());
+            return Err(failure("revision_conflict", writes()).into());
         }
         let mut downloads = Vec::with_capacity(plan.assets.len());
         let mut fetched = Vec::with_capacity(plan.assets.len());
@@ -195,17 +184,16 @@ impl Worker {
                 proxy_registry: &plan.proxy_registry,
             },
         };
-        let mut stopping = self.stopping.clone();
         let mut cancelled = cancel.subscribe();
         for (asset, urls) in plan.assets.iter().zip(&plan.urls) {
             // Shutdown must not wait out `DOWNLOAD_LIMIT`; nothing is written yet.
             let result = tokio::select! {
                 biased;
-                _ = stopping.wait_for(|stopped| *stopped) => {
-                    return Err(failure("coordinator_stopped", &writes).into());
+                _ = self.stopping.wait_for(|stopped| *stopped) => {
+                    return Err(failure("coordinator_stopped", writes()).into());
                 }
                 _ = cancelled.wait_for(|cancel| *cancel) => {
-                    return Err(failure("download_cancelled", &writes).into());
+                    return Err(failure("download_cancelled", writes()).into());
                 }
                 result = geodata::fetch(
                     asset.kind,
@@ -216,7 +204,7 @@ impl Worker {
                 ) => result,
             };
             let (bytes, origin) = result.map_err(|error| {
-                let mut details = failure(error.code, &writes);
+                let mut details = failure(error.code, writes());
                 details["asset"] = json!(asset.kind);
                 if let Some(status) = error.status {
                     details["http_status"] = json!(status);
@@ -236,23 +224,22 @@ impl Worker {
         drop(cancelled);
         let service = Arc::clone(&self.service);
         let store = self.store.clone();
-        let revision = plan.revision.clone();
         let data_dir = self.data_dir.clone();
         let deferred = self
             .subscriptions
             .deferred_subscriptions()
             .await
-            .map_err(|_| failure("subscription_owner_unavailable", &writes))?;
+            .map_err(|_| failure("subscription_owner_unavailable", writes()))?;
         let prepared = tokio::task::spawn_blocking(move || {
             prepare_and_replace(
-                &service, &store, &active, &accepted, downloads, &revision, &data_dir, &deferred,
+                &service, &store, &active, &accepted, downloads, &data_dir, &deferred,
             )
         })
         .await
         .map_err(|_| {
             failure(
                 "write_completion_unconfirmed",
-                writes.iter().map(|write| AssetWrite {
+                writes().map(|write| AssetWrite {
                     kind: write.kind,
                     written: None,
                     durability_confirmed: None,
@@ -270,7 +257,7 @@ impl Worker {
             }
             let (assets, published) = geodata::capture_assets(&self.active, &plan.dns)
                 .await
-                .map_err(|_| failure("loaded_assets_unavailable", &writes))?;
+                .map_err(|_| failure("loaded_assets_unavailable", writes()))?;
             return Ok(self.project(plan, assets, &published));
         };
         *activated = true;
@@ -318,12 +305,8 @@ impl Worker {
             return Err(details.into());
         }
         if let Some(sources) = &plan.sources {
-            let replaced = plan
-                .assets
-                .iter()
-                .zip(&prepared)
-                .any(|(original, prepared)| original.sha256 != prepared.snapshot.sha256);
-            sources.record(Ok((fetched, replaced)));
+            // Only changed downloads reach activation.
+            sources.record(Ok((fetched, true)));
         }
         Ok(self.project(plan, assets, &published))
     }
@@ -371,14 +354,12 @@ fn same_settled_dependencies(
 
 /// `None` when every download matches its loaded file: nothing is written,
 /// but the loaded files still pass the checks a write would run first.
-#[allow(clippy::too_many_arguments)]
 fn prepare_and_replace(
     service: &ConfigService,
     store: &SourceStore,
     active: &Config,
     accepted: &Accepted,
     downloads: Vec<DownloadedAsset>,
-    revision: &str,
     data_dir: &Path,
     deferred: &[honk_config::subscription::Subscription],
 ) -> Result<Option<PreparedGeodata>, Value> {
@@ -386,23 +367,22 @@ fn prepare_and_replace(
         .iter()
         .map(|asset| unwritten_receipt(asset.original.kind))
         .collect();
+    let revision = accepted.revision.as_str();
     let mut diagnostics = Vec::new();
-    let mut loaded = store
-        .load(&HashMap::new(), &mut diagnostics)
+    let (loaded, root) = store
+        .load_current(service.profile, data_dir, &mut diagnostics)
         .map_err(|_| failure("source_conflict", &writes))?;
-    store.apply_db_defaults(service.profile, &mut loaded.config, data_dir);
     if !same_source_documents(&accepted.update.sources, &loaded.sources)
         || service.sources.revision().as_deref() != Some(revision)
     {
         return Err(failure("source_conflict", &writes));
     }
-    let requirements = GeoRequirements::for_traffic(&loaded.config.routing.rules).union(
-        &crate::routing::GeoRequirements::for_dns(&loaded.config.dns),
-    );
+    let requirements = GeoRequirements::for_traffic(&loaded.config.routing.rules)
+        .union(&GeoRequirements::for_dns(&loaded.config.dns));
     let mut captured = offline::capture_for_coordinator(
         service.profile,
         loaded,
-        store.dependency_root(),
+        root,
         active,
         data_dir,
         SourceLimits::DEFAULT,
@@ -425,7 +405,7 @@ fn prepare_and_replace(
     {
         return Err(failure("dependency_conflict", &writes));
     }
-    let mut source_pins = Vec::new();
+    let mut source_pins = Vec::with_capacity(captured.sources.len());
     for source in &captured.sources {
         let pin = store
             .pin(&source.path)
@@ -454,7 +434,7 @@ fn prepare_and_replace(
     let mut kept: Vec<KeptAsset> = Vec::new();
     let resolved_data_dir = std::fs::canonicalize(data_dir);
     for download in downloads {
-        let original = download.original;
+        let mut original = download.original;
         let recorded = original
             .path
             .as_ref()
@@ -475,9 +455,9 @@ fn prepare_and_replace(
             })
             .ok_or_else(|| failure("asset_conflict", &writes))?;
         let path = if std::fs::canonicalize(recorded).is_ok_and(|path| path == dependency.path) {
-            recorded.clone()
+            recorded
         } else {
-            dependency.path.clone()
+            &dependency.path
         };
         // `path` may pass through symlinks, as packaged assets and a data
         // directory under `/var -> tmp` do on OpenWrt. The canonical path names
@@ -500,18 +480,20 @@ fn prepare_and_replace(
             return Err(failure("asset_alias", &writes));
         }
         if download.unchanged {
+            if path != recorded {
+                original.path = Some(path.clone());
+                original.modified_at = None;
+            }
             kept.push(KeptAsset {
-                snapshot: GeoAssetSnapshot {
-                    modified_at: original.modified_at.filter(|_| path == *recorded),
-                    path: Some(path),
-                    ..original
-                },
+                snapshot: original,
                 bytes: download.bytes,
                 file,
             });
             continue;
         }
-        let name = recorded.file_name().unwrap_or_default();
+        let name = recorded
+            .file_name()
+            .ok_or_else(|| failure("asset_path_unavailable", &writes))?;
         let (staged, target) = match update_target(
             &dependency.path,
             name,
@@ -520,7 +502,7 @@ fn prepare_and_replace(
                 .as_deref()
                 .map(Path::new),
         ) {
-            None => (file.stage(&original.sha256, &download.bytes), path),
+            None => (file.stage(&original.sha256, &download.bytes), path.clone()),
             // The operator configures the data directory, so its symlinks are
             // resolved; staging still refuses any symlink below it.
             Some(target) => (
@@ -576,11 +558,7 @@ fn prepare_and_replace(
         snapshot, staged, ..
     }) = assets.pop_front()
     {
-        let mut receipt = AssetWrite {
-            kind: snapshot.kind,
-            written: Some(false),
-            durability_confirmed: Some(false),
-        };
+        let mut receipt = unwritten_receipt(snapshot.kind);
         let report = |stage, receipt| {
             failure(
                 stage,

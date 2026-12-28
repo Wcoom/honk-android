@@ -1,5 +1,8 @@
 use super::*;
-use crate::ebpf::common::{btf, syscall::map_raw_fd};
+use crate::ebpf::common::{
+    btf,
+    syscall::{attach_cgroup_link, map_raw_fd},
+};
 use anyhow::Context as _;
 use honk_ebpf_common::event::{
     CompatEventHead, CompatEventSlot, EVENT_COMPAT_HEAD_NAME, EVENT_COMPAT_SLOTS_NAME,
@@ -16,11 +19,11 @@ pub(super) fn raise_memlock_rlimit() {
     };
     let rc = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) };
     if rc == 0 {
-        debug!("[K5X-DIAG] raised RLIMIT_MEMLOCK to RLIM_INFINITY");
+        debug!("raised RLIMIT_MEMLOCK to RLIM_INFINITY");
     } else {
         warn!(
             error = %std::io::Error::last_os_error(),
-            "[K5X-DIAG] setrlimit(RLIMIT_MEMLOCK, RLIM_INFINITY) failed"
+            "setrlimit(RLIMIT_MEMLOCK, RLIM_INFINITY) failed"
         );
     }
 }
@@ -87,44 +90,44 @@ impl RealEbpfBackend {
             version.1,
             version.2
         );
-        info!(
+        debug!(
             kernel = ?version,
             obj_bytes = obj.len(),
             pin_root = %pin_root.display(),
             tproxy_port,
             local_ip = format_args!("{local_ip:#x}"),
             initial_tc_programs = ?programs,
-            "[K5X-DIAG] RealEbpfBackend::load entering"
+            "RealEbpfBackend::load entering"
         );
         raise_memlock_rlimit();
         layout::validate_object(obj)?;
         let compat_offsets = layout::detect_compat_layout(obj)?;
         let compat_5x = compat_offsets.is_some();
-        info!(
+        debug!(
             compat_5x,
             ?compat_offsets,
-            "[K5X-DIAG] layout::validate_object OK"
+            "layout::validate_object OK"
         );
         let kernel_btf_bundle = if compat_5x {
             match btf::load_kernel() {
                 Ok(bundle) => {
-                    info!(
+                    debug!(
                         btf_bytes = bundle.0.len(),
-                        "[K5X-DIAG] compat-5x: optional kernel BTF loaded"
+                        "compat-5x: optional kernel BTF loaded"
                     );
                     Some(bundle)
                 }
                 Err(error) => {
                     info!(
                         error = %format_args!("{error:#}"),
-                        "[K5X-DIAG] compat-5x: kernel BTF absent (not required in compat-5x mode)"
+                        "compat-5x: kernel BTF absent (not required in compat-5x mode)"
                     );
                     None
                 }
             }
         } else {
             let bundle = btf::load_kernel()?;
-            info!(btf_bytes = bundle.0.len(), "[K5X-DIAG] btf::load_kernel OK");
+            debug!(btf_bytes = bundle.0.len(), "btf::load_kernel OK");
             Some(bundle)
         };
         let (process_name_offsets, pname_mode) = if compat_5x {
@@ -134,21 +137,24 @@ impl RealEbpfBackend {
                 .as_ref()
                 .expect("modern mode requires kernel BTF");
             let offsets = process_name::detect(kernel_data);
-            info!(?offsets, "[K5X-DIAG] process_name::detect result");
+            debug!(?offsets, "process_name::detect result");
             let mode = process_name::select_capture_mode(obj, kernel_btf, offsets);
             (offsets, mode)
         };
-        info!(?pname_mode, compat_5x, "[K5X-DIAG] selected pname capture mode");
-        let tcp_daens_netns_id = crate::daens::daens_netns_id()?;
-        info!(tcp_daens_netns_id, "[K5X-DIAG] daens::daens_netns_id OK");
-        let tcp_daens_netns_cookie = crate::daens::daens_netns_cookie()?;
         info!(
+            ?pname_mode,
+            compat_5x, "selected pname capture mode"
+        );
+        let tcp_daens_netns_id = crate::daens::daens_netns_id()?;
+        debug!(tcp_daens_netns_id, "daens::daens_netns_id OK");
+        let tcp_daens_netns_cookie = crate::daens::daens_netns_cookie()?;
+        debug!(
             tcp_daens_netns_cookie,
-            "[K5X-DIAG] daens::daens_netns_cookie OK"
+            "daens::daens_netns_cookie OK"
         );
         let ipv6_sockets_available =
             u8::from(crate::netlink::ipv6_socket_available().context("probe IPv6 socket family")?);
-        info!(ipv6_sockets_available, "[K5X-DIAG] ipv6_socket_available");
+        debug!(ipv6_sockets_available, "ipv6_socket_available");
 
         info!(
             "Loading eBPF programs ({} bytes, compat_5x={})",
@@ -163,36 +169,15 @@ impl RealEbpfBackend {
         //   5.15.164+, 6.1.99+, 6.6.40+
         // https://www.kernel.org/doc/Documentation/networking/netkit.rst
         let use_redirect_peer = if compat_5x {
-            0u8
+            0
         } else {
-            match kernel_version() {
-                Some((major, minor, patch)) => {
-                    let enabled = (major > 6 || (major == 6 && minor >= 8))   // >= 6.8
-                        || (major == 5 && minor == 15 && patch >= 164)        // >= 5.15.164
-                        || (major == 6 && minor == 1 && patch >= 99)          // >= 6.1.99
-                        || (major == 6 && minor == 6 && patch >= 40); // >= 6.6.40
-                    if enabled {
-                        info!(
-                            "Kernel {}.{}.{} supports bpf_redirect_peer, enabling",
-                            major, minor, patch
-                        );
-                        1u8
-                    } else {
-                        info!(
-                            "Kernel {}.{}.{} does not support bpf_redirect_peer, disabled",
-                            major, minor, patch
-                        );
-                        0u8
-                    }
-                }
-                None => {
-                    warn!(
-                        "Could not determine kernel version; bpf_redirect_peer disabled (safe default)"
-                    );
-                    0u8
-                }
-            }
+            let (major, minor, patch) = version;
+            ((major > 6 || (major == 6 && minor >= 8))
+                || (major == 5 && minor == 15 && patch >= 164)
+                || (major == 6 && minor == 1 && patch >= 99)
+                || (major == 6 && minor == 6 && patch >= 40)) as u8
         };
+        let use_tcx = version >= (6, 6, 0);
 
         let dae_param = DaeParam {
             tproxy_port: tproxy_port.to_be() as u32,
@@ -212,7 +197,7 @@ impl RealEbpfBackend {
             local_ip,
             ..Default::default()
         };
-        info!(
+        debug!(
             tproxy_port,
             dae0_ifindex,
             dae0peer_ifindex,
@@ -223,27 +208,25 @@ impl RealEbpfBackend {
             control_plane_pid = dae_param.control_plane_pid,
             tcp_daens_netns_id,
             local_ip = format_args!("{local_ip:#x}"),
-            "[K5X-DIAG] DaeParam globals prepared"
+            "DaeParam globals prepared"
         );
         std::fs::create_dir_all(pin_root)?;
         let sequence_pin = pin_root.join(UDP_DECISION_SEQUENCE_MAP);
         if sequence_pin.try_exists()? {
-            info!(pin = %sequence_pin.display(), "[K5X-DIAG] validating existing UDP_DECISION_SEQUENCE pin");
+            info!(pin = %sequence_pin.display(), "validating existing UDP_DECISION_SEQUENCE pin");
             syscall::validate_pinned_udp_decision_sequence(&sequence_pin)?;
         }
         let routing_generation_sequence = routing::open_routing_generation_sequence(
             &pin_root.join(routing::ROUTING_GENERATION_SEQUENCE_MAP),
         )?;
-        info!("[K5X-DIAG] open_routing_generation_sequence OK");
+        debug!("open_routing_generation_sequence OK");
 
         // A stale pin must never hide a generation-owned map. Persistent
         // allocators are opened separately because generation reuse is forbidden.
         let _ = std::fs::remove_file(pin_root.join("LISTEN_SOCKET_MAP"));
         let mut loader = EbpfLoader::new();
         if std::env::var_os("HONK_KERNEL_5X_DIAG").is_some() {
-            loader.verifier_log_level(
-                aya::VerifierLogLevel::DEBUG | aya::VerifierLogLevel::STATS,
-            );
+            loader.verifier_log_level(aya::VerifierLogLevel::DEBUG | aya::VerifierLogLevel::STATS);
         }
         loader
             .override_global("PARAM", &dae_param, true)
@@ -268,24 +251,24 @@ impl RealEbpfBackend {
             let detected = kernel_btf_bundle
                 .as_ref()
                 .and_then(|(kernel_data, _)| receive_trace::detect(kernel_data));
-            info!(?detected, "[K5X-DIAG] receive_trace::detect result");
+            debug!(?detected, "receive_trace::detect result");
             detected
         };
         if let Some(offsets) = &receive_trace_offsets {
             offsets.configure(&mut loader);
         }
         let mut bpf = loader.load(obj).map_err(|error| {
-            warn!(error = %error, error_debug = ?error, "[K5X-DIAG] RealEbpfBackend EbpfLoader::load FAILED");
+            warn!(error = %error, error_debug = ?error, "RealEbpfBackend EbpfLoader::load FAILED");
             anyhow::anyhow!("EbpfLoader::load failed: {error} (debug={error:?})")
         })?;
-        info!(compat_5x, "[K5X-DIAG] RealEbpfBackend EbpfLoader::load OK");
+        debug!(compat_5x, "RealEbpfBackend EbpfLoader::load OK");
         layout::validate_loaded_maps_with_mode(&bpf, compat_5x)?;
         layout::validate_socket_identity(&bpf)?;
         syscall::validate_udp_decision_sequence_fd(map_raw_fd(
             bpf.map(UDP_DECISION_SEQUENCE_MAP)
                 .ok_or_else(|| anyhow::anyhow!("UDP decision sequence map unavailable"))?,
         ))?;
-        info!("[K5X-DIAG] loaded maps & socket identity & UDP_DECISION_SEQUENCE validated");
+        debug!("loaded maps & socket identity & UDP_DECISION_SEQUENCE validated");
         let retained_maps = programs::retain_consumer_maps(&mut bpf)?;
         for name in [
             "COOKIE_PID_MAP",
@@ -384,7 +367,7 @@ impl RealEbpfBackend {
                 info!(
                     slot,
                     program = stage_name,
-                    "[K5X-DIAG] loaded & populated compat-5x tail-call stage"
+                    "loaded & populated compat-5x tail-call stage"
                 );
             }
             Some(routing::TailCallRoutingTarget {
@@ -408,17 +391,20 @@ impl RealEbpfBackend {
             ),
         }
         let event_source = if compat_5x {
-            let head_map = bpf
-                .take_map(EVENT_COMPAT_HEAD_NAME)
-                .ok_or_else(|| anyhow::anyhow!("required {EVENT_COMPAT_HEAD_NAME} map not found"))?;
+            let head_map = bpf.take_map(EVENT_COMPAT_HEAD_NAME).ok_or_else(|| {
+                anyhow::anyhow!("required {EVENT_COMPAT_HEAD_NAME} map not found")
+            })?;
             let slots_map = bpf.take_map(EVENT_COMPAT_SLOTS_NAME).ok_or_else(|| {
                 anyhow::anyhow!("required {EVENT_COMPAT_SLOTS_NAME} map not found")
             })?;
-            let head = AyaArray::<AyaMapData, CompatEventHead>::try_from(head_map)
-                .map_err(|error| anyhow::anyhow!("required {EVENT_COMPAT_HEAD_NAME} open: {error}"))?;
-            let slots = AyaArray::<AyaMapData, CompatEventSlot>::try_from(slots_map).map_err(
-                |error| anyhow::anyhow!("required {EVENT_COMPAT_SLOTS_NAME} open: {error}"),
-            )?;
+            let head =
+                AyaArray::<AyaMapData, CompatEventHead>::try_from(head_map).map_err(|error| {
+                    anyhow::anyhow!("required {EVENT_COMPAT_HEAD_NAME} open: {error}")
+                })?;
+            let slots =
+                AyaArray::<AyaMapData, CompatEventSlot>::try_from(slots_map).map_err(|error| {
+                    anyhow::anyhow!("required {EVENT_COMPAT_SLOTS_NAME} open: {error}")
+                })?;
             EventSource::CompatArray(head, slots)
         } else {
             let event_map = bpf
@@ -443,18 +429,12 @@ impl RealEbpfBackend {
                 warn!("kernel argv capture unavailable; using thread comm")
             }
         }
-        // Required socket-lifetime identity capture. On Linux < 5.7 (e.g. Android 5.4),
-        // aya falls back from BPF_LINK_CREATE to BPF_PROG_ATTACH, which requires
-        // AllowMultiple to coexist with Android netd's cgroup hooks. Additionally,
-        // Linux 5.4 lacks bpf_get_current_comm/pid_tgid in CGROUP_SOCK/CGROUP_SOCK_ADDR,
-        // so compat-5x degrades process-name capture gracefully instead of aborting.
-        let mut cgroup_sock_links = Vec::new();
-        let mut cgroup_sock_addr_links = Vec::new();
-        let cgroup_attach_mode = if version < (5, 7, 0) {
-            aya::programs::CgroupAttachMode::AllowMultiple
-        } else {
-            aya::programs::CgroupAttachMode::Single
-        };
+        // Linux < 5.7 lacks cgroup `BPF_LINK_CREATE`. Use Aya's legacy
+        // `BPF_PROG_ATTACH` path there, while every newer kernel uses the raw
+        // link syscall so a two-segment release string cannot trigger Aya's
+        // version fallback.
+        let legacy_cgroup = version < (5, 7, 0);
+        let mut cgroup_links = Vec::with_capacity(5);
         let cgroup_path = detect_cgroup_path()
             .map_err(|error| anyhow::anyhow!("required socket identity capture: {error}"))?;
         let cgroup_file = std::fs::File::open(&cgroup_path)
@@ -462,23 +442,24 @@ impl RealEbpfBackend {
         if is_android_runtime() {
             upgrade_android_cgroup_legacy_hooks(&cgroup_file);
         }
-        let (create_name, cg_addr_names) = match pname_mode {
+        use aya_obj::generated::bpf_attach_type::*;
+        let (create_name, cg_addr_hooks) = match pname_mode {
             PnameCaptureMode::Argv0 => (
                 "tproxy_wan_cg_sock_create",
                 [
-                    "tproxy_wan_cg_connect4",
-                    "tproxy_wan_cg_connect6",
-                    "tproxy_wan_cg_sendmsg4",
-                    "tproxy_wan_cg_sendmsg6",
+                    ("tproxy_wan_cg_connect4", BPF_CGROUP_INET4_CONNECT),
+                    ("tproxy_wan_cg_connect6", BPF_CGROUP_INET6_CONNECT),
+                    ("tproxy_wan_cg_sendmsg4", BPF_CGROUP_UDP4_SENDMSG),
+                    ("tproxy_wan_cg_sendmsg6", BPF_CGROUP_UDP6_SENDMSG),
                 ],
             ),
             PnameCaptureMode::Comm => (
                 "tproxy_wan_cg_sock_create_comm",
                 [
-                    "tproxy_wan_cg_connect4_comm",
-                    "tproxy_wan_cg_connect6_comm",
-                    "tproxy_wan_cg_sendmsg4_comm",
-                    "tproxy_wan_cg_sendmsg6_comm",
+                    ("tproxy_wan_cg_connect4_comm", BPF_CGROUP_INET4_CONNECT),
+                    ("tproxy_wan_cg_connect6_comm", BPF_CGROUP_INET6_CONNECT),
+                    ("tproxy_wan_cg_sendmsg4_comm", BPF_CGROUP_UDP4_SENDMSG),
+                    ("tproxy_wan_cg_sendmsg6_comm", BPF_CGROUP_UDP6_SENDMSG),
                 ],
             ),
         };
@@ -488,108 +469,136 @@ impl RealEbpfBackend {
             .ok_or_else(|| {
                 anyhow::anyhow!("required socket identity program {} not found", create_name)
             })?;
-        match p.load() {
-            Ok(()) => match p.attach(&cgroup_file, cgroup_attach_mode) {
-                Ok(link_id) => {
-                    info!(
-                        program = create_name,
-                        cgroup = %cgroup_path,
-                        ?cgroup_attach_mode,
-                        "[K5X-DIAG] attached cgroup sock program"
-                    );
-                    cgroup_sock_links.push(p.take_link(link_id)?);
-                }
-                Err(error) if compat_5x => {
-                    warn!(
-                        program = create_name,
-                        error = %error,
-                        "[K5X-DIAG] compat-5x: optional cgroup sock_create attach failed; continuing without sock_create hook"
-                    );
-                }
+        if let Err(error) = p.load() {
+            if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &error {
+                super::kernel_diag::log_verifier_chunks(
+                    "CGROUP_SOCK",
+                    create_name,
+                    &verifier_log.to_string(),
+                );
+            }
+            if compat_5x {
+                warn!(
+                    program = create_name,
+                    error = %error,
+                    "compat-5x: cgroup sock_create unsupported; continuing"
+                );
+            } else {
+                return Err(anyhow::anyhow!(
+                    "required socket identity program {create_name} load: {error} (debug={error:?})"
+                ));
+            }
+        } else {
+            let attached: anyhow::Result<CgroupLink> = if legacy_cgroup {
+                let id = p
+                    .attach(&cgroup_file, aya::programs::CgroupAttachMode::AllowMultiple)
+                    .map_err(anyhow::Error::new)?;
+                Ok(CgroupLink {
+                    program: create_name,
+                    attach_type: BPF_CGROUP_INET_SOCK_CREATE,
+                    _handle: CgroupLinkHandle::Sock {
+                        _link: p.take_link(id).map_err(anyhow::Error::new)?,
+                    },
+                })
+            } else {
+                let prog_fd = p.fd().map_err(anyhow::Error::new)?;
+                Ok(CgroupLink {
+                    program: create_name,
+                    attach_type: BPF_CGROUP_INET_SOCK_CREATE,
+                    _handle: CgroupLinkHandle::Raw {
+                        _fd: attach_cgroup_link(
+                            prog_fd.as_fd(),
+                            cgroup_file.as_fd(),
+                            BPF_CGROUP_INET_SOCK_CREATE,
+                        )?,
+                    },
+                })
+            };
+            match attached {
+                Ok(link) => cgroup_links.push(link),
+                Err(error) if compat_5x => warn!(
+                    program = create_name,
+                    error = %error,
+                    "compat-5x: cgroup sock_create attach unavailable; continuing"
+                ),
                 Err(error) => {
                     return Err(anyhow::anyhow!(
-                        "required socket identity program {create_name} attach: {error} / debug={error:?}"
-                    ));
-                }
-            },
-            Err(error) => {
-                if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &error {
-                    super::kernel_diag::log_verifier_chunks(
-                        "CGROUP_SOCK",
-                        create_name,
-                        &verifier_log.to_string(),
-                    );
-                }
-                if compat_5x {
-                    warn!(
-                        program = create_name,
-                        error = %error,
-                        "[K5X-DIAG] compat-5x: cgroup sock_create unsupported on this kernel (expected on Linux 5.4); continuing"
-                    );
-                } else {
-                    return Err(anyhow::anyhow!(
-                        "required socket identity program {create_name} load: {error} (debug={error:?})"
+                        "required socket identity program {create_name} attach: {error}"
                     ));
                 }
             }
         }
-        for name in &cg_addr_names {
+        for (name, attach_type) in cg_addr_hooks {
             let p: &mut aya::programs::CgroupSockAddr = bpf
                 .program_mut(name)
                 .and_then(|p| p.try_into().ok())
                 .ok_or_else(|| {
                     anyhow::anyhow!("required socket identity program {} not found", name)
                 })?;
-            match p.load() {
-                Ok(()) => match p.attach(&cgroup_file, cgroup_attach_mode) {
-                    Ok(link_id) => {
-                        info!(
-                            program = name,
-                            cgroup = %cgroup_path,
-                            ?cgroup_attach_mode,
-                            "[K5X-DIAG] attached cgroup sock_addr program"
-                        );
-                        cgroup_sock_addr_links.push(p.take_link(link_id)?);
-                    }
-                    Err(error) if compat_5x => {
-                        warn!(
-                            program = name,
-                            error = %error,
-                            "[K5X-DIAG] compat-5x: cgroup sock_addr attach failed; continuing with degraded pname support"
-                        );
-                    }
-                    Err(error) => {
-                        return Err(anyhow::anyhow!(
-                            "required socket identity program {name} attach: {error} / debug={error:?}"
-                        ));
-                    }
-                },
+            if let Err(error) = p.load() {
+                if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &error {
+                    super::kernel_diag::log_verifier_chunks(
+                        "CGROUP_SOCK_ADDR",
+                        name,
+                        &verifier_log.to_string(),
+                    );
+                }
+                if compat_5x {
+                    warn!(
+                        program = name,
+                        error = %error,
+                        "compat-5x: cgroup sock_addr unsupported; continuing"
+                    );
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "required socket identity program {name} load: {error} (debug={error:?})"
+                    ));
+                }
+                continue;
+            }
+            let attached: anyhow::Result<CgroupLink> = if legacy_cgroup {
+                let id = p
+                    .attach(&cgroup_file, aya::programs::CgroupAttachMode::AllowMultiple)
+                    .map_err(anyhow::Error::new)?;
+                Ok(CgroupLink {
+                    program: name,
+                    attach_type,
+                    _handle: CgroupLinkHandle::SockAddr {
+                        _link: p.take_link(id).map_err(anyhow::Error::new)?,
+                    },
+                })
+            } else {
+                let prog_fd = p.fd().map_err(anyhow::Error::new)?;
+                Ok(CgroupLink {
+                    program: name,
+                    attach_type,
+                    _handle: CgroupLinkHandle::Raw {
+                        _fd: attach_cgroup_link(
+                            prog_fd.as_fd(),
+                            cgroup_file.as_fd(),
+                            attach_type,
+                        )?,
+                    },
+                })
+            };
+            match attached {
+                Ok(link) => cgroup_links.push(link),
+                Err(error) if compat_5x => warn!(
+                    program = name,
+                    error = %error,
+                    "compat-5x: cgroup sock_addr attach unavailable; continuing"
+                ),
                 Err(error) => {
-                    if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &error {
-                        super::kernel_diag::log_verifier_chunks(
-                            "CGROUP_SOCK_ADDR",
-                            name,
-                            &verifier_log.to_string(),
-                        );
-                    }
-                    if compat_5x {
-                        warn!(
-                            program = name,
-                            error = %error,
-                            "[K5X-DIAG] compat-5x: cgroup sock_addr unsupported on this kernel (expected on Linux 5.4); continuing with degraded pname support"
-                        );
-                    } else {
-                        return Err(anyhow::anyhow!(
-                            "required socket identity program {name} load: {error} (debug={error:?})"
-                        ));
-                    }
+                    return Err(anyhow::anyhow!(
+                        "required socket identity program {name} attach: {error}"
+                    ));
                 }
             }
         }
-        let tcp_proof_link = tcp_binding::attach(&mut bpf, &cgroup_file, cgroup_attach_mode)?;
+        let tcp_proof_link = tcp_binding::attach(&mut bpf, &cgroup_file, legacy_cgroup)?;
         info!(
             "Attached {} cgroup identity + 1 sock_ops programs to {}",
-            cgroup_sock_links.len() + cgroup_sock_addr_links.len(),
+            cgroup_links.len(),
             cgroup_path
         );
         // Initialize outbound connectivity map: all entries are alive by default.
@@ -607,7 +616,8 @@ impl RealEbpfBackend {
             .map_err(|e| anyhow::anyhow!("OUTBOUND_CONNECTIVITY_MAP init: {e}"))?;
         }
 
-        let bindings = bindings::InterfaceBindings::preload_with_mode(&mut bpf, programs, compat_5x)?;
+        let bindings =
+            bindings::InterfaceBindings::preload_with_mode(&mut bpf, programs, compat_5x)?;
 
         info!("eBPF loaded and attached (compat_5x={})", compat_5x);
 
@@ -653,9 +663,8 @@ impl RealEbpfBackend {
         )?;
         if compat_5x {
             let sk_id_fd = crate::ebpf::common::syscall::map_data(
-                maps.get("SOCKET_IDENTITY").ok_or_else(|| {
-                    anyhow::anyhow!("compat-5x map 'SOCKET_IDENTITY' not found")
-                })?,
+                maps.get("SOCKET_IDENTITY")
+                    .ok_or_else(|| anyhow::anyhow!("compat-5x map 'SOCKET_IDENTITY' not found"))?,
             )
             .fd()
             .as_fd()
@@ -663,7 +672,7 @@ impl RealEbpfBackend {
             honk_outbound::util::enable_tgid_socket_bypass(sk_id_fd);
             info!(
                 control_plane_pid = std::process::id(),
-                "[K5X-DIAG] compat-5x TGID-only bypass enabled (SO_MARK / sk_mark bypass disabled; SOCKET_IDENTITY tagged per socket)"
+                "compat-5x TGID-only bypass enabled (SO_MARK / sk_mark bypass disabled; SOCKET_IDENTITY tagged per socket)"
             );
         }
 
@@ -700,8 +709,7 @@ impl RealEbpfBackend {
             pin_root: pin_root.to_path_buf(),
             pinned_maps: std::mem::take(&mut pinned_maps.names),
             bindings,
-            cgroup_sock_links,
-            cgroup_sock_addr_links,
+            cgroup_links,
             pname_mode,
             dae0_ingress_link: None,
             dae0peer_ingress_link: None,
@@ -729,6 +737,7 @@ impl RealEbpfBackend {
             aux_deletes: Default::default(),
             compat_5x,
             tail_call_routing,
+            use_tcx,
         })
     }
 
@@ -737,6 +746,7 @@ impl RealEbpfBackend {
         prog: &str,
         iface: &str,
         dir: aya::programs::TcAttachType,
+        use_tcx: bool,
     ) -> anyhow::Result<aya::programs::tc::SchedClassifierLinkId> {
         let p: &mut aya::programs::SchedClassifier = bpf
             .program_mut(prog)
@@ -745,32 +755,36 @@ impl RealEbpfBackend {
         // The program may already be loaded (`load` preloads the TC variants).
         match p.load() {
             Ok(()) => {
-                info!(prog, iface, ?dir, "[K5X-DIAG] attach_tc_at: program loaded");
+                debug!(prog, iface, ?dir, "attach_tc_at: program loaded");
             }
             Err(aya::programs::ProgramError::AlreadyLoaded) => {
-                debug!(prog, iface, ?dir, "[K5X-DIAG] attach_tc_at: program already loaded");
+                debug!(
+                    prog,
+                    iface,
+                    ?dir,
+                    "attach_tc_at: program already loaded"
+                );
             }
             Err(e) => {
                 if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &e {
-                    super::kernel_diag::log_verifier_chunks("TC_ATTACH_LOAD", prog, &verifier_log.to_string());
+                    super::kernel_diag::log_verifier_chunks(
+                        "TC_ATTACH_LOAD",
+                        prog,
+                        &verifier_log.to_string(),
+                    );
                 }
                 return Err(anyhow::anyhow!("load '{}': {} (debug={:?})", prog, e, e));
             }
         }
         let name = std::ffi::CString::new(iface)
             .map_err(|e| anyhow::anyhow!("interface name '{}': {}", iface, e))?;
-        // [honk-android] On kernels older than Linux 6.6 (e.g. Android GKI 5.x/6.1),
-        // TCX is unavailable and aya's SchedClassifier::attach automatically falls
-        // back to Netlink cls_bpf, which requires a `clsact` qdisc on the device.
-        if kernel_version().is_none_or(|v| v < (6, 6, 0))
-            && let Ok(ifindex) = nix::net::if_::if_nametoindex(iface)
-        {
+        // Older Android kernels use the cls_bpf netlink backend. Ensure its
+        // clsact parent exists before selecting that backend explicitly.
+        if !use_tcx && let Ok(ifindex) = nix::net::if_::if_nametoindex(iface) {
             match crate::netlink::NlSock::new().and_then(|mut nl| nl.tc_ensure_clsact(ifindex)) {
-                Ok(()) => info!(
+                Ok(()) => debug!(
                     prog,
-                    iface,
-                    ifindex,
-                    "[K5X-DIAG] attach_tc_at: tc_ensure_clsact OK (kernel < 6.6)"
+                    iface, ifindex, "attach_tc_at: tc_ensure_clsact OK (kernel < 6.6)"
                 ),
                 Err(err) => warn!(
                     "tc_ensure_clsact('{}', ifindex={}) failed: {}",
@@ -778,15 +792,26 @@ impl RealEbpfBackend {
                 ),
             }
         }
+        let attach = if use_tcx {
+            aya::programs::tc::TcAttach::Tcx {
+                attach_type: dir,
+                order: aya::programs::LinkOrder::default(),
+            }
+        } else {
+            aya::programs::tc::TcAttach::Netlink {
+                parent: dir.into(),
+                options: aya::programs::tc::NlOptions::default(),
+            }
+        };
         let id = p
-            .attach(name.as_c_str(), dir)
+            .attach(name.as_c_str(), attach)
             .map_err(|e| anyhow::anyhow!("attach '{}': {} (raw={:?})", prog, e, e))?;
-        info!(
+        debug!(
             prog,
             iface,
             ?dir,
             ?id,
-            "[K5X-DIAG] attached TC program '{}' to {} ({:?})",
+            "attached TC program '{}' to {} ({:?})",
             prog,
             iface,
             dir
@@ -798,8 +823,15 @@ impl RealEbpfBackend {
         bpf: &mut Ebpf,
         prog: &str,
         iface: &str,
+        use_tcx: bool,
     ) -> anyhow::Result<aya::programs::tc::SchedClassifierLinkId> {
-        Self::attach_tc_at(bpf, prog, iface, aya::programs::TcAttachType::Ingress)
+        Self::attach_tc_at(
+            bpf,
+            prog,
+            iface,
+            aya::programs::TcAttachType::Ingress,
+            use_tcx,
+        )
     }
 }
 
@@ -848,8 +880,7 @@ fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
         {
             warn!(
                 attach_type,
-                errno,
-                "[K5X-DIAG] upgrade_android_cgroup_legacy_hooks: BPF_PROG_QUERY failed"
+                errno, "upgrade_android_cgroup_legacy_hooks: BPF_PROG_QUERY failed"
             );
             continue;
         }
@@ -860,7 +891,7 @@ fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
             count,
             flags = format_args!("{flags:#x}"),
             prog_ids = ?&prog_ids[..count],
-            "[K5X-DIAG] upgrade_android_cgroup_legacy_hooks: queried hook"
+            "upgrade_android_cgroup_legacy_hooks: queried hook"
         );
         if count == 0 || (flags & BPF_F_ALLOW_MULTI) != 0 {
             continue;
@@ -869,9 +900,9 @@ fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
         for &id in &prog_ids[..count] {
             let mut gattr: bpf_attr = unsafe { core::mem::zeroed() };
             gattr.__bindgen_anon_6.__bindgen_anon_1.prog_id = id;
-            if let Ok(fd) =
-                unsafe { crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_GET_FD_BY_ID as _, &mut gattr) }
-            {
+            if let Ok(fd) = unsafe {
+                crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_GET_FD_BY_ID as _, &mut gattr)
+            } {
                 fds.push((id, unsafe { OwnedFd::from_raw_fd(fd as i32) }));
             }
         }
@@ -883,16 +914,18 @@ fn upgrade_android_cgroup_legacy_hooks(cgroup_file: &std::fs::File) {
             dattr.__bindgen_anon_5.__bindgen_anon_1.target_fd = cgroup_fd;
             dattr.__bindgen_anon_5.attach_bpf_fd = prog_fd.as_raw_fd() as u32;
             dattr.__bindgen_anon_5.attach_type = attach_type;
-            let _ = unsafe { crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_DETACH as _, &mut dattr) };
+            let _ = unsafe {
+                crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_DETACH as _, &mut dattr)
+            };
 
             let mut aattr: bpf_attr = unsafe { core::mem::zeroed() };
             aattr.__bindgen_anon_5.__bindgen_anon_1.target_fd = cgroup_fd;
             aattr.__bindgen_anon_5.attach_bpf_fd = prog_fd.as_raw_fd() as u32;
             aattr.__bindgen_anon_5.attach_type = attach_type;
             aattr.__bindgen_anon_5.attach_flags = BPF_F_ALLOW_MULTI;
-            if let Err(errno) =
-                unsafe { crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_ATTACH as _, &mut aattr) }
-            {
+            if let Err(errno) = unsafe {
+                crate::ebpf::common::syscall::bpf_syscall(BPF_PROG_ATTACH as _, &mut aattr)
+            } {
                 warn!(
                     attach_type,
                     prog_id = *id,

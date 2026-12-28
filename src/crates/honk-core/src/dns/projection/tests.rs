@@ -1078,7 +1078,7 @@ fn partial_or_obsolete_writes_cannot_prime_a_cache_hint() {
             .get("a.test")
             .unwrap()
             .cache_revision,
-        Some(11)
+        11
     );
     let shard = 1;
     let next = bank

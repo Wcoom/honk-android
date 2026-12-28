@@ -20,6 +20,8 @@ pub(super) struct TickState {
     health: HealthLatches,
     last_cleanup: Instant,
     last_health_check: Instant,
+    sample_complete: bool,
+    last_sweep_empty: bool,
     admission_pressure: bool,
     conn_occupancy: u64,
     aux_occupancy: (u64, u64),
@@ -37,18 +39,40 @@ impl TickState {
             health: HealthLatches::default(),
             last_cleanup: now,
             last_health_check: now,
+            sample_complete: false,
+            last_sweep_empty: false,
             admission_pressure: false,
             conn_occupancy: 0,
             aux_occupancy: (0, 0),
         }
     }
 
+    fn has_aux_backlog(&self) -> bool {
+        self.aux_scan_results
+            .iter()
+            .any(|result| aux_scan_is_pressured(result.scanned, result.complete))
+    }
+
     pub(super) fn is_quiet(&self) -> bool {
-        !self.pressure.active
+        self.sample_complete
+            && !self.pressure.active
             && !self.admission_pressure
+            && !self.has_aux_backlog()
             && self.conn_occupancy < 512
             && self.aux_occupancy.0 < 256
             && self.aux_occupancy.1 < 256
+    }
+
+    fn sweep_interval(&self, utilization: f64) -> Duration {
+        Duration::from_secs(if utilization >= CONN_STATE_PRESSURE_WATERMARK {
+            JANITOR_TICK_INTERVAL_SECS
+        } else if utilization >= CONN_STATE_ELEVATED_WATERMARK {
+            CONN_STATE_ELEVATED_INTERVAL_SECS
+        } else if self.sample_complete && self.last_sweep_empty && utilization == 0.0 {
+            EMPTY_MAP_RECHECK_SECS
+        } else {
+            CONN_STATE_STEADY_INTERVAL_SECS
+        })
     }
 }
 
@@ -59,11 +83,14 @@ impl BpfJanitor {
         now: Instant,
         now_ns: Option<u64>,
     ) -> anyhow::Result<()> {
-        let (overflow_delta, overflow_read_ok, utilizations, occ_counters) = {
+        let (overflow_delta, utilizations, occ_counters) = {
             let sample = self.tc.sample_pressure().await?;
             let udp = sample.udp_overflow;
             let tcp = sample.tcp_overflow;
-            let overflow_read_ok = udp.is_some() && tcp.is_some();
+            state.sample_complete = udp.is_some()
+                && tcp.is_some()
+                && sample.conn.is_some()
+                && sample.auxiliary.is_some();
             let udp = udp.unwrap_or(state.pressure.last_udp_overflow);
             let tcp = tcp.unwrap_or(state.pressure.last_tcp_overflow);
             let delta =
@@ -79,7 +106,6 @@ impl BpfJanitor {
             }
             (
                 delta,
-                overflow_read_ok,
                 [
                     state.conn_occupancy as f64 / f64::from(MAX_CONN_STATE_NUM),
                     state.aux_occupancy.0 as f64 / AUX_MAP_CAPACITY as f64,
@@ -100,60 +126,46 @@ impl BpfJanitor {
         let utilization = conn_utilization
             .max(redirect_utilization)
             .max(handoff_utilization);
-        // A missed overflow sample cannot establish another quiet round.
-        if overflow_read_ok || overflow_delta || utilization >= CONN_STATE_PRESSURE_WATERMARK {
+        // Missing telemetry cannot establish another quiet round.
+        if state.sample_complete || overflow_delta || utilization >= CONN_STATE_PRESSURE_WATERMARK {
             update_pressure_state(&mut state.pressure, overflow_delta, utilizations);
         }
-        let backlog = state
-            .aux_scan_results
-            .iter()
-            .any(|result| aux_scan_is_pressured(result.scanned, result.complete));
-        let utilization = if state.pressure.active || backlog {
+        let utilization = if state.pressure.active || state.has_aux_backlog() {
             utilization.max(CONN_STATE_PRESSURE_WATERMARK)
         } else {
             utilization
         };
-        let interval = Duration::from_secs(if utilization >= CONN_STATE_PRESSURE_WATERMARK {
-            JANITOR_TICK_INTERVAL_SECS
-        } else if utilization >= CONN_STATE_ELEVATED_WATERMARK {
-            CONN_STATE_ELEVATED_INTERVAL_SECS
-        } else {
-            CONN_STATE_STEADY_INTERVAL_SECS
-        });
-        if state.last_cleanup + interval <= now
+        // Only an actual sweep moves the deadline. A missed sample or new traffic
+        // immediately restores the normal interval from that same sweep.
+        if state.last_cleanup + state.sweep_interval(utilization) <= now
             && let Some(now_ns) = now_ns
         {
-            if !cfg!(test)
-                && state.conn_occupancy == 0
-                && state.aux_occupancy == (0, 0)
-                && !state.pressure.active
-            {
-                state.last_cleanup = now;
-            } else {
-                let tuning = scan_tuning(utilization);
-                let (deleted, total) = self
-                    .cleanup_conn_state_at(now_ns, &mut state.gauge, occ_counters, tuning)
-                    .await
-                    .context("conn-state retirement")?;
-                if utilization >= CONN_STATE_ELEVATED_WATERMARK || deleted > 0 {
-                    debug!(
-                        deleted,
-                        total,
-                        conn_utilization_pct = conn_utilization * 100.0,
-                        redirect_utilization_pct = redirect_utilization * 100.0,
-                        handoff_utilization_pct = handoff_utilization * 100.0,
-                        "BPF janitor: conn-state sweep"
-                    );
-                }
-                for map in AuxMap::ALL {
-                    state.aux_scan_results[map as usize] = match map {
-                        AuxMap::RedirectTrack => self.cleanup_redirect_track_at(now_ns, tuning).await,
-                        AuxMap::RoutingHandoff => self.cleanup_routing_handoff_at(now_ns, tuning).await,
-                    }
-                    .with_context(|| format!("{} retirement", map.label()))?;
-                }
-                state.last_cleanup = now;
+            let tuning = scan_tuning(utilization);
+            let (deleted, total) = self
+                .cleanup_conn_state_at(now_ns, &mut state.gauge, occ_counters, tuning)
+                .await
+                .context("conn-state retirement")?;
+            if utilization >= CONN_STATE_ELEVATED_WATERMARK || deleted > 0 {
+                debug!(
+                    deleted,
+                    total,
+                    conn_utilization_pct = conn_utilization * 100.0,
+                    redirect_utilization_pct = redirect_utilization * 100.0,
+                    handoff_utilization_pct = handoff_utilization * 100.0,
+                    "BPF janitor: conn-state sweep"
+                );
             }
+            for map in AuxMap::ALL {
+                state.aux_scan_results[map as usize] = match map {
+                    AuxMap::RedirectTrack => self.cleanup_redirect_track_at(now_ns, tuning).await,
+                    AuxMap::RoutingHandoff => self.cleanup_routing_handoff_at(now_ns, tuning).await,
+                }
+                .with_context(|| format!("{} retirement", map.label()))?;
+            }
+            // Never extend a scan high-water or an incomplete traversal into idle.
+            state.last_sweep_empty = total == 0
+                && state.aux_scan_results.iter().all(|scan| scan.complete && scan.scanned == 0);
+            state.last_cleanup = now;
         }
         if state.last_health_check + Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS) <= now {
             self.check_map_health(utilizations, state.aux_scan_results, &mut state.health)

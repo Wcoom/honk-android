@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.0.21 (2026-12-28)
+
+### 同步上游、优化 eBPF 数据面并修复实机探测
+
+- 同步 [daeuniverse/honk `a0d602b3..3c38c326`](https://github.com/daeuniverse/honk/compare/a0d602b3...3c38c326) 的 11 个提交。新增 Shadowsocks 多跳 UDP 链，改进 datapath 配置错误诊断，热重载可应用地理数据下载 URL 与路由。DNS 复用 TCP 流失败时改用新连接重试，并修复 Aya 两段内核版本号回退。
+- 优化单队列 TUN RX 与 Direct 套接字在活跃轮次的轮询。由原生 `honk-io` 统一管理 XDP、TUN 和 bare TUN 的 I/O。通过 `Config` 限制 TUN GRO 的 `rcv_wnd`，默认 TCP 拥塞控制改为 BBR。同步 outbound 分配计数测试、CI syslog 测试和 reload benchmark 构建改进。
+- 同步 [Zakkaus/doona `d3caa943..a421682f`](https://github.com/Zakkaus/doona/compare/d3caa943...a421682f) 的 12 个提交，版本仍为 `0.1.0-rc.10`。节点列表记住地区筛选，批量测试遇到单节点繁忙时继续处理其余节点，单次探测支持并发测试多个节点。减少首页加载的节点页代码，修复语言切换竞态，对重复警告去重，并更新登录页、Qiangguo 调色板和站点链接。标准版与 Lite 版均保留 Android 核心在线更新入口，标准版卡片新增 `status?.applying` 忙碌判断。
+- 完成 Rust crates 与 `webui/` 的逐切片审查，精简冗余分支、重复校验、多余克隆和无用路径，并优化 `honk-io`、TUN、`honk-netstack` 与 `honk-outbound` 热路径。现代与 `compat-5x` 共用同一分片键写入函数，并消除进程名规范化的二次栈拷贝。两种路径的 TC 路由函数均无 `memset`、`memcpy` 或 `memmove` 调用，全链最大栈深 416 B（上限 512 B）。
+- 修复 OnePlus 13 上 `SOCK_OPS::bpf_get_netns_cookie` 的启动探测，直接依据加载结果判断支持情况，消除启动探测产生的 BPF 校验失败日志。部署脚本仅初始化缺失目录并设置本次推送文件的属主，保留已有状态库与地理数据目录权限。
+- **构建与实机验证**
+  - **补丁** 基于 `3c38c326` 的 `patches/honk-android.patch` 涉及 148 个文件，共 35,878 行。正反向 `git apply --check` 与 CI 反向校验通过。
+  - **Rust** `honk-io`、`honk-netstack`、`honk-ebpf-common`、`honk-config`、`honk-dns`、`honk-outbound` 和 `honk-core`（含 `native-api`）验证通过。`clash_api_test` 42/42、`native_api_test` 63/63 及 `ebpf,native-api,dns-syslog` 特性组合检查通过。
+  - **WebUI** ESLint 无错误、无警告，`pnpm typecheck` 和 `notices.test.mjs`（16/16）通过。268 个测试文件共 4,686 项单测通过，标准版与 Lite 版构建通过。
+  - **交叉编译** `honk-android-arm64` 为静态链接、已剥离符号的 `aarch64-unknown-linux-musl` 成品，约 49 MiB。宿主机路径脱敏检查中，用户名命中 0 次。
+  - **OnePlus 13 / Android（Linux `7.3.11-bushi.love`，aarch64）** 约 620 ms 完成启动与 68 条编译路由加载，使用 `modern-freplace` 与 TCX 挂载（`compat_5x=false`）。蜂窝从 `rmnet_data2` 切换到 `rmnet_data4` 后自动重绑。Clash API `/version`、Doona `/ui/` 与 `/ui/lite/` 正常，国内直连与海外代理 HTTPS 均通过。新增 221 行运行日志中 `ERROR = 0`、`WARN = 0`。
+
 ## v1.0.20 (2026-12-24)
 
 ### 同步上游主线并修复 Android 热点回复 headroom 死锁（Closes #10）

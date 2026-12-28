@@ -12,11 +12,15 @@ pub use network::{
     open_outbound_socket, socket_protection_refused, socket_protection_terminal,
 };
 #[cfg(feature = "socket-protect")]
-pub use network::{ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy};
+pub use network::{
+    ProtectLease, ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy,
+};
 pub(crate) use network::{ProtectionError, ipv6_disabled_error};
 
 use std::io;
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -76,51 +80,28 @@ pub fn bypass_mark() -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-static SOCKET_IDENTITY_TGID_FD: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(-1);
-#[cfg(target_os = "linux")]
-static SOCKET_IDENTITY_TGID_OWNER: std::sync::Mutex<Option<std::os::fd::OwnedFd>> =
-    std::sync::Mutex::new(None);
-#[cfg(target_os = "linux")]
-static TGID_BYPASS_ONLY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SOCKET_IDENTITY: parking_lot::RwLock<Option<OwnedFd>> = parking_lot::RwLock::new(None);
 
 /// Enable TGID-only control-plane bypass for `compat-5x` (Linux 5.4 / 5.10+):
 /// every outbound / listener socket is tagged directly in the kernel
 /// `SOCKET_IDENTITY` (`BPF_MAP_TYPE_SK_STORAGE`) map with this process's TGID,
 /// and `SO_MARK` bypass is skipped.
 #[cfg(target_os = "linux")]
-pub fn enable_tgid_socket_bypass(socket_identity_map_fd: std::os::fd::OwnedFd) {
-    use std::os::fd::AsRawFd as _;
-    use std::sync::atomic::Ordering;
-
-    let raw = socket_identity_map_fd.as_raw_fd();
-    let mut guard = SOCKET_IDENTITY_TGID_OWNER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    SOCKET_IDENTITY_TGID_FD.store(raw, Ordering::Release);
-    TGID_BYPASS_ONLY.store(true, Ordering::Release);
-    *guard = Some(socket_identity_map_fd);
+pub fn enable_tgid_socket_bypass(socket_identity_map_fd: OwnedFd) {
+    *SOCKET_IDENTITY.write() = Some(socket_identity_map_fd);
 }
 
 /// Disable TGID-only socket bypass and release the retained `SOCKET_IDENTITY` map FD.
 #[cfg(target_os = "linux")]
 pub fn disable_tgid_socket_bypass() {
-    use std::sync::atomic::Ordering;
-
-    let mut guard = SOCKET_IDENTITY_TGID_OWNER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    TGID_BYPASS_ONLY.store(false, Ordering::Release);
-    SOCKET_IDENTITY_TGID_FD.store(-1, Ordering::Release);
-    *guard = None;
+    *SOCKET_IDENTITY.write() = None;
 }
 
 /// Whether TGID-only control-plane bypass is active (`SO_MARK / sk_mark` bypass disabled).
 #[cfg(target_os = "linux")]
 #[inline]
 pub fn is_tgid_bypass_only() -> bool {
-    TGID_BYPASS_ONLY.load(std::sync::atomic::Ordering::Acquire)
+    SOCKET_IDENTITY.read().is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -128,8 +109,10 @@ fn self_comm_bytes() -> [u8; honk_ebpf_common::TASK_COMM_LEN] {
     static COMM: OnceLock<[u8; honk_ebpf_common::TASK_COMM_LEN]> = OnceLock::new();
     *COMM.get_or_init(|| {
         let mut buf = [0u8; honk_ebpf_common::TASK_COMM_LEN];
-        let raw = std::fs::read("/proc/self/comm").unwrap_or_else(|_| b"honk-core".to_vec());
+        let raw = std::fs::read("/proc/self/comm");
         let trimmed = raw
+            .as_deref()
+            .unwrap_or(b"honk-core")
             .iter()
             .copied()
             .take_while(|&b| b != 0 && b != b'\n' && b != b'\r')
@@ -145,7 +128,12 @@ fn self_comm_bytes() -> [u8; honk_ebpf_common::TASK_COMM_LEN] {
 /// process's TGID (`std::process::id()`) so TC eBPF hooks bypass it in O(1)
 /// without relying on `SO_MARK / sk_mark` or Linux 5.7+ cgroup helpers.
 #[cfg(target_os = "linux")]
-pub fn tag_socket_tgid(sock_fd: std::os::fd::RawFd) -> io::Result<()> {
+pub fn tag_socket_tgid(sock_fd: RawFd) -> io::Result<()> {
+    tag_socket_if_enabled(sock_fd).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn tag_socket_if_enabled(sock_fd: RawFd) -> io::Result<bool> {
     #[repr(C)]
     struct BpfMapUpdateAttr {
         map_fd: u32,
@@ -156,22 +144,23 @@ pub fn tag_socket_tgid(sock_fd: std::os::fd::RawFd) -> io::Result<()> {
     }
     const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
 
-    let map_fd = SOCKET_IDENTITY_TGID_FD.load(std::sync::atomic::Ordering::Acquire);
-    if map_fd < 0 {
-        return Ok(());
-    }
-    let key: i32 = sock_fd;
+    // Hold the map open through SYS_bpf even during replacement or teardown.
+    let map = SOCKET_IDENTITY.read();
+    let Some(map_fd) = map.as_ref() else {
+        return Ok(false);
+    };
     let value = honk_ebpf_common::SocketIdentity {
         pid: std::process::id(),
         pname: self_comm_bytes(),
     };
     let attr = BpfMapUpdateAttr {
-        map_fd: map_fd as u32,
+        map_fd: map_fd.as_raw_fd() as u32,
         _pad: 0,
-        key: (&key as *const i32) as u64,
+        key: (&sock_fd as *const RawFd) as u64,
         value: (&value as *const honk_ebpf_common::SocketIdentity) as u64,
         flags: 0,
     };
+    // SAFETY: the C-layout attribute and both pointed-to values live through this call.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -183,7 +172,7 @@ pub fn tag_socket_tgid(sock_fd: std::os::fd::RawFd) -> io::Result<()> {
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -194,13 +183,8 @@ pub fn tag_socket_tgid(sock_fd: std::os::fd::RawFd) -> io::Result<()> {
 /// bypass mark (explicit rule direct marks with `CLASSIFIED_MARK` still pass through).
 #[cfg(target_os = "linux")]
 pub fn set_mark_best_effort(socket: &socket2::Socket, mark: u32) -> io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-
-    if is_tgid_bypass_only() {
-        tag_socket_tgid(socket.as_raw_fd())?;
-        if mark == bypass_mark() {
-            return Ok(());
-        }
+    if tag_socket_if_enabled(socket.as_raw_fd())? && mark == bypass_mark() {
+        return Ok(());
     }
     if BYPASS_MARK.get().is_some_and(|&(_, required)| required) {
         return set_mark_verified(socket, mark);
@@ -213,7 +197,6 @@ pub fn set_mark_best_effort(socket: &socket2::Socket, mark: u32) -> io::Result<(
 #[cfg(target_os = "linux")]
 pub fn set_mark_result_best_effort(result: io::Result<()>) -> io::Result<()> {
     match result {
-        Ok(()) => Ok(()),
         Err(e)
             if e.kind() == io::ErrorKind::PermissionDenied
                 && !BYPASS_MARK.get().is_some_and(|&(_, required)| required) =>
@@ -224,7 +207,7 @@ pub fn set_mark_result_best_effort(result: io::Result<()>) -> io::Result<()> {
             });
             Ok(())
         }
-        Err(e) => Err(e),
+        result => result,
     }
 }
 
@@ -290,7 +273,7 @@ fn apply_tcp_keepalive(socket: &socket2::Socket) -> io::Result<()> {
 /// traffic and does not re-route it.
 async fn new_tcp_socket(
     addr: &SocketAddr,
-    _mark: Option<u32>,
+    mark: Option<u32>,
 ) -> io::Result<(socket2::Socket, SocketAdmission)> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
@@ -298,20 +281,13 @@ async fn new_tcp_socket(
         socket2::Domain::IPV6
     };
     let (socket, admission) =
-        open_outbound_socket(Some(addr.ip()), domain, socket2::Type::STREAM, None).await?;
+        network::open_socket(Some(addr.ip()), domain, socket2::Type::STREAM, None, mark).await?;
     socket.set_nonblocking(true)?;
     socket.set_tcp_nodelay(true)?;
-    socket.set_keepalive(true)?;
-    #[cfg(target_os = "linux")]
-    {
-        if !admission.uses_protector()
-            && let Some(mark) = _mark
-        {
-            set_mark_best_effort(&socket, mark)?;
-        }
-    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     apply_tcp_keepalive(&socket)?;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    socket.set_keepalive(true)?;
     Ok((socket, admission))
 }
 
@@ -442,7 +418,8 @@ async fn connect_marked_addr_inner(
     let connect_error = |error| tcp_connect_error(peer, addr, error);
     #[cfg(target_os = "linux")]
     let prepared = receive_window::prepare(&socket, addr.ip());
-    let stream = match socket.connect(&addr.into()) {
+    // Pin just the nonblocking syscall, never the readiness wait.
+    let stream = match admission.epoch.with_current(|| socket.connect(&addr.into()))? {
         Ok(()) => {
             let std_stream: std::net::TcpStream = socket.into();
             TcpStream::from_std(std_stream)
@@ -602,7 +579,7 @@ pub(crate) async fn marked_udp_socket_with_mark(
 async fn bind_marked_udp_socket(
     bind_addr: SocketAddr,
     peer: Option<std::net::IpAddr>,
-    _mark: u32,
+    mark: u32,
     dual_stack: bool,
 ) -> io::Result<(std::net::UdpSocket, SocketAdmission)> {
     let domain = if bind_addr.is_ipv4() {
@@ -611,12 +588,8 @@ async fn bind_marked_udp_socket(
         socket2::Domain::IPV6
     };
     let (socket, admission) =
-        open_outbound_socket(peer, domain, socket2::Type::DGRAM, None).await?;
+        network::open_socket(peer, domain, socket2::Type::DGRAM, None, Some(mark)).await?;
     socket.set_nonblocking(true)?;
-    #[cfg(target_os = "linux")]
-    if !admission.uses_protector() {
-        set_mark_best_effort(&socket, _mark)?;
-    }
     // QUIC throughput is buffer-bound: the default 208 KiB rmem caps a
     // ~1ms-RTT path at ~2 Gbps (quic-go sets ~7 MiB and lands dae at ~3
     // Gbps). Request 8 MiB; the kernel clamps to 2×rmem_max, and honk-core
@@ -626,10 +599,16 @@ async fn bind_marked_udp_socket(
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         const QUIC_SOCK_BUF: usize = 8 << 20;
-        let _ = socket.set_recv_buffer_size(QUIC_SOCK_BUF);
-        let _ = socket.set_send_buffer_size(QUIC_SOCK_BUF);
+        if let Err(error) = socket.set_recv_buffer_size(QUIC_SOCK_BUF) {
+            tracing::debug!(%error, "Could not enlarge UDP receive buffer");
+        }
+        if let Err(error) = socket.set_send_buffer_size(QUIC_SOCK_BUF) {
+            tracing::debug!(%error, "Could not enlarge UDP send buffer");
+        }
     }
-    bind_udp_socket(&socket, bind_addr, dual_stack)?;
+    admission
+        .epoch
+        .with_current(|| bind_udp_socket(&socket, bind_addr, dual_stack))??;
     Ok((socket.into(), admission))
 }
 

@@ -6,7 +6,7 @@
 #[cfg(any(test, feature = "native-api"))]
 mod observers;
 
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
@@ -58,16 +58,17 @@ impl CloseSignal {
         })
     }
 
-    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[cfg(packet_datapath)]
     pub(crate) fn is_closing(&self) -> bool {
         *self.0.borrow() != ClosePhase::Active
     }
 
     pub(crate) async fn cancelled(&self) {
         let mut receiver = self.0.subscribe();
-        let _ = receiver
+        receiver
             .wait_for(|phase| *phase != ClosePhase::Active)
-            .await;
+            .await
+            .expect("close signal owns the sender");
     }
 
     pub(crate) fn finish(&self, success: bool) {
@@ -86,12 +87,14 @@ impl CloseSignal {
 
     pub(crate) async fn completed(&self) -> CloseOutcome {
         let mut receiver = self.0.subscribe();
-        match receiver
+        let phase = receiver
             .wait_for(|phase| matches!(phase, ClosePhase::Closed | ClosePhase::Failed))
             .await
-        {
-            Ok(phase) if *phase == ClosePhase::Closed => CloseOutcome::Closed,
-            _ => CloseOutcome::Failed,
+            .expect("close signal owns the sender");
+        if *phase == ClosePhase::Closed {
+            CloseOutcome::Closed
+        } else {
+            CloseOutcome::Failed
         }
     }
 }
@@ -146,8 +149,13 @@ impl CloseAction {
 
 /// Native API connection attribution frozen at admission time, independent of
 /// on-demand flow recording (`RecorderMode::Auto`) and `FlowStore` retention.
-#[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "native-api"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "native-api"),
+    expect(
+        dead_code,
+        reason = "shared routing constructs these fields for native readers"
+    )
+)]
 pub(crate) struct NativeAttribution {
     pub(crate) chain: Vec<String>,
     pub(crate) chain_source: &'static str,
@@ -161,7 +169,13 @@ pub(crate) struct ConnectionOwner {
     pub(crate) signal: Arc<CloseSignal>,
     pub(crate) action: CloseAction,
     pub(crate) groups: Vec<String>,
-    #[cfg_attr(not(feature = "native-api"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "native-api"),
+        expect(
+            dead_code,
+            reason = "TCP and UDP share the owner layout across API features"
+        )
+    )]
     pub(crate) attribution: Option<Box<NativeAttribution>>,
 }
 
@@ -219,13 +233,12 @@ pub(crate) fn captured_groups(
     config: &honk_config::Config,
     native_ids: Option<&std::collections::HashMap<String, String>>,
 ) -> Vec<String> {
-    chain
+    let groups = match chain {
+        [groups @ .., last] if last == leaf => groups,
+        _ => chain,
+    };
+    groups
         .iter()
-        .take(
-            chain
-                .len()
-                .saturating_sub(usize::from(chain.last().is_some_and(|name| name == leaf))),
-        )
         .filter_map(|name| {
             if let Some(ids) = native_ids {
                 ids.get(name).cloned()
@@ -353,8 +366,8 @@ impl RuleTrafficTable {
         for (total, live) in [(up, &entry.upload), (down, &entry.download)] {
             let bytes = live.load(Ordering::Relaxed);
             if bytes != 0 {
-                let _ = total.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_add(bytes))
+                total.update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.saturating_add(bytes)
                 });
             }
         }
@@ -399,7 +412,7 @@ impl ConnectionTracker {
     fn set_consumer(&self, bit: u8, enabled: bool) {
         if enabled {
             self.consumers.fetch_or(bit, Ordering::AcqRel);
-        } else if self.consumers.fetch_and(!bit, Ordering::AcqRel) & !bit == 0 {
+        } else if self.consumers.fetch_and(!bit, Ordering::AcqRel) == bit {
             let table = self.rule_accounting.write();
             self.entries.retain(|_, tracked| {
                 table.flush(&tracked.entry);
@@ -437,7 +450,8 @@ impl ConnectionTracker {
     }
 
     pub(crate) fn native_enabled(&self) -> bool {
-        self.consumers.load(Ordering::Acquire) & NATIVE_CONSUMER != 0
+        cfg!(any(test, feature = "native-api"))
+            && self.consumers.load(Ordering::Acquire) & NATIVE_CONSUMER != 0
     }
 
     /// Register a new connection and return its unique ID (UUID v4).
@@ -455,9 +469,14 @@ impl ConnectionTracker {
 
     fn insert(&self, entry: ConnectionEntry, owner: Option<Arc<ConnectionOwner>>) -> uuid::Uuid {
         let id = entry.id;
-        let _previous = self.entries.insert(id, TrackedConnection { entry, owner });
-        if let Some(previous) = _previous {
-            self.rule_accounting.read().flush(&previous.entry);
+        let tracked = TrackedConnection { entry, owner };
+        if let Entry::Vacant(slot) = self.entries.entry(id) {
+            slot.insert(tracked);
+            return id;
+        }
+        let table = self.rule_accounting.read();
+        if let Some(previous) = self.entries.insert(id, tracked) {
+            table.flush(&previous.entry);
         }
         id
     }
@@ -529,26 +548,17 @@ impl ConnectionTracker {
     }
 
     pub(crate) fn start_close(&self, selected: SelectedConnection) -> CloseRequest {
-        let claimed = {
-            let Some(tracked) = self.entries.get(&selected.id) else {
-                return CloseRequest::Immediate(CloseOutcome::Gone);
-            };
-            match (&tracked.owner, &selected.owner) {
-                (None, None) => return CloseRequest::Immediate(CloseOutcome::NotClosable),
-                (Some(current), Some(selected)) if Arc::ptr_eq(current, selected) => {
-                    if !current.signal.claim() {
-                        return CloseRequest::Pending(Arc::clone(&current.signal));
-                    }
-                    true
-                }
-                _ => false,
-            }
-        };
-        if !claimed {
+        let Some(tracked) = self.entries.get(&selected.id) else {
             return CloseRequest::Immediate(CloseOutcome::Gone);
-        }
-        let owner = selected.owner.expect("claimed transport owner");
-        if !owner.action.close() {
+        };
+        let owner = match (&tracked.owner, selected.owner) {
+            (None, None) => return CloseRequest::Immediate(CloseOutcome::NotClosable),
+            (Some(current), Some(owner)) if Arc::ptr_eq(current, &owner) => owner,
+            _ => return CloseRequest::Immediate(CloseOutcome::Gone),
+        };
+        let claimed = owner.signal.claim();
+        drop(tracked);
+        if claimed && !owner.action.close() {
             owner.signal.finish(false);
         }
         CloseRequest::Pending(Arc::clone(&owner.signal))
@@ -599,15 +609,18 @@ impl ConnectionTracker {
 
     /// Remove a connection from the tracker.
     pub fn remove(&self, id: &uuid::Uuid) {
-        {
-            let active = || self.has_rule_accounting.load(Ordering::Acquire);
-            if !active() && (self.entries.remove_if(id, |_, _| !active()).is_some() || !active()) {
+        if !self.has_rule_accounting.load(Ordering::Acquire) {
+            let Entry::Occupied(slot) = self.entries.entry(*id) else {
+                return;
+            };
+            if !self.has_rule_accounting.load(Ordering::Acquire) {
+                slot.remove();
                 return;
             }
-            let table = self.rule_accounting.read();
-            if let Some((_, removed)) = self.entries.remove(id) {
-                table.flush(&removed.entry);
-            }
+        }
+        let table = self.rule_accounting.read();
+        if let Some((_, removed)) = self.entries.remove(id) {
+            table.flush(&removed.entry);
         }
     }
 

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Extension, Request, State};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, patch, post, put};
 use axum::{Json, Router};
@@ -295,12 +295,12 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             resource(
                 get(
                     |State(state): App, Extension(id): Id, uri: Uri| async move {
-                        respond(core_update::get(&state, &uri, &id).await, id)
+                        core_update::get(&state, &uri, &id).await
                     },
                 )
                 .post(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        respond(core_update::apply(&state, request, &id).await, id)
+                        core_update::apply(&state, request, &id).await
                     },
                 ),
                 &["GET", "POST"],
@@ -392,13 +392,8 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             resource(
                 get(
                     |State(state): App, Extension(id): Id, uri: Uri| async move {
-                        let result = match node_share_link_id(uri.path(), &id) {
-                            Ok(node_id) => {
-                                catalog::node_share_link(&state, node_id, &uri, &id).await
-                            }
-                            Err(error) => Err(error),
-                        };
-                        respond(result, id)
+                        let node_id = parent_id(uri.path());
+                        respond(catalog::node_share_link(&state, node_id, &uri, &id).await, id)
                     },
                 ),
                 &["GET"],
@@ -470,8 +465,7 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             resource(
                 post(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        let provider_id =
-                            path_id(request.uri().path().trim_end_matches("/refresh")).to_owned();
+                        let provider_id = parent_id(request.uri().path()).to_owned();
                         respond(
                             providers::refresh(&state, &provider_id, request, &id).await,
                             id,
@@ -555,13 +549,13 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             resource(
                 get(
                     |State(state): App, Extension(id): Id, uri: Uri| async move {
-                        let group_id = config_group_id(uri.path());
+                        let group_id = parent_id(uri.path());
                         respond(catalog::group_config(&state, group_id, &uri, &id).await, id)
                     },
                 )
                 .patch(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        let group_id = config_group_id(request.uri().path()).to_owned();
+                        let group_id = parent_id(request.uri().path()).to_owned();
                         respond(groups::patch(&state, &group_id, request, &id).await, id)
                     },
                 ),
@@ -573,17 +567,15 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             resource(
                 put(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        let group_id =
-                            path_id(request.uri().path().trim_end_matches("/selection")).to_owned();
+                        let group_id = parent_id(request.uri().path()).to_owned();
                         respond(groups::select(&state, &group_id, request, &id).await, id)
                     },
                 )
                 .delete(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        let group_id =
-                            path_id(request.uri().path().trim_end_matches("/selection")).to_owned();
+                        let group_id = parent_id(request.uri().path());
                         respond(
-                            groups::clear_override(&state, &group_id, request.uri(), &id).await,
+                            groups::clear_override(&state, group_id, request.uri(), &id).await,
                             id,
                         )
                     },
@@ -850,15 +842,9 @@ fn resource(
                 &id,
             )
             .into_response();
-            // `get()` also serves HEAD, so a GET resource must advertise it.
-            let mut allow = methods.join(", ");
-            if methods.contains(&"GET") {
-                allow.push_str(", HEAD");
-            }
-            response.headers_mut().insert(
-                header::ALLOW,
-                HeaderValue::from_str(&allow).expect("static method names"),
-            );
+            response
+                .headers_mut()
+                .insert(header::ALLOW, security::allowed_methods(methods));
             response
         })
 }
@@ -886,27 +872,9 @@ fn path_id(path: &str) -> &str {
     path.rsplit('/').next().expect("matched resource path")
 }
 
-/// The group segment of `/groups/{groupId}/config`, even for a group whose id is `config`.
-fn config_group_id(path: &str) -> &str {
-    path_id(
-        path.strip_suffix("/config")
-            .expect("matched group config path"),
-    )
-}
-
-/// The node segment of `/api/v1/x-honk/nodes/{node_id}/share-link`.
-fn node_share_link_id<'a>(path: &'a str, id: &RequestId) -> Result<&'a str, ApiError> {
-    path.strip_suffix("/share-link")
-        .and_then(|rest| rest.rsplit('/').next())
-        .filter(|segment| !segment.is_empty())
-        .ok_or_else(|| {
-            error(
-                StatusCode::NOT_FOUND,
-                ErrorCode::ResourceNotFound,
-                "Resource not found",
-                id,
-            )
-        })
+/// Drop exactly one action segment, even when the raw ID equals the action.
+fn parent_id(path: &str) -> &str {
+    path.rsplit('/').nth(1).expect("matched child resource path")
 }
 
 async fn unsupported(Extension(id): Id) -> Response {

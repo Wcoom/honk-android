@@ -213,7 +213,7 @@ pub fn copy_reversed_tuples(key: &TuplesKey, dst: &mut TuplesKey) {
 /// reduces unnecessary UDP state churn.
 #[inline(always)]
 pub fn is_short_lived_udp_traffic(key: &TuplesKey) -> bool {
-    // Ports are stored in host byte order (see transport::get_tuples).
+    // Ports are stored in host byte order (see transport::fill_tuples).
     key.l4proto == crate::transport::IPPROTO_UDP && (key.dst_port == 53 || key.src_port == 53)
 }
 
@@ -227,32 +227,6 @@ pub fn is_new_tcp_connection(tcph: &TcpHdr) -> bool {
 #[inline(always)]
 pub fn tuple_unavailable(key: &TuplesKey) -> bool {
     available_tuple_lifecycle(key, None).is_err()
-}
-
-/// [honk-android] WAN-egress non-TCP availability check: preserves fail-closed
-/// refusal for retiring, Preparing, Aborted, and expired proxy tuples, while
-/// letting expired native-direct offload entries fall through to UDP routing so
-/// long-lived `direct(must)` QUIC/UDP sockets are not blackholed for up to 60s
-/// while waiting for janitor cleanup.
-#[inline(always)]
-pub fn wan_egress_non_tcp_unavailable(key: &TuplesKey) -> bool {
-    if tuple_retiring(key) {
-        return true;
-    }
-    let Some(state) = crate::flow::conn_lifecycle(key) else {
-        return false;
-    };
-    let now = unsafe { bpf_ktime_get_ns() };
-    let expired = state.state == UdpDecisionState::Aborted as u8
-        || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS;
-    if expired {
-        send_flow_expired(key, state.incarnation);
-        if state.is_native_direct && state.state == UdpDecisionState::None as u8 {
-            return false;
-        }
-        return true;
-    }
-    key.l4proto == crate::transport::IPPROTO_UDP && state.state == UdpDecisionState::Preparing as u8
 }
 
 #[inline(always)]
@@ -277,10 +251,9 @@ pub(crate) fn available_tuple_lifecycle(
     };
     if expired {
         send_flow_expired(key, state.incarnation);
+        return Err(());
     }
-    if expired
-        || (key.l4proto == crate::transport::IPPROTO_UDP
-            && state.state == UdpDecisionState::Preparing as u8)
+    if key.l4proto == crate::transport::IPPROTO_UDP && state.state == UdpDecisionState::Preparing as u8
     {
         Err(())
     } else {
@@ -305,10 +278,14 @@ pub(crate) fn conntrack_output_flow_value(
     output: *mut ConnState,
 ) -> *const honk_ebpf_common::conn::FlowMapValue<ConnState> {
     unsafe {
-        let slot = (output as *mut u8).sub(8) as *mut crate::maps::ConnSnapshotSlot;
+        type Slot = crate::maps::ConnSnapshotSlot;
+        type Value = honk_ebpf_common::conn::FlowMapValue<ConnState>;
+        const OFFSET: usize = core::mem::offset_of!(Slot, value);
+        const _: () = assert!(OFFSET == core::mem::offset_of!(Value, value));
+        let slot = output.cast::<u8>().sub(OFFSET).cast::<Slot>();
         (*slot).lock_val = 0;
         (*slot).padding = 0;
-        slot as *const honk_ebpf_common::conn::FlowMapValue<ConnState>
+        slot.cast::<Value>()
     }
 }
 

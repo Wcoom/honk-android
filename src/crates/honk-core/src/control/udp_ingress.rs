@@ -328,21 +328,22 @@ impl UdpLoopState {
             return;
         };
         let original_dst = destination.address;
-        let input = IngressDatagram::new(src_addr, original_dst, data);
         let mut work = if self.requires_dns_route_mark && original_dst.port() == 53 {
-            let route = if let Some(mark) = recv_meta.packet_mark {
-                UdpDnsRoute::from_mark(mark)
-            } else if !sockets::so_recvmark_available() {
-                // Linux < 5.18 lacks SO_RCVMARK (ENOPROTOOPT); `daens` xt_TPROXY
-                // already filtered by TPROXY_MARK, so resolve active generation /
-                // handoff outbound directly from TC authority.
-                self.compat_dns_route(src_addr, original_dst).await
-            } else {
-                None
-            };
-            let Some(route) = route else {
-                debug!(%src_addr, %original_dst, "Dropping UDP/53 without a valid route mark");
-                return;
+            let route = match recv_meta.packet_mark {
+                Some(mark) => {
+                    let Some(route) = UdpDnsRoute::from_mark(mark) else {
+                        debug!(%src_addr, %original_dst, "Dropping UDP/53 with invalid route mark");
+                        return;
+                    };
+                    Some(route)
+                }
+                // xt_TPROXY already filtered TPROXY_MARK. Only ENOPROTOOPT on
+                // Linux < 5.18 permits deriving the route from TC instead.
+                None if !sockets::so_recvmark_available() => None,
+                None => {
+                    debug!(%src_addr, %original_dst, "Dropping UDP/53 without a route mark");
+                    return;
+                }
             };
             self.admit_routed_dns_at(
                 DatagramPayload::Borrowed(data),
@@ -354,7 +355,13 @@ impl UdpLoopState {
             )
             .await
         } else {
-            let validated_dns = destination.validated_dns.or_else(|| input.validate_dns());
+            let input = IngressDatagram::new(src_addr, original_dst, data);
+            let validated_dns = if recv_meta.original_dst_cmsg.is_some() {
+                input.validate_dns()
+            } else {
+                // The destination fallback already parsed this payload, including misses.
+                destination.validated_dns
+            };
             self.admit_datagram_at(input, validated_dns, enqueued_at)
                 .await
         };
@@ -368,25 +375,21 @@ impl UdpLoopState {
         self.spawn_work(src_addr, original_dst, work);
     }
 
-    async fn compat_dns_route(
-        &self,
-        src_addr: SocketAddr,
-        original_dst: SocketAddr,
+    fn compat_dns_route(
+        backend: &tc_kernel::UdpAdmission<'_>,
+        key: &honk_ebpf_common::TuplesKey,
     ) -> Option<UdpDnsRoute> {
-        let backend = self.handle.udp_admission().await.ok()?;
         let generation = backend.generation();
-        let key = crate::control::connection::build_tuples_key(
-            original_dst.ip(),
-            original_dst.port(),
-            src_addr.ip(),
-            src_addr.port(),
-            17,
-        );
-        if let Ok(Some(handoff)) = backend.handoff(&key)
-            && handoff.routing_generation == generation
-            && let Some(route) = UdpDnsRoute::new(handoff.result.outbound, generation)
-        {
-            return Some(route);
+        match backend.handoff(key) {
+            Ok(Some(handoff)) if handoff.routing_generation == generation => {
+                if let Some(route) = UdpDnsRoute::new(handoff.result.outbound, generation) {
+                    return Some(route);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                debug!(%error, "UDP/53 handoff lookup failed, using control-plane routing");
+            }
         }
         UdpDnsRoute::new(OutboundIndex::ControlPlaneRouting as u8, generation)
     }
@@ -396,11 +399,11 @@ impl UdpLoopState {
         data: DatagramPayload<'_>,
         src_addr: SocketAddr,
         original_dst: SocketAddr,
-        route: UdpDnsRoute,
+        route: impl Into<Option<UdpDnsRoute>>,
         enqueued_at: u32,
         packet_priority: Option<u32>,
     ) -> UdpSlowPathWork {
-        if original_dst.port() != 53 {
+        if original_dst.port() != 53 || udp_ingress_excluded(src_addr, original_dst) {
             return UdpSlowPathWork::Done;
         }
         let expected_epoch = self.udp_pool.initialization_epoch();
@@ -410,6 +413,21 @@ impl UdpLoopState {
                 debug!(%src_addr, %original_dst, %error, "Dropping routed UDP/53 without TC authority");
                 return UdpSlowPathWork::Done;
             }
+        };
+        // Pin the initializer epoch before waiting for TC. Compatibility lookup
+        // and admission must observe the same routing publication.
+        let key = || {
+            crate::control::connection::build_tuples_key(
+                original_dst.ip(),
+                original_dst.port(),
+                src_addr.ip(),
+                src_addr.port(),
+                libc::IPPROTO_UDP as u8,
+            )
+        };
+        let Some(route) = route.into().or_else(|| Self::compat_dns_route(&backend, &key())) else {
+            debug!(%src_addr, %original_dst, "Dropping UDP/53 without an active TC generation");
+            return UdpSlowPathWork::Done;
         };
         if backend.generation() != u64::from(route.generation()) {
             debug!(%src_addr, %original_dst, packet_generation = route.generation(),
@@ -437,13 +455,6 @@ impl UdpLoopState {
             };
             Some(RawDnsRoute::Group(group.name.as_str()))
         };
-        if self.drain.should_reject() || !self.udp_pool.initialization_epoch_is(expected_epoch) {
-            self.stats.record_udp_slow_permit_closed();
-            return UdpSlowPathWork::Done;
-        }
-        if udp_ingress_excluded(src_addr, original_dst) {
-            return UdpSlowPathWork::Done;
-        }
         let captured_route = self
             .handle
             .native
@@ -453,13 +464,7 @@ impl UdpLoopState {
             })
             .map(|_| match packet_priority {
                 Some(trace_id) => backend.capture_route(
-                    &crate::control::connection::build_tuples_key(
-                        original_dst.ip(),
-                        original_dst.port(),
-                        src_addr.ip(),
-                        src_addr.port(),
-                        17,
-                    ),
+                    &key(),
                     crate::observe::flows::kernel::KernelRouteReference {
                         trace_id,
                         decision_token: 0,
@@ -473,33 +478,26 @@ impl UdpLoopState {
             });
         let packet_route =
             move || captured_route.map_or(PacketRouteSlot::ABSENT, PacketRouteSlot::from_capture);
-        drop(backend);
         let validated_dns = raw_dns_route
             .is_none()
             .then(|| validate_exact_dns_query(data.as_slice()))
             .flatten();
-        // Keep the group owner guarded through synchronous reservation. Marked
-        // UDP/53 is stateless, so there is no further conn-state read to await.
+        // Keep TC and the published owner pinned through synchronous reservation.
+        if self.drain.should_reject() || !self.udp_pool.initialization_epoch_is(expected_epoch) {
+            self.stats.record_udp_slow_permit_closed();
+            return UdpSlowPathWork::Done;
+        }
         if let Some(validated) = validated_dns {
-            let work =
-                begin_udp_dns_query(&self.dns_controller, &self.stats, data, validated, src_addr);
-            let work = work.with_packet_route(packet_route);
-            return work;
+            return begin_udp_dns_query(&self.dns_controller, &self.stats, data, validated, src_addr)
+                .with_packet_route(packet_route);
         }
         let work = match data {
             data @ (DatagramPayload::Borrowed(_) | DatagramPayload::Funded(_)) => {
-                if self.drain.should_reject()
-                    || !self.udp_pool.initialization_epoch_is(expected_epoch)
-                {
-                    self.stats.record_udp_slow_permit_closed();
-                    return UdpSlowPathWork::Done;
-                }
                 let input = IngressDatagram::new(src_addr, original_dst, data.as_slice());
-                if udp_fast_path_at(
+                if enqueue_ready_udp(
                     &self.udp_pool,
                     &self.stats,
                     input,
-                    None,
                     raw_dns_route,
                     enqueued_at,
                 ) {
@@ -561,7 +559,6 @@ impl UdpLoopState {
             &self.stats,
             input,
             validated_dns,
-            None,
             enqueued_at,
         ) {
             return UdpSlowPathWork::Done;
@@ -926,7 +923,6 @@ pub(super) fn udp_fast_path(
         stats,
         IngressDatagram::new(client_addr, original_dst, data),
         validated_dns,
-        None,
         udp_endpoint::queue_now(),
     )
 }
@@ -945,12 +941,26 @@ fn udp_ingress_excluded(client_addr: SocketAddr, original_dst: SocketAddr) -> bo
 
 /// Ready hits only enqueue under existing byte/packet permits; transport I/O
 /// stays with the endpoint driver and valid DNS keeps its separate query budget.
-#[allow(clippy::too_many_arguments)]
 fn udp_fast_path_at(
     udp_pool: &UdpEndpointPool,
     stats: &StatsManager,
     input: IngressDatagram<'_>,
     validated_dns: Option<ValidatedDnsQuery>,
+    enqueued_at: u32,
+) -> bool {
+    if udp_ingress_excluded(input.source, input.destination) {
+        return true;
+    }
+    if input.destination.port() == 53 && validated_dns.is_some() {
+        return false;
+    }
+    enqueue_ready_udp(udp_pool, stats, input, None, enqueued_at)
+}
+
+fn enqueue_ready_udp(
+    udp_pool: &UdpEndpointPool,
+    stats: &StatsManager,
+    input: IngressDatagram<'_>,
     raw_dns_route: Option<RawDnsRoute<&str>>,
     enqueued_at: u32,
 ) -> bool {
@@ -960,12 +970,6 @@ fn udp_fast_path_at(
         payload: data,
         ..
     } = input;
-    if udp_ingress_excluded(client_addr, original_dst) {
-        return true;
-    }
-    if original_dst.port() == 53 && validated_dns.is_some() {
-        return false;
-    }
     let Some(result) = udp_pool.fast_path_enqueue_at(
         honk_datapath::ScopeId::HOST,
         client_addr,

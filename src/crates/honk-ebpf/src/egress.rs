@@ -5,7 +5,6 @@
 //! - `tproxy_wan_egress_l2` / `tproxy_wan_egress_l3` — routing + redirect to control plane
 
 #![allow(clippy::too_many_arguments)]
-#![allow(unused_unsafe)]
 
 use crate::ctx::{raw_skb, tc_context};
 use aya_ebpf::programs::TcContext;
@@ -14,7 +13,6 @@ use aya_ebpf_bindings::{
     helpers::{bpf_ktime_get_ns, bpf_redirect},
 };
 use core::ffi::c_long;
-use core::mem;
 #[cfg(feature = "compat-5x")]
 use honk_ebpf_common::{
     COMPAT_STAGE_WAN_EGRESS_TCP, COMPAT_STAGE_WAN_EGRESS_TCP_POST, COMPAT_STAGE_WAN_EGRESS_UDP,
@@ -24,7 +22,7 @@ use honk_ebpf_common::{
     CLASSIFIED_MARK, IpVersionType, L4ProtoType, ROUTING_META_FLAG_OFFLOAD,
     ROUTING_META_FLAG_WAN_USERSPACE, SKB_MARK_RESERVED_MASK, TASK_COMM_LEN, TPROXY_MARK,
     UdpDnsRoute,
-    conn::{BpfStatsKey, UdpDecisionState},
+    conn::{BpfStatsKey, ConnState, UdpDecisionState},
     redirect_need::{RoutingHandoffEntry, Tuples, TuplesKey},
 };
 use network_types::eth::EthHdr;
@@ -33,7 +31,7 @@ use crate::{
     contrack::{
         copy_reversed_tuples, is_new_tcp_connection, is_short_lived_udp_traffic,
         tcp::mark_tcp_seen,
-        udp::{lookup_udp_seen, mark_udp_seen},
+        udp::{lookup_udp_available, mark_udp_seen, native_udp_fallback},
     },
     maps::{
         OUTBOUND_CONNECTIVITY_MAP, PARAM, PKT_SCRATCH_KEY, ROUTING_HANDOFF_MAP,
@@ -155,7 +153,7 @@ pub fn redirect_to_control_plane_egress() -> Verdict {
 #[inline(never)]
 pub fn do_tproxy_lan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
     let scratch_key: u32 = 0;
-    let pkt = match unsafe { PKT_SCRATCH_KEY.get_ptr_mut(scratch_key) } {
+    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(scratch_key) {
         Some(ptr) => unsafe { &mut *ptr },
         None => return Err(TC_ACT_SHOT),
     };
@@ -168,18 +166,24 @@ pub fn do_tproxy_lan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
         return Err(TC_ACT_UNSPEC);
     }
 
-    // Broadcast/multicast (DHCPOFFER, mDNS, NetBIOS) is never conn-tracked.
-    if crate::transport::dst_is_special(pkt, link_h_len) {
+    // A queued DNS carrier must not escape on a tagged bridge port either.
+    if pkt.l4proto == IPPROTO_UDP
+        && pkt.tuples.five.dst_port == 53
+        && UdpDnsRoute::from_nfqueue_mark(skb_mark(ctx)).is_some()
+    {
+        return Err(TC_ACT_SHOT);
+    }
+    if is_vlan_tagged(ctx, link_h_len) || crate::transport::dst_is_special(pkt, link_h_len) {
         return Err(TC_ACT_UNSPEC);
     }
 
     match pkt.l4proto {
         IPPROTO_TCP => {
-            let mut reversed_key: TuplesKey = unsafe { mem::zeroed() };
-            copy_reversed_tuples(&pkt.tuples.five, &mut reversed_key);
-            let tcp_publisher = crate::contrack::tcp::TcpPublisher::new(&reversed_key);
+            let reversed_key = &mut pkt.route_witness.tuple;
+            copy_reversed_tuples(&pkt.tuples.five, reversed_key);
+            let tcp_publisher = crate::contrack::tcp::TcpPublisher::new(reversed_key);
             let seen = mark_tcp_seen(
-                &reversed_key,
+                reversed_key,
                 &pkt.tcph,
                 None, // outbound
                 None, // mark
@@ -191,29 +195,22 @@ pub fn do_tproxy_lan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
                 0,
                 &tcp_publisher,
             );
-            if seen.is_none() && crate::contrack::tuple_unavailable(&reversed_key) {
+            if seen.is_none() && crate::contrack::tuple_unavailable(reversed_key) {
                 return Err(TC_ACT_SHOT);
             }
         }
         IPPROTO_UDP => {
-            // Pure L2 bridging can skip inet prerouting: queued DNS must never escape natively.
-            if pkt.tuples.five.dst_port == 53
-                && UdpDnsRoute::from_nfqueue_mark(unsafe { (*raw_skb(ctx)).mark }).is_some()
-            {
-                return Err(TC_ACT_SHOT);
-            }
-            // Skip DNS traffic to reduce state churn.
-            if u16::from_be_bytes(pkt.udph.src) == 53 || u16::from_be_bytes(pkt.udph.dst) == 53 {
+            if is_short_lived_udp_traffic(&pkt.tuples.five) {
                 return Err(TC_ACT_UNSPEC);
             }
-            let mut reversed_key: TuplesKey = unsafe { mem::zeroed() };
-            copy_reversed_tuples(&pkt.tuples.five, &mut reversed_key);
+            let reversed_key = &mut pkt.route_witness.tuple;
+            copy_reversed_tuples(&pkt.tuples.five, reversed_key);
             // A reply leaving dae0 answers a flow honk already owns. Creating a
             // WAN-direction entry for a peer the client never contacted would
             // make the client's first packet to that peer bypass the proxy.
             let dae0_ifindex = PARAM.load().dae0_ifindex;
             let learn = dae0_ifindex == 0 || skb_ingress_ifindex(ctx) != dae0_ifindex;
-            if !crate::contrack::udp::reverse_udp_available(&reversed_key, learn) {
+            if !crate::contrack::udp::reverse_udp_available(reversed_key, learn) {
                 return Err(TC_ACT_SHOT);
             }
         }
@@ -290,16 +287,10 @@ fn fill_handoff_fresh(
     }
 }
 
+/// An unmarked direct DNS decision still requires userspace unless terminal.
 #[inline(always)]
-fn zero_mac() -> [u8; 6] {
-    let mut mac = core::mem::MaybeUninit::<[u8; 6]>::uninit();
-    let ptr = mac.as_mut_ptr() as *mut u16;
-    unsafe {
-        core::ptr::write_volatile(ptr, 0);
-        core::ptr::write_volatile(ptr.add(1), 0);
-        core::ptr::write_volatile(ptr.add(2), 0);
-        mac.assume_init()
-    }
+fn wan_native_direct(outbound: u8, mark: u32, must: bool, dns: bool) -> bool {
+    outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must)
 }
 
 /// WAN egress TCP handler: route new connections and cache the decision;
@@ -327,35 +318,21 @@ fn do_tproxy_wan_egress_tcp(
     let mut handoff_pname: Option<&[u8; TASK_COMM_LEN]> = None;
     let mut handoff_pid: u32 = 0;
 
-    let mut mac = zero_mac();
+    let mac = &ethh.src_addr;
 
     if fresh_publication {
-        let proto = ctx.skb.protocol() as u16;
-        let ip_version = if proto == ETH_P_IP.to_be() {
+        let ip_version = if pkt.ethh.ether_type == ETH_P_IP.to_be() {
             IpVersionType::V4 as u8
         } else {
             IpVersionType::V6 as u8
         };
 
-        let pid_pname_opt = socket_identity::lookup(ctx);
-        if let Some(pid_pname) = pid_pname_opt {
-            let param = PARAM.load();
-            if pid_pname.pid == param.control_plane_pid {
-                return Err(TC_ACT_UNSPEC);
-            }
-
+        if let Some(pid_pname) = socket_identity::lookup(ctx) {
             handoff_pname = Some(&pid_pname.pname);
             handoff_pid = pid_pname.pid;
         }
 
-        let route_mac = if link_h_len == ETH_HLEN {
-            mac.copy_from_slice(&ethh.src_addr);
-            Some(&mac)
-        } else {
-            None
-        };
-
-        let pname = pid_pname_opt.map(|pid_pname| &pid_pname.pname);
+        let route_mac = (link_h_len == ETH_HLEN).then_some(mac);
         crate::route::build_input(
             &mut pkt.routing_input,
             tuples,
@@ -367,7 +344,7 @@ fn do_tproxy_wan_egress_tcp(
         let flags = crate::maps::datapath_flags();
         let (mut decision, generation) = match crate::route::route(
             &mut pkt.routing_input,
-            pname,
+            handoff_pname,
             flags,
             &mut pkt.route_witness.output,
         ) {
@@ -390,12 +367,11 @@ fn do_tproxy_wan_egress_tcp(
                 (Some(&outbound), Some(&mark), Some(&must_val))
             };
 
-        let pname_bytes: Option<&[u8; TASK_COMM_LEN]> = handoff_pname;
         let ambiguous = pkt.route_witness.output.flags & honk_ebpf_common::ROUTE_TRACE_ENABLED != 0
             && (crate::maps::CONN_STATE_MAP.get_ptr(&tuples.five).is_some()
                 || ROUTING_HANDOFF_MAP.get_ptr(&tuples.five).is_some());
         trace_id = if outbound == OUTBOUND_BLOCK
-            || (outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must))
+            || wan_native_direct(outbound, mark, must, dns)
         {
             0
         } else {
@@ -408,9 +384,9 @@ fn do_tproxy_wan_egress_tcp(
             outbound_ptr,
             mark_ptr,
             must_ptr,
-            Some(&mac),
+            Some(mac),
             dscp,
-            pname_bytes,
+            handoff_pname,
             handoff_pid,
             trace_id,
             syn,
@@ -420,7 +396,7 @@ fn do_tproxy_wan_egress_tcp(
             if crate::maps::tuple_retiring(&tuples.five) {
                 return Err(TC_ACT_SHOT);
             }
-            if outbound == OUTBOUND_DIRECT && mark == 0 {
+            if wan_native_direct(outbound, mark, must, dns) {
                 return Err(TC_ACT_UNSPEC);
             }
             return Err(TC_ACT_SHOT);
@@ -449,9 +425,6 @@ fn do_tproxy_wan_egress_tcp(
                 outbound = (meta_raw & 0xFF) as u8;
                 mark = ((meta_raw >> 8) & 0xFFFFFFFF) as u32;
                 must = ((meta_raw >> 40) & 1) != 0;
-                handoff_pname = Some(&conn.pname);
-                handoff_pid = conn.pid;
-                mac.copy_from_slice(&conn.mac);
                 pkt.incarnation = conn.incarnation;
             } else {
                 // No cached routing — direct connection, pass through.
@@ -466,103 +439,20 @@ fn do_tproxy_wan_egress_tcp(
         }
     }
 
-    // Egress runs after route lookup: a nonzero direct mark needs a fresh
-    // userspace dial, including terminal DNS rules.
-    if outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must) {
-        // [honk-android] Preserve existing skb->mark (e.g. Qualcomm's
-        // qcom_qos_filter_POSTROUTING QoS mark on rmnet_data+) and return
-        // TC_ACT_UNSPEC so downstream TCX/clsact classifiers still run.
-        return Err(TC_ACT_UNSPEC);
-    } else if outbound == OUTBOUND_BLOCK {
-        return Err(TC_ACT_SHOT);
-    }
-
-    if fresh_publication && !wan_outbound_is_alive(ctx, outbound, IPPROTO_TCP, tuples.five.dst_port)
-    {
-        return Err(TC_ACT_SHOT);
-    }
-
-    let aux = if fresh_publication {
-        AuxPrep::Publish
-    } else if wire_pure_syn {
-        AuxPrep::Existing
-    } else {
-        AuxPrep::Refresh
-    };
-    let prepare_result = prep_redirect_to_control_plane(
+    wan_egress_tcp_finish_redirect(
         ctx,
         link_h_len,
-        tuples,
-        ethh,
-        1,
-        aux,
+        pkt,
+        fresh_publication,
         outbound,
-        0,
-        pkt.incarnation,
-    );
-    if prepare_result != 0 {
-        return Err(TC_ACT_SHOT);
-    }
-
-    // Set cb marks for dae0peer_ingress.
-    unsafe {
-        (*raw_skb(ctx)).cb[0] = TPROXY_MARK;
-        (*raw_skb(ctx)).cb[1] = 0;
-        (*raw_skb(ctx)).cb[2] = 0;
-        (*raw_skb(ctx)).cb[3] = if wire_pure_syn {
-            pkt.incarnation as u32
-        } else {
-            0
-        };
-        (*raw_skb(ctx)).cb[4] = if wire_pure_syn {
-            (pkt.incarnation >> 32) as u32
-        } else {
-            0
-        };
-    }
-
-    // Only fresh publication captures the immutable handoff snapshot.
-    if fresh_publication {
-        let Some(scratch) = UDP_DECISION_SCRATCH_MAP.get_ptr_mut(0) else {
-            increment_bpf_stat(BpfStatsKey::RoutingHandoffInsertFailure);
-            return Err(TC_ACT_SHOT);
-        };
-        // WAN inlining shares its bounded stack with the conntrack subprograms.
-        // [honk-android] zero + 逐字段直写 map 指针。
-        //
-        // 不能用 write_bytes：LLVM 会生成逐字节 memset 循环，6.6 的 verifier
-        // 把循环计数器当精确标量、每圈派生新状态，直接撞 1M 指令上限。
-        // 也不能用结构体整体赋值：那会在栈上造 72 字节临时量再拷贝，
-        // 而 BPF 全调用链栈上限只有 512 字节（加上 tcp/udp 子程序就超）。
-        // 逐字段 write_volatile 进 map 指针：无循环、无栈临时量。
-        let handoff: &mut RoutingHandoffEntry = unsafe { &mut (*scratch).handoff };
-        fill_handoff_fresh(
-            handoff,
-            unsafe { bpf_ktime_get_ns() },
-            routing_generation,
-            trace_id,
-            pkt.incarnation,
-            mark,
-            must as u8,
-            &mac,
-            outbound,
-            handoff_pid,
-            tuples.dscp,
-            0,
-            handoff_pname,
-        );
-        crate::auxiliary::publish_handoff(&tuples.five, unsafe { &mut *scratch }, true)
-            .map_err(|_| TC_ACT_SHOT)?;
-        if !crate::contrack::tcp::commit_tcp_intercept(
-            &tuples.five,
-            u32::from_be_bytes(tcph.seq),
-            pkt.incarnation,
-        ) {
-            return Err(TC_ACT_SHOT);
-        }
-    }
-
-    redirect_to_control_plane_egress()
+        mark,
+        must,
+        mac,
+        handoff_pname,
+        handoff_pid,
+        routing_generation,
+        trace_id,
+    )
 }
 
 /// Fast-path decision after routing (shared by the cached and full-routing
@@ -576,7 +466,7 @@ fn fast_path_decision(
     outbound: u8,
     mark: u32,
     must: bool,
-    mac: [u8; 6],
+    mac: &[u8; 6],
     handoff_pname: Option<&[u8; TASK_COMM_LEN]>,
     handoff_pid: u32,
     decision_token: u32,
@@ -586,7 +476,7 @@ fn fast_path_decision(
     incarnation: u64,
 ) -> Verdict {
     let dns = tuples.five.dst_port == 53;
-    if outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must) {
+    if wan_native_direct(outbound, mark, must, dns) {
         // [honk-android] Preserve existing skb->mark (e.g. Qualcomm's QoS mark
         // on rmnet_data+) and return TC_ACT_UNSPEC so downstream hooks run.
         return Err(TC_ACT_UNSPEC);
@@ -665,7 +555,7 @@ fn fast_path_decision(
                 incarnation,
                 mark,
                 must as u8,
-                &mac,
+                mac,
                 outbound,
                 handoff_pid,
                 tuples.dscp,
@@ -685,6 +575,80 @@ fn fast_path_decision(
     redirect_to_control_plane_egress()
 }
 
+#[inline(always)]
+fn wan_udp_cached(key: &TuplesKey) -> Result<Option<&'static mut ConnState>, c_long> {
+    if is_short_lived_udp_traffic(key) {
+        return Ok(None);
+    }
+    match lookup_udp_available(key) {
+        Ok(Some(state)) => {
+            // Queued LAN decisions are not final WAN routing authority.
+            if state.state != UdpDecisionState::None as u8
+                && state.state != UdpDecisionState::Proxy as u8
+            {
+                return Err(TC_ACT_SHOT);
+            }
+            if state.is_wan_ingress_direction != 0 {
+                return Err(TC_ACT_UNSPEC);
+            }
+            if unsafe { state.meta.raw } & honk_ebpf_common::ROUTING_META_FLAG_PUBLISHED == 0 {
+                return Ok(None);
+            }
+            Ok(Some(state))
+        }
+        Ok(None) => Ok(None),
+        // Re-evaluate direct policy while janitor retires the expired slot.
+        Err(()) if native_udp_fallback(key, false) => Ok(None),
+        Err(()) => Err(TC_ACT_SHOT),
+    }
+}
+
+/// Both the native classifier and the compat continuation publish exactly
+/// one decision after routing. DNS has per-packet authority and no incarnation.
+#[inline(always)]
+fn publish_wan_udp(
+    tuples: &Tuples,
+    outbound: u8,
+    mark: u32,
+    must: bool,
+    mac: &[u8; 6],
+    pname: Option<&[u8; TASK_COMM_LEN]>,
+    pid: u32,
+    trace_id: u32,
+) -> Result<u64, c_long> {
+    let key = &tuples.five;
+    if is_short_lived_udp_traffic(key) {
+        return Ok(0);
+    }
+    let native = outbound == OUTBOUND_DIRECT && mark == 0;
+    let flags = if native {
+        ROUTING_META_FLAG_OFFLOAD
+    } else if outbound != OUTBOUND_BLOCK {
+        ROUTING_META_FLAG_WAN_USERSPACE
+    } else {
+        0
+    };
+    if let Some(state) = mark_udp_seen(
+        key,
+        0,
+        Some(&outbound),
+        Some(&mark),
+        Some(&(must as u8)),
+        Some(mac),
+        tuples.dscp,
+        pname,
+        pid,
+        trace_id,
+        flags,
+    ) {
+        Ok(state.incarnation)
+    } else if native && native_udp_fallback(key, true) {
+        Err(TC_ACT_UNSPEC)
+    } else {
+        Err(TC_ACT_SHOT)
+    }
+}
+
 /// WAN egress UDP handler.
 #[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
@@ -696,76 +660,38 @@ fn do_tproxy_wan_egress_udp(
     let tuples = &pkt.tuples;
     let ethh = &pkt.ethh;
     let dns = tuples.five.dst_port == 53;
-    let mut outbound: u8 = 0;
-    let mut mark: u32 = 0;
-    let mut must: bool = false;
-    let mut mac: [u8; 6] = zero_mac();
+    let (outbound, mark, must, mac, decision_token, trace_id, routing_generation, direct_mark_index);
     let mut handoff_pname: Option<&[u8; TASK_COMM_LEN]> = None;
-    let mut handoff_pid: u32 = 0;
-    let mut decision_token: u32 = 0;
-    let mut routing_generation: u64 = 0;
-    let mut trace_id: u32 = 0;
-    let mut direct_mark_index: u32 = u32::MAX;
-    let mut cached_hit = false;
+    let mut handoff_pid = 0;
 
-    let proto = ctx.skb.protocol() as u16;
-    let ip_version = if proto == ETH_P_IP.to_be() {
-        IpVersionType::V4 as u8
-    } else {
-        IpVersionType::V6 as u8
-    };
-
-    let pid_pname_opt = socket_identity::lookup(ctx);
-    if let Some(pid_pname) = pid_pname_opt {
-        let param = PARAM.load();
-        if pid_pname.pid == param.control_plane_pid {
-            return Err(TC_ACT_UNSPEC);
-        }
-    }
-
-    // A live non-DNS entry already carries a complete routing decision.
-    // Lookup-only admission avoids allocating an empty entry before a miss is
-    // routed and refreshes the cached entry's timestamp at most once per second.
-    if !is_short_lived_udp_traffic(&tuples.five)
-        && let Some(conn_state) = lookup_udp_seen(&tuples.five)
-    {
-        if conn_state.state == UdpDecisionState::Preparing as u8
-            || conn_state.state == UdpDecisionState::Aborted as u8
-        {
-            return Err(TC_ACT_SHOT);
-        }
-        if conn_state.is_wan_ingress_direction != 0 {
-            return Err(TC_ACT_UNSPEC);
-        }
-
+    if let Some(conn_state) = wan_udp_cached(&tuples.five)? {
         let meta_raw = unsafe { conn_state.meta.raw };
-        if (meta_raw >> 56) & 1 != 0 {
-            outbound = (meta_raw & 0xFF) as u8;
-            mark = ((meta_raw >> 8) & 0xFFFFFFFF) as u32;
-            must = ((meta_raw >> 40) & 1) != 0;
-            mac.copy_from_slice(&conn_state.mac);
-            handoff_pname = Some(&conn_state.pname);
-            handoff_pid = conn_state.pid;
-            decision_token = conn_state.decision_token;
-            trace_id = conn_state.trace_id;
-            pkt.incarnation = conn_state.incarnation;
-            cached_hit = true;
-        }
-    }
-
-    if !cached_hit {
-        if let Some(pid_pname) = pid_pname_opt {
+        outbound = (meta_raw & 0xFF) as u8;
+        mark = ((meta_raw >> 8) & 0xFFFFFFFF) as u32;
+        must = ((meta_raw >> 40) & 1) != 0;
+        mac = &conn_state.mac;
+        handoff_pname = Some(&conn_state.pname);
+        handoff_pid = conn_state.pid;
+        decision_token = conn_state.decision_token;
+        trace_id = conn_state.trace_id;
+        pkt.incarnation = conn_state.incarnation;
+        routing_generation = 0;
+        direct_mark_index = u32::MAX;
+    } else {
+        // parse_packet zeroes both MACs on bare-IP links.
+        mac = &ethh.src_addr;
+        decision_token = 0;
+        let ip_version = if ethh.ether_type == ETH_P_IP.to_be() {
+            IpVersionType::V4 as u8
+        } else {
+            IpVersionType::V6 as u8
+        };
+        if let Some(pid_pname) = socket_identity::lookup(ctx) {
             handoff_pname = Some(&pid_pname.pname);
             handoff_pid = pid_pname.pid;
         }
 
-        let route_mac = if link_h_len == ETH_HLEN {
-            mac.copy_from_slice(&ethh.src_addr);
-            Some(&mac)
-        } else {
-            None
-        };
-        let pname = pid_pname_opt.map(|pid_pname| &pid_pname.pname);
+        let route_mac = (link_h_len == ETH_HLEN).then_some(mac);
         crate::route::build_input(
             &mut pkt.routing_input,
             tuples,
@@ -777,7 +703,7 @@ fn do_tproxy_wan_egress_udp(
         let flags = crate::maps::datapath_flags();
         let (mut decision, generation) = match crate::route::route(
             &mut pkt.routing_input,
-            pname,
+            handoff_pname,
             flags,
             &mut pkt.route_witness.output,
         ) {
@@ -792,57 +718,16 @@ fn do_tproxy_wan_egress_udp(
         must = decision.must != 0;
         direct_mark_index = decision.direct_mark_index;
         trace_id = if outbound == OUTBOUND_BLOCK
-            || (outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must))
+            || wan_native_direct(outbound, mark, must, dns)
         {
             0
         } else {
             crate::route::capture(&mut pkt.route_witness, &tuples.five, decision_token, false)
         };
 
-        if !is_short_lived_udp_traffic(&tuples.five) {
-            let must_u8 = must as u8;
-            let pname = pid_pname_opt.map(|pid_pname| &pid_pname.pname);
-            let pid = pid_pname_opt.map_or(0, |pid_pname| pid_pname.pid);
-            let routing_meta_flags = if outbound == OUTBOUND_DIRECT && mark == 0 {
-                ROUTING_META_FLAG_OFFLOAD
-            } else if outbound != OUTBOUND_BLOCK {
-                ROUTING_META_FLAG_WAN_USERSPACE
-            } else {
-                0
-            };
-            let state = mark_udp_seen(
-                &tuples.five,
-                0u8,
-                Some(&outbound),
-                Some(&mark),
-                Some(&must_u8),
-                Some(&mac),
-                tuples.dscp,
-                pname,
-                pid,
-                trace_id,
-                routing_meta_flags,
-            );
-            if state.is_none() {
-                if crate::maps::tuple_retiring(&tuples.five) {
-                    return Err(TC_ACT_SHOT);
-                }
-                if outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must) {
-                    // [honk-android] Allow native-direct UDP traffic through
-                    // while an expired offload slot awaits janitor retirement
-                    // (offload entries have zero userspace proxy/handoff state).
-                    if crate::contrack::udp::is_expired_native_direct_udp(&tuples.five) {
-                        return Err(TC_ACT_UNSPEC);
-                    }
-                    if crate::maps::CONN_STATE_MAP.get_ptr(&tuples.five).is_none() {
-                        return Err(TC_ACT_UNSPEC);
-                    }
-                    return Err(TC_ACT_SHOT);
-                }
-                return Err(TC_ACT_SHOT);
-            }
-            pkt.incarnation = state.unwrap().incarnation;
-        }
+        pkt.incarnation = publish_wan_udp(
+            tuples, outbound, mark, must, mac, handoff_pname, handoff_pid, trace_id,
+        )?;
     }
 
     fast_path_decision(
@@ -873,7 +758,7 @@ fn do_tproxy_wan_egress_udp(
 #[inline(always)]
 fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
     let scratch_key: u32 = 0;
-    let pkt = match unsafe { PKT_SCRATCH_KEY.get_ptr_mut(scratch_key) } {
+    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(scratch_key) {
         Some(ptr) => unsafe { &mut *ptr },
         None => return Err(TC_ACT_SHOT),
     };
@@ -941,12 +826,6 @@ fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
         if mark & SKB_MARK_RESERVED_MASK == CLASSIFIED_MARK {
             return Err(TC_ACT_OK);
         }
-        if param.control_plane_pid != 0
-            && let Some(pid_pname) = socket_identity::lookup(ctx)
-            && pid_pname.pid == param.control_plane_pid
-        {
-            return Err(TC_ACT_UNSPEC);
-        }
     }
     #[cfg(not(feature = "compat-5x"))]
     {
@@ -958,31 +837,30 @@ fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
         // [honk-android] Qualcomm's `qcom_qos_reset_POSTROUTING` wipes `skb->mark`
         // on `rmnet_data+` before TC egress, defeating the `skb->mark` check above.
         // Check the originating socket's `sk_mark` (untouched by iptables MARK) and
-        // `control_plane_pid` before `wan_egress_non_tcp_unavailable` / TCP
+        // `control_plane_pid` before UDP / TCP
         // conntrack so honk's own outbound sockets are never dropped or
         // self-hijacked into `dae0`.
         let sk = unsafe { (*raw_skb(ctx)).__bindgen_anon_2.sk };
         if crate::routing::bpf_sock_is_honk_bypass(sk) {
             return Err(TC_ACT_UNSPEC);
         }
-        if param.control_plane_pid != 0
-            && let Some(pid_pname) = socket_identity::lookup(ctx)
-            && pid_pname.pid == param.control_plane_pid
-        {
-            return Err(TC_ACT_UNSPEC);
-        }
     }
-    // TCP fence/expiry refusal happens inside conntrack and its post-miss check.
-    if pkt.l4proto != IPPROTO_TCP
-        && crate::contrack::wan_egress_non_tcp_unavailable(&pkt.tuples.five)
+    if param.control_plane_pid != 0
+        && let Some(pid_pname) = socket_identity::lookup(ctx)
+        && pid_pname.pid == param.control_plane_pid
+    {
+        return Err(TC_ACT_UNSPEC);
+    }
+    if pkt.l4proto == IPPROTO_TCP {
+        return Ok(WAN_CONTINUE_TCP as c_long);
+    }
+    // Stateless DNS skips the ordinary UDP snapshot, but must respect retirement.
+    if is_short_lived_udp_traffic(&pkt.tuples.five)
+        && crate::contrack::tuple_unavailable(&pkt.tuples.five)
     {
         return Err(TC_ACT_SHOT);
     }
-    match pkt.l4proto {
-        IPPROTO_TCP => Ok(WAN_CONTINUE_TCP as c_long),
-        IPPROTO_UDP => Ok(WAN_CONTINUE_UDP as c_long),
-        _ => Ok(TC_ACT_UNSPEC),
-    }
+    Ok(WAN_CONTINUE_UDP as c_long)
 }
 
 // [honk-android] 6.6 verifier 适配：WAN egress 拆成「前置过滤 + TCP/UDP 处理」
@@ -1025,7 +903,7 @@ pub unsafe extern "C" fn honk_wan_egress_tcp(ctx: *mut __sk_buff, is_l2: u32) ->
 #[cfg(not(feature = "compat-5x"))]
 #[inline(always)]
 fn do_tproxy_wan_egress_tcp_entry_body(ctx: &TcContext, link_h_len: u32) -> Verdict {
-    let pkt = match unsafe { PKT_SCRATCH_KEY.get_ptr_mut(0) } {
+    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
         Some(ptr) => unsafe { &mut *ptr },
         None => return Err(TC_ACT_SHOT),
     };
@@ -1047,7 +925,7 @@ fn do_tproxy_wan_egress_tcp_entry_body(ctx: &TcContext, link_h_len: u32) -> Verd
 pub unsafe extern "C" fn honk_wan_egress_udp(ctx: *mut __sk_buff, is_l2: u32) -> i32 {
     let ctx = tc_context(ctx);
     let link_h_len = if is_l2 != 0 { ETH_HLEN } else { 0 };
-    let pkt = match unsafe { PKT_SCRATCH_KEY.get_ptr_mut(0) } {
+    let pkt = match PKT_SCRATCH_KEY.get_ptr_mut(0) {
         Some(ptr) => unsafe { &mut *ptr },
         None => return TC_ACT_SHOT as i32,
     };
@@ -1081,7 +959,7 @@ fn copy_bytes_volatile<const N: usize>(dst: &mut [u8; N], src: &[u8; N]) {
     }
 }
 
-#[cfg(feature = "compat-5x")]
+// Inline into the native sibling or the corresponding compat stage.
 #[inline(always)]
 fn wan_egress_tcp_finish_redirect(
     ctx: &TcContext,
@@ -1091,7 +969,7 @@ fn wan_egress_tcp_finish_redirect(
     outbound: u8,
     mark: u32,
     must: bool,
-    mac: [u8; 6],
+    mac: &[u8; 6],
     handoff_pname: Option<&[u8; TASK_COMM_LEN]>,
     handoff_pid: u32,
     routing_generation: u64,
@@ -1103,7 +981,7 @@ fn wan_egress_tcp_finish_redirect(
     let dns = tuples.five.dst_port == 53;
     let wire_pure_syn = is_new_tcp_connection(tcph);
 
-    if outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must) {
+    if wan_native_direct(outbound, mark, must, dns) {
         return Err(TC_ACT_UNSPEC);
     } else if outbound == OUTBOUND_BLOCK {
         return Err(TC_ACT_SHOT);
@@ -1166,7 +1044,7 @@ fn wan_egress_tcp_finish_redirect(
             pkt.incarnation,
             mark,
             must as u8,
-            &mac,
+            mac,
             outbound,
             handoff_pid,
             tuples.dscp,
@@ -1241,8 +1119,7 @@ fn do_compat_wan_egress_tcp(ctx: &TcContext) -> Verdict {
     }
 
     if tcp_publisher.is_fresh() {
-        let proto = ctx.skb.protocol() as u16;
-        let ip_version = if proto == ETH_P_IP.to_be() {
+        let ip_version = if pkt.ethh.ether_type == ETH_P_IP.to_be() {
             IpVersionType::V4 as u8
         } else {
             IpVersionType::V6 as u8
@@ -1252,24 +1129,13 @@ fn do_compat_wan_egress_tcp(ctx: &TcContext) -> Verdict {
         compat.has_handoff_pname = 0;
         compat.handoff_pid = 0;
         if let Some(pid_pname) = pid_pname_opt {
-            let param = PARAM.load();
-            if pid_pname.pid == param.control_plane_pid {
-                return Err(TC_ACT_UNSPEC);
-            }
             compat.has_handoff_pname = 1;
             compat.handoff_pid = pid_pname.pid;
             copy_bytes_volatile(&mut compat.handoff_pname, &pid_pname.pname);
         }
 
-        let mut mac = zero_mac();
-        let route_mac = if link_h_len == ETH_HLEN {
-            copy_bytes_volatile(&mut mac, &pkt.ethh.src_addr);
-            copy_bytes_volatile(&mut compat.mac, &mac);
-            Some(&mac)
-        } else {
-            copy_bytes_volatile(&mut compat.mac, &mac);
-            None
-        };
+        copy_bytes_volatile(&mut compat.mac, &pkt.ethh.src_addr);
+        let route_mac = (link_h_len == ETH_HLEN).then_some(&compat.mac);
 
         crate::route::build_input(
             &mut pkt.routing_input,
@@ -1319,8 +1185,7 @@ fn do_compat_wan_egress_tcp(ctx: &TcContext) -> Verdict {
     let outbound = (meta_raw & 0xFF) as u8;
     let mark = ((meta_raw >> 8) & 0xFFFFFFFF) as u32;
     let must = ((meta_raw >> 40) & 1) != 0;
-    let mut mac = zero_mac();
-    copy_bytes_volatile(&mut mac, &conn.mac);
+    let mac = &conn.mac;
     pkt.incarnation = conn.incarnation;
     wan_egress_tcp_finish_redirect(
         ctx,
@@ -1386,14 +1251,13 @@ fn do_compat_wan_egress_tcp_post(ctx: &TcContext) -> Verdict {
         None
     };
     let handoff_pid = compat.handoff_pid;
-    let mut mac = zero_mac();
-    copy_bytes_volatile(&mut mac, &compat.mac);
+    let mac = &compat.mac;
 
     let ambiguous = pkt.route_witness.output.flags & honk_ebpf_common::ROUTE_TRACE_ENABLED != 0
         && (crate::maps::CONN_STATE_MAP.get_ptr(&pkt.tuples.five).is_some()
             || ROUTING_HANDOFF_MAP.get_ptr(&pkt.tuples.five).is_some());
     let trace_id = if outbound == OUTBOUND_BLOCK
-        || (outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must))
+        || wan_native_direct(outbound, mark, must, dns)
     {
         0
     } else {
@@ -1406,7 +1270,7 @@ fn do_compat_wan_egress_tcp_post(ctx: &TcContext) -> Verdict {
         outbound_ptr,
         mark_ptr,
         must_ptr,
-        Some(&mac),
+        Some(mac),
         dscp,
         handoff_pname,
         handoff_pid,
@@ -1417,7 +1281,7 @@ fn do_compat_wan_egress_tcp_post(ctx: &TcContext) -> Verdict {
         if crate::maps::tuple_retiring(&pkt.tuples.five) {
             return Err(TC_ACT_SHOT);
         }
-        if outbound == OUTBOUND_DIRECT && mark == 0 {
+        if wan_native_direct(outbound, mark, must, dns) {
             return Err(TC_ACT_UNSPEC);
         }
         return Err(TC_ACT_SHOT);
@@ -1460,77 +1324,47 @@ fn do_compat_wan_egress_udp(ctx: &TcContext) -> Verdict {
     };
     let link_h_len = compat.link_h_len;
 
-    let proto = ctx.skb.protocol() as u16;
-    let ip_version = if proto == ETH_P_IP.to_be() {
+    if let Some(conn_state) = wan_udp_cached(&pkt.tuples.five)? {
+        let meta_raw = unsafe { conn_state.meta.raw };
+        let outbound = (meta_raw & 0xFF) as u8;
+        let mark = ((meta_raw >> 8) & 0xFFFFFFFF) as u32;
+        let must = ((meta_raw >> 40) & 1) != 0;
+        let mac = &conn_state.mac;
+        pkt.incarnation = conn_state.incarnation;
+        return fast_path_decision(
+            ctx,
+            link_h_len,
+            &pkt.tuples,
+            &pkt.ethh,
+            outbound,
+            mark,
+            must,
+            mac,
+            Some(&conn_state.pname),
+            conn_state.pid,
+            conn_state.decision_token,
+            0,
+            conn_state.trace_id,
+            u32::MAX,
+            pkt.incarnation,
+        );
+    }
+
+    let ip_version = if pkt.ethh.ether_type == ETH_P_IP.to_be() {
         IpVersionType::V4 as u8
     } else {
         IpVersionType::V6 as u8
     };
-
-    let pid_pname_opt = socket_identity::lookup(ctx);
-    if let Some(pid_pname) = pid_pname_opt {
-        let param = PARAM.load();
-        if pid_pname.pid == param.control_plane_pid {
-            return Err(TC_ACT_UNSPEC);
-        }
-    }
-
-    if !is_short_lived_udp_traffic(&pkt.tuples.five)
-        && let Some(conn_state) = lookup_udp_seen(&pkt.tuples.five)
-    {
-        if conn_state.state == UdpDecisionState::Preparing as u8
-            || conn_state.state == UdpDecisionState::Aborted as u8
-        {
-            return Err(TC_ACT_SHOT);
-        }
-        if conn_state.is_wan_ingress_direction != 0 {
-            return Err(TC_ACT_UNSPEC);
-        }
-        let meta_raw = unsafe { conn_state.meta.raw };
-        if (meta_raw >> 56) & 1 != 0 {
-            let outbound = (meta_raw & 0xFF) as u8;
-            let mark = ((meta_raw >> 8) & 0xFFFFFFFF) as u32;
-            let must = ((meta_raw >> 40) & 1) != 0;
-            let mut mac = zero_mac();
-            copy_bytes_volatile(&mut mac, &conn_state.mac);
-            pkt.incarnation = conn_state.incarnation;
-            return fast_path_decision(
-                ctx,
-                link_h_len,
-                &pkt.tuples,
-                &pkt.ethh,
-                outbound,
-                mark,
-                must,
-                mac,
-                Some(&conn_state.pname),
-                conn_state.pid,
-                conn_state.decision_token,
-                0,
-                conn_state.trace_id,
-                u32::MAX,
-                pkt.incarnation,
-            );
-        }
-    }
-
     compat.has_handoff_pname = 0;
     compat.handoff_pid = 0;
-    if let Some(pid_pname) = pid_pname_opt {
+    if let Some(pid_pname) = socket_identity::lookup(ctx) {
         compat.has_handoff_pname = 1;
         compat.handoff_pid = pid_pname.pid;
         copy_bytes_volatile(&mut compat.handoff_pname, &pid_pname.pname);
     }
 
-    let mut mac = zero_mac();
-    let route_mac = if link_h_len == ETH_HLEN {
-        copy_bytes_volatile(&mut mac, &pkt.ethh.src_addr);
-        copy_bytes_volatile(&mut compat.mac, &mac);
-        Some(&mac)
-    } else {
-        copy_bytes_volatile(&mut compat.mac, &mac);
-        None
-    };
+    copy_bytes_volatile(&mut compat.mac, &pkt.ethh.src_addr);
+    let route_mac = (link_h_len == ETH_HLEN).then_some(&compat.mac);
 
     crate::route::build_input(
         &mut pkt.routing_input,
@@ -1585,7 +1419,7 @@ fn do_compat_wan_egress_udp_post(ctx: &TcContext) -> Verdict {
     let must = decision.must != 0;
     let direct_mark_index = decision.direct_mark_index;
     let trace_id = if outbound == OUTBOUND_BLOCK
-        || (outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must))
+        || wan_native_direct(outbound, mark, must, dns)
     {
         0
     } else {
@@ -1598,48 +1432,11 @@ fn do_compat_wan_egress_udp_post(ctx: &TcContext) -> Verdict {
         None
     };
     let handoff_pid = compat.handoff_pid;
-    let mut mac = zero_mac();
-    copy_bytes_volatile(&mut mac, &compat.mac);
+    let mac = &compat.mac;
 
-    if !is_short_lived_udp_traffic(&pkt.tuples.five) {
-        let must_u8 = must as u8;
-        let routing_meta_flags = if outbound == OUTBOUND_DIRECT && mark == 0 {
-            ROUTING_META_FLAG_OFFLOAD
-        } else if outbound != OUTBOUND_BLOCK {
-            ROUTING_META_FLAG_WAN_USERSPACE
-        } else {
-            0
-        };
-        let state = mark_udp_seen(
-            &pkt.tuples.five,
-            0u8,
-            Some(&outbound),
-            Some(&mark),
-            Some(&must_u8),
-            Some(&mac),
-            pkt.tuples.dscp,
-            handoff_pname,
-            handoff_pid,
-            trace_id,
-            routing_meta_flags,
-        );
-        if state.is_none() {
-            if crate::maps::tuple_retiring(&pkt.tuples.five) {
-                return Err(TC_ACT_SHOT);
-            }
-            if outbound == OUTBOUND_DIRECT && mark == 0 && (!dns || must) {
-                if crate::contrack::udp::is_expired_native_direct_udp(&pkt.tuples.five) {
-                    return Err(TC_ACT_UNSPEC);
-                }
-                if crate::maps::CONN_STATE_MAP.get_ptr(&pkt.tuples.five).is_none() {
-                    return Err(TC_ACT_UNSPEC);
-                }
-                return Err(TC_ACT_SHOT);
-            }
-            return Err(TC_ACT_SHOT);
-        }
-        pkt.incarnation = state.unwrap().incarnation;
-    }
+    pkt.incarnation = publish_wan_udp(
+        &pkt.tuples, outbound, mark, must, mac, handoff_pname, handoff_pid, trace_id,
+    )?;
 
     fast_path_decision(
         ctx,

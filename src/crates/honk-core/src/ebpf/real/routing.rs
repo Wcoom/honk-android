@@ -111,7 +111,7 @@ pub(super) fn prepare_targets(program: &SchedClassifier) -> anyhow::Result<[Targ
         btf_bytes = bytes.len(),
         slot0_fn_id = slot0.function_id,
         slot1_fn_id = slot1.function_id,
-        "[K5X-DIAG] prepared routing freplace targets"
+        "prepared routing freplace targets"
     );
     Ok([slot0, slot1])
 }
@@ -343,7 +343,7 @@ fn load_btf(bytes: &[u8]) -> anyhow::Result<OwnedFd> {
             btf_bytes = bytes.len(),
             first_error = %first_error,
             retry_error = %error,
-            "[K5X-DIAG] routing BPF_BTF_LOAD failed"
+            "routing BPF_BTF_LOAD failed"
         );
         super::kernel_diag::log_verifier_chunks("ROUTING-BTF", "routing_btf", &log_text);
         anyhow::anyhow!("BPF_BTF_LOAD: {first_error}; diagnostic retry: {error}\n{log_text}")
@@ -475,7 +475,7 @@ fn load_tailcall_routing_program_inner(
                 chunk = ?chunk_idx,
                 insns,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "[K5X-DIAG] BPF_PROG_LOAD(SCHED_CLS tail-call routing) succeeded"
+                "BPF_PROG_LOAD(SCHED_CLS tail-call routing) succeeded"
             );
             Ok(program)
         }
@@ -509,7 +509,7 @@ fn load_tailcall_routing_program_inner(
                     first_error = %first_error,
                     retry_error = %error,
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    "[K5X-DIAG] BPF_PROG_LOAD(SCHED_CLS tail-call routing) failed"
+                    "BPF_PROG_LOAD(SCHED_CLS tail-call routing) failed"
                 );
                 super::kernel_diag::log_verifier_chunks("ROUTING-TC", slot_name, &log_text);
                 TailCallLoadError {
@@ -584,14 +584,12 @@ fn load_tailcall_routing_chunks_with_budget(
         (None, None, None)
     };
 
-    let bytecodes =
-        emit_tailcall_routing_chunks(plan, map_fds, tc_fds, chain_fds, &chunk_plan).map_err(
-            |error| TailCallLoadError {
-                raw_os_error: None,
-                insns: 0,
-                error,
-            },
-        )?;
+    let bytecodes = emit_tailcall_routing_chunks(plan, map_fds, tc_fds, chain_fds, &chunk_plan)
+        .map_err(|error| TailCallLoadError {
+            raw_os_error: None,
+            insns: 0,
+            error,
+        })?;
     let insn_counts: Vec<usize> = bytecodes.iter().map(|b| b.insns.len()).collect();
     let mut programs = Vec::with_capacity(bytecodes.len());
     for (idx, bytecode) in bytecodes.iter().enumerate() {
@@ -681,7 +679,7 @@ fn load_extension(
                 btf_bytes = btf_bytes.len(),
                 attach_btf_id = target.function_id,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "[K5X-DIAG] BPF_PROG_LOAD(BPF_PROG_TYPE_EXT) succeeded"
+                "BPF_PROG_LOAD(BPF_PROG_TYPE_EXT) succeeded"
             );
             program
         }
@@ -715,7 +713,7 @@ fn load_extension(
                     retry_error = %error,
                     log_true_size = true_size,
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    "[K5X-DIAG] BPF_PROG_LOAD(BPF_PROG_TYPE_EXT) failed"
+                    "BPF_PROG_LOAD(BPF_PROG_TYPE_EXT) failed"
                 );
                 super::kernel_diag::log_verifier_chunks("ROUTING-EXT", slot_name, &log_text);
                 anyhow::anyhow!(
@@ -737,7 +735,7 @@ fn attach_extension(program: &OwnedFd, target: &Target) -> anyhow::Result<OwnedF
         Ok(fd) => {
             tracing::debug!(
                 target_btf_id = target.function_id,
-                "[K5X-DIAG] BPF_LINK_CREATE(EXT) succeeded"
+                "BPF_LINK_CREATE(EXT) succeeded"
             );
             Ok(fd)
         }
@@ -746,7 +744,7 @@ fn attach_extension(program: &OwnedFd, target: &Target) -> anyhow::Result<OwnedF
                 target_btf_id = target.function_id,
                 raw_os_error = ?error.raw_os_error(),
                 error = %error,
-                "[K5X-DIAG] BPF_LINK_CREATE(EXT) failed"
+                "BPF_LINK_CREATE(EXT) failed"
             );
             Err(anyhow::anyhow!(
                 "BPF_LINK_CREATE EXT target btf {}: {error}",
@@ -968,7 +966,7 @@ impl RealEbpfBackend {
             Err(err) => {
                 tracing::warn!(
                     error = %format_args!("{err:#}"),
-                    "[K5X-DIAG] BTF-typed routing descriptor creation failed; falling back to untyped array"
+                    "BTF-typed routing descriptor creation failed; falling back to untyped array"
                 );
                 (RoutingDescriptor::create(1, 0)?, false)
             }
@@ -995,14 +993,14 @@ impl RealEbpfBackend {
                     domain_map_id = value.domain_map_id,
                     features = format_args!("{:#x}", value.features),
                     trace_policy = value.trace_policy,
-                    "[K5X-DIAG] published routing policy descriptor"
+                    "published routing policy descriptor"
                 );
                 Ok(descriptor)
             }
             Err(first_err) if used_btf && is_einval(&first_err) => {
                 tracing::warn!(
                     error = %format_args!("{first_err:#}"),
-                    "[K5X-DIAG] BTF-typed routing descriptor publication returned EINVAL; retrying with untyped array"
+                    "BTF-typed routing descriptor publication returned EINVAL; retrying with untyped array"
                 );
                 let mut fallback = RoutingDescriptor::create(1, 0)?;
                 fallback.set(0, &value, 0)?;
@@ -1016,7 +1014,7 @@ impl RealEbpfBackend {
                     generation = value.generation,
                     slot = value.slot,
                     domain_map_id = value.domain_map_id,
-                    "[K5X-DIAG] published routing policy descriptor via untyped array fallback"
+                    "published routing policy descriptor via untyped array fallback"
                 );
                 Ok(fallback)
             }
@@ -1024,7 +1022,7 @@ impl RealEbpfBackend {
                 tracing::error!(
                     used_btf,
                     error = %format_args!("{err:#}"),
-                    "[K5X-DIAG] ROUTING_POLICY_ROOT.set(0) failed"
+                    "ROUTING_POLICY_ROOT.set(0) failed"
                 );
                 Err(err.into())
             }
@@ -1108,103 +1106,104 @@ impl RealEbpfBackend {
         let started = std::time::Instant::now();
         let slot = active ^ 1;
         let slot_name = ROUTING_SLOT_NAMES[slot as usize];
-        let (maps, btf, programs, chain_prog_array, chain_scratch_map, links) =
-            if let Some(tc) = self.tail_call_routing.as_ref() {
-                use crate::control::routing_matcher::codegen::{
-                    COMPAT_DEFAULT_CHUNK_MAX_INSNS, COMPAT_FALLBACK_CHUNK_MAX_INSNS,
-                };
-                tracing::info!(
-                    generation,
-                    slot,
-                    slot_name,
-                    mode = "compat-5x-tailcall",
-                    rules = plan.rules.len(),
-                    learned_domains = learned_domains.len(),
-                    "[K5X-DIAG] publishing compiled routing generation (tail-call SCHED_CLS)"
-                );
-                let maps = create_maps(&plan.facts, learned_domains)?;
-                let tc_fds = crate::control::routing_matcher::codegen::TailCallRoutingFds {
-                    pkt_scratch_map: tc.pkt_scratch_fd.as_raw_fd(),
-                    stage_prog_array: tc.stage_prog_array_fd.as_raw_fd(),
-                    input_offset: tc.input_offset,
-                    output_offset: tc.output_offset,
-                    status_offset: tc.status_offset,
-                    cont_offset: tc.cont_offset,
-                };
-                let (programs, chain_prog_array, chain_scratch_map, insn_counts) =
-                    match load_tailcall_routing_chunks_with_budget(
-                        slot_name,
-                        plan,
-                        maps.fds(),
-                        tc_fds,
-                        COMPAT_DEFAULT_CHUNK_MAX_INSNS,
-                    ) {
-                        Ok(loaded) => loaded,
-                        Err(err)
-                            if err.raw_os_error == Some(LINUX_ENOTSUPP)
-                                && err.insns > COMPAT_FALLBACK_CHUNK_MAX_INSNS =>
-                        {
-                            tracing::warn!(
-                                slot = slot_name,
-                                failed_chunk_insns = err.insns,
-                                fallback_budget = COMPAT_FALLBACK_CHUNK_MAX_INSNS,
-                                "BPF_PROG_LOAD returned ENOTSUPP (524) on Linux < 6.1 ARM64 (likely fragmented high-order kcalloc in bpf_int_jit_compile); retrying with single-page (order-0) tail-call chunks"
-                            );
-                            load_tailcall_routing_chunks_with_budget(
-                                slot_name,
-                                plan,
-                                maps.fds(),
-                                tc_fds,
-                                COMPAT_FALLBACK_CHUNK_MAX_INSNS,
-                            )
-                            .map_err(|retry_err| retry_err.error)?
-                        }
-                        Err(err) => return Err(err.error),
-                    };
-                let entry_fd = programs
-                    .first()
-                    .ok_or_else(|| anyhow::anyhow!("tail-call routing emitted zero chunks"))?
-                    .as_raw_fd();
-                update_prog_array_slot(tc.prog_array_fd.as_raw_fd(), slot, entry_fd)?;
-                let total_insns: usize = insn_counts.iter().sum();
-                let max_insns = insn_counts.iter().copied().max().unwrap_or(0);
-                tracing::info!(
-                    generation,
-                    slot,
-                    slot_name,
-                    chunks = programs.len(),
-                    total_insns,
-                    max_chunk_insns = max_insns,
-                    "[K5X-DIAG] installed compat-5x tail-call routing chain"
-                );
-                (
-                    maps,
-                    None,
-                    programs,
-                    chain_prog_array,
-                    chain_scratch_map,
-                    Vec::new(),
-                )
-            } else {
-                let targets = self.routing_targets(slot as usize)?;
-                tracing::info!(
-                    generation,
-                    slot,
-                    slot_name,
-                    mode = "modern-freplace",
-                    targets = targets.len(),
-                    rules = plan.rules.len(),
-                    learned_domains = learned_domains.len(),
-                    "[K5X-DIAG] publishing compiled routing generation"
-                );
-                let (maps, btf, program) =
-                    load_routing_candidate(&targets, slot_name, plan, learned_domains)?;
-                let mut links = Vec::with_capacity(targets.len());
-                for target in &targets {
-                    links.push(attach_extension(&program, target)?);
-                }
-                (maps, Some(btf), vec![program], None, None, links)
+        let (maps, btf, programs, chain_prog_array, chain_scratch_map, links) = if let Some(tc) =
+            self.tail_call_routing.as_ref()
+        {
+            use crate::control::routing_matcher::codegen::{
+                COMPAT_DEFAULT_CHUNK_MAX_INSNS, COMPAT_FALLBACK_CHUNK_MAX_INSNS,
             };
+            tracing::info!(
+                generation,
+                slot,
+                slot_name,
+                mode = "compat-5x-tailcall",
+                rules = plan.rules.len(),
+                learned_domains = learned_domains.len(),
+                "publishing compiled routing generation (tail-call SCHED_CLS)"
+            );
+            let maps = create_maps(&plan.facts, learned_domains)?;
+            let tc_fds = crate::control::routing_matcher::codegen::TailCallRoutingFds {
+                pkt_scratch_map: tc.pkt_scratch_fd.as_raw_fd(),
+                stage_prog_array: tc.stage_prog_array_fd.as_raw_fd(),
+                input_offset: tc.input_offset,
+                output_offset: tc.output_offset,
+                status_offset: tc.status_offset,
+                cont_offset: tc.cont_offset,
+            };
+            let (programs, chain_prog_array, chain_scratch_map, insn_counts) =
+                match load_tailcall_routing_chunks_with_budget(
+                    slot_name,
+                    plan,
+                    maps.fds(),
+                    tc_fds,
+                    COMPAT_DEFAULT_CHUNK_MAX_INSNS,
+                ) {
+                    Ok(loaded) => loaded,
+                    Err(err)
+                        if err.raw_os_error == Some(LINUX_ENOTSUPP)
+                            && err.insns > COMPAT_FALLBACK_CHUNK_MAX_INSNS =>
+                    {
+                        tracing::warn!(
+                            slot = slot_name,
+                            failed_chunk_insns = err.insns,
+                            fallback_budget = COMPAT_FALLBACK_CHUNK_MAX_INSNS,
+                            "BPF_PROG_LOAD returned ENOTSUPP (524) on Linux < 6.1 ARM64 (likely fragmented high-order kcalloc in bpf_int_jit_compile); retrying with single-page (order-0) tail-call chunks"
+                        );
+                        load_tailcall_routing_chunks_with_budget(
+                            slot_name,
+                            plan,
+                            maps.fds(),
+                            tc_fds,
+                            COMPAT_FALLBACK_CHUNK_MAX_INSNS,
+                        )
+                        .map_err(|retry_err| retry_err.error)?
+                    }
+                    Err(err) => return Err(err.error),
+                };
+            let entry_fd = programs
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("tail-call routing emitted zero chunks"))?
+                .as_raw_fd();
+            update_prog_array_slot(tc.prog_array_fd.as_raw_fd(), slot, entry_fd)?;
+            let total_insns: usize = insn_counts.iter().sum();
+            let max_insns = insn_counts.iter().copied().max().unwrap_or(0);
+            tracing::info!(
+                generation,
+                slot,
+                slot_name,
+                chunks = programs.len(),
+                total_insns,
+                max_chunk_insns = max_insns,
+                "installed compat-5x tail-call routing chain"
+            );
+            (
+                maps,
+                None,
+                programs,
+                chain_prog_array,
+                chain_scratch_map,
+                Vec::new(),
+            )
+        } else {
+            let targets = self.routing_targets(slot as usize)?;
+            tracing::info!(
+                generation,
+                slot,
+                slot_name,
+                mode = "modern-freplace",
+                targets = targets.len(),
+                rules = plan.rules.len(),
+                learned_domains = learned_domains.len(),
+                "publishing compiled routing generation"
+            );
+            let (maps, btf, program) =
+                load_routing_candidate(&targets, slot_name, plan, learned_domains)?;
+            let mut links = Vec::with_capacity(targets.len());
+            for target in &targets {
+                links.push(attach_extension(&program, target)?);
+            }
+            (maps, Some(btf), vec![program], None, None, links)
+        };
 
         let domain_map_id = maps.domain.map().info()?.id();
         let descriptor_value = RoutingPolicyDescriptor {
@@ -1242,7 +1241,7 @@ impl RealEbpfBackend {
             slot,
             slot_name,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "[K5X-DIAG] published compiled routing generation cleanly"
+            "published compiled routing generation cleanly"
         );
         Ok(())
     }
@@ -1288,13 +1287,13 @@ impl RealEbpfBackend {
         let mut loader = EbpfLoader::new();
         loader.override_global("PARAM", &param, true);
         let mut bpf = loader.load(obj)?;
-        layout::validate_loaded_maps(&bpf)?;
+        layout::validate_loaded_maps_with_mode(&bpf, false)?;
         let retained_maps = programs::retain_consumer_maps(&mut bpf)?;
         let retirement_grace_inner = retirement::init_retirement_grace(&mut bpf)?;
         let tcp_live_pins = tcp_binding::take_live_pins(&mut bpf)?;
-        let bindings = bindings::InterfaceBindings::preload(&mut bpf, programs)?;
+        let bindings = bindings::InterfaceBindings::preload_with_mode(&mut bpf, programs, false)?;
         let routing_test_targets = prepare_test_target(&mut bpf)?;
-        let (programs, maps) = programs::ProgramLoader::new(bpf, retained_maps, false)?;
+        let (programs, maps) = programs::ProgramLoader::new_with_mode(bpf, retained_maps, false, false)?;
         Ok(Self {
             maps: Some(maps),
             programs: Some(programs),
@@ -1302,8 +1301,7 @@ impl RealEbpfBackend {
             pin_root: PathBuf::new(),
             pinned_maps: Vec::new(),
             bindings,
-            cgroup_sock_links: Vec::new(),
-            cgroup_sock_addr_links: Vec::new(),
+            cgroup_links: Vec::new(),
             pname_mode: PnameCaptureMode::Argv0,
             dae0_ingress_link: None,
             dae0peer_ingress_link: None,
@@ -1330,6 +1328,7 @@ impl RealEbpfBackend {
             aux_deletes: Default::default(),
             compat_5x: false,
             tail_call_routing: None,
+            use_tcx: true,
         })
     }
 

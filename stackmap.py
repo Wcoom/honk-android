@@ -3,6 +3,8 @@
 用法: stackmap.py honk-ebpf wan_egress_l2
 """
 import re, subprocess, sys
+if len(sys.argv) != 3:
+    raise SystemExit("usage: stackmap.py OBJ ENTRY")
 obj, entry = sys.argv[1], sys.argv[2]
 # symbol table: (section, addr) -> name
 syms = {}
@@ -14,7 +16,7 @@ secidx = {}
 for line in subprocess.run(["llvm-readelf-18", "-SW", obj], capture_output=True, text=True).stdout.splitlines():
     m = re.match(r"\s*\[\s*(\d+)\]\s+(\S+)", line)
     if m: secidx[m.group(2)] = m.group(1)
-text_idx = secidx[".text"]
+text_idx = secidx.get(".text")
 out = subprocess.run(["llvm-objdump-18", "-d", "--no-show-raw-insn", "-r", obj],
                      capture_output=True, text=True).stdout
 funcs = {}
@@ -37,14 +39,14 @@ for line in out.splitlines():
         if mc:
             imm = int(mc.group(1), 16)
             pending = (pc, imm)
-            if cursec == ".text":
+            if cursec == ".text" and text_idx is not None:
                 tgt = syms.get((text_idx, (pc + 1 + imm) * 8))
                 if tgt: funcs[cur]["calls"].add(tgt)
         continue
     mr = re.search(r"R_BPF_64_32\s+(\S+)", line)
     if mr and pending:
         pc, imm = pending
-        if mr.group(1) == ".text" and cursec != ".text":
+        if mr.group(1) == ".text" and cursec != ".text" and text_idx is not None:
             tgt = syms.get((text_idx, (imm + 1) * 8))
             if tgt: funcs[cur]["calls"].add(tgt)
         elif mr.group(1) in funcs or mr.group(1) not in (".text",):

@@ -37,7 +37,7 @@ pub(super) fn init_retirement_grace(bpf: &mut Ebpf) -> anyhow::Result<AyaArray<A
     let inner = AyaArray::create(1, 0).map_err(|err| {
         tracing::error!(
             error = %format_args!("{err:#}"),
-            "[K5X-DIAG] init_retirement_grace: failed to create inner u32 array(1)"
+            "init_retirement_grace: failed to create inner u32 array(1)"
         );
         err
     })?;
@@ -51,13 +51,13 @@ pub(super) fn init_retirement_grace(bpf: &mut Ebpf) -> anyhow::Result<AyaArray<A
             tracing::error!(
                 inner_id = ?inner_id,
                 error = %format_args!("{err:#}"),
-                "[K5X-DIAG] init_retirement_grace: RETIRE_GRACE_ROOT.set(0, inner) failed"
+                "init_retirement_grace: RETIRE_GRACE_ROOT.set(0, inner) failed"
             );
             err
         })?;
     tracing::info!(
         inner_id = ?inner_id,
-        "[K5X-DIAG] init_retirement_grace: RETIRE_GRACE_ROOT initialized"
+        "init_retirement_grace: RETIRE_GRACE_ROOT initialized"
     );
     Ok(inner)
 }
@@ -94,7 +94,7 @@ impl RealEbpfBackend {
             .map_err(|err| {
                 tracing::error!(
                     error = %format_args!("{err:#}"),
-                    "[K5X-DIAG] grace_barrier: RETIRE_GRACE_ROOT.set(0) failed"
+                    "grace_barrier: RETIRE_GRACE_ROOT.set(0) failed"
                 );
                 err
             })?;

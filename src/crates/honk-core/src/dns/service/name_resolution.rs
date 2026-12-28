@@ -82,10 +82,14 @@ impl DnsService {
         source: SocketAddr,
         expected: IpAddr,
     ) -> anyhow::Result<(ResolvedAddr, bool)> {
-        let canonical = expected.to_canonical();
         let used = AtomicBool::new(false);
         let addresses = self
-            .lookup_name(domain, Some(source), false, Some((canonical, &used)))
+            .lookup_name(
+                domain,
+                Some(source),
+                false,
+                Some((expected.to_canonical(), &used)),
+            )
             .await?;
         Ok((addresses, used.into_inner()))
     }

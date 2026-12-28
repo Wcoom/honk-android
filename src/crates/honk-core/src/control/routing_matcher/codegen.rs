@@ -1776,7 +1776,7 @@ fn emit_fact_lookup(
     let done = asm.label();
     let key = match kind {
         FactKind::Domain => STACK_DOMAIN_KEY,
-        _ => STACK_KEY,
+        FactKind::Destination | FactKind::Source | FactKind::Mac => STACK_KEY,
     };
     match kind {
         FactKind::Domain => {
@@ -1790,22 +1790,22 @@ fn emit_fact_lookup(
             write_key_from_input(asm, INPUT_MAC, 128)?;
             load_map_fd(asm, fds.mac)?;
         }
-        FactKind::Destination | FactKind::Source => {
-            let (v4_fd, v6_fd, input_offset) = match kind {
-                FactKind::Destination => (fds.destination_v4, fds.destination_v6, INPUT_DST_IP),
-                _ => (fds.source_v4, fds.source_v6, INPUT_SRC_IP),
-            };
-            let v6 = asm.label();
-            asm.ldx_w(R0, R6, INPUT_VERSION)?;
-            asm.jump(BPF_JNE, R0, 1, v6)?;
-            write_key_from_input(asm, input_offset + 12, 32)?;
-            load_map_fd(asm, v4_fd)?;
-            asm.ja(lookup)?;
-            asm.bind(v6);
-            asm.jump(BPF_JNE, R0, 2, absent)?;
-            write_key_from_input(asm, input_offset, 128)?;
-            load_map_fd(asm, v6_fd)?;
-        }
+        FactKind::Destination => emit_ip_fact_lookup(
+            asm,
+            fds.destination_v4,
+            fds.destination_v6,
+            INPUT_DST_IP,
+            lookup,
+            absent,
+        )?,
+        FactKind::Source => emit_ip_fact_lookup(
+            asm,
+            fds.source_v4,
+            fds.source_v6,
+            INPUT_SRC_IP,
+            lookup,
+            absent,
+        )?,
     }
     asm.bind(lookup);
     asm.mov_reg(R2, R10)?;
@@ -1835,6 +1835,27 @@ fn emit_fact_lookup(
     if matches!(kind, FactKind::Domain) {
         emit_trace_domain(asm)?;
     }
+    Ok(())
+}
+
+fn emit_ip_fact_lookup(
+    asm: &mut Assembler,
+    v4_fd: i32,
+    v6_fd: i32,
+    input_offset: i16,
+    lookup: Label,
+    absent: Label,
+) -> anyhow::Result<()> {
+    let v6 = asm.label();
+    asm.ldx_w(R0, R6, INPUT_VERSION)?;
+    asm.jump(BPF_JNE, R0, 1, v6)?;
+    write_key_from_input(asm, input_offset + 12, 32)?;
+    load_map_fd(asm, v4_fd)?;
+    asm.ja(lookup)?;
+    asm.bind(v6);
+    asm.jump(BPF_JNE, R0, 2, absent)?;
+    write_key_from_input(asm, input_offset, 128)?;
+    load_map_fd(asm, v6_fd)?;
     Ok(())
 }
 

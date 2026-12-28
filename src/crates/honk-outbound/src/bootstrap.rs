@@ -17,9 +17,10 @@
 
 mod wire;
 use honk_config::dns::DnsStrategy;
+use parking_lot::RwLock;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 use wire::*;
@@ -35,11 +36,10 @@ impl BootstrapResolver {
     /// Parse `8.8.8.8:53`, `udp://8.8.8.8:53` or `tcp://8.8.8.8:53`.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
-        if s.is_empty() {
-            return None;
-        }
         let (use_tcp, rest) = match s.split_once("://") {
-            Some((scheme, rest)) => (scheme.eq_ignore_ascii_case("tcp"), rest),
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("tcp") => (true, rest),
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("udp") => (false, rest),
+            Some(_) => return None,
             None => (false, s),
         };
         let server: SocketAddr = rest.parse().ok()?;
@@ -48,7 +48,7 @@ impl BootstrapResolver {
 }
 
 #[cfg(feature = "socket-protect")]
-static FALLBACK: parking_lot::RwLock<Option<Arc<[SocketAddr]>>> = parking_lot::RwLock::new(None);
+static FALLBACK: RwLock<Option<Arc<[SocketAddr]>>> = RwLock::new(None);
 
 #[cfg(feature = "socket-protect")]
 pub fn set_fallback_resolvers(resolvers: Vec<SocketAddr>) {
@@ -75,33 +75,25 @@ static GLOBAL_FALLBACK: RwLock<Option<BootstrapResolver>> = RwLock::new(None);
 /// Install (or clear) the process-wide bootstrap resolver. Called by
 /// honk-core at startup and on config reload.
 pub fn set_global(resolver: Option<BootstrapResolver>) {
-    *GLOBAL.write().unwrap() = resolver;
+    *GLOBAL.write() = resolver;
 }
 
 /// Install (or clear) the process-wide fallback bootstrap resolver used when
 /// the primary bootstrap resolver fails or times out (critical on platforms
 /// such as Android without `/etc/resolv.conf`).
 pub fn set_global_fallback(resolver: Option<BootstrapResolver>) {
-    *GLOBAL_FALLBACK
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = resolver;
+    *GLOBAL_FALLBACK.write() = resolver;
 }
 
 /// Snapshot the process-wide fallback bootstrap resolver, if configured.
 pub fn global_fallback() -> Option<BootstrapResolver> {
-    match GLOBAL_FALLBACK.read() {
-        Ok(resolver) => *resolver,
-        Err(poisoned) => *poisoned.into_inner(),
-    }
+    *GLOBAL_FALLBACK.read()
 }
 
 /// Snapshot the process-wide resolver for compatibility callers that do not
 /// already own a configuration generation.
 pub fn global() -> Option<BootstrapResolver> {
-    match GLOBAL.read() {
-        Ok(resolver) => *resolver,
-        Err(poisoned) => *poisoned.into_inner(),
-    }
+    *GLOBAL.read()
 }
 
 /// The configured bootstrap resolver's server address, if any. Also used
@@ -109,7 +101,7 @@ pub fn global() -> Option<BootstrapResolver> {
 /// DNS server is exactly what direct-egress latency should be measured
 /// against.
 pub fn global_server() -> Option<SocketAddr> {
-    GLOBAL.read().unwrap().map(|r| r.server)
+    global().map(|r| r.server)
 }
 
 /// An authoritative node server host lookup.
@@ -205,41 +197,41 @@ static NODE_HOSTS: RwLock<Option<Arc<dyn NodeHostResolver>>> = RwLock::new(None)
 /// Install (or clear) the process-wide node host resolver alongside
 /// [`set_global`].
 pub fn set_node_host_resolver(resolver: Option<Arc<dyn NodeHostResolver>>) {
-    *NODE_HOSTS
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = resolver;
+    let previous = std::mem::replace(&mut *NODE_HOSTS.write(), resolver);
+    drop(previous);
 }
 
 /// Resolve `host` through the host network, else a claiming [`NodeHostResolver`], then the
 /// configured bootstrap resolver, then `/etc/hosts` and bypass-marked queries
 /// to the system nameserver.
 pub async fn resolve(host: &str) -> io::Result<Vec<IpAddr>> {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if local_ip(bare, DnsStrategy::Both).is_none() {
+    let bare = host.trim_matches(['[', ']']);
+    if let Some(ip) = local_ip(bare, DnsStrategy::Both) {
+        return ip.map(|ip| vec![ip]);
+    }
+    #[cfg(feature = "socket-protect")]
+    if let Some(lookup) = network_lookup(bare, DnsStrategy::Both, None) {
+        return lookup.await;
+    }
+    let epoch = crate::util::current_network_epoch();
+    let resolver = NODE_HOSTS.read().clone();
+    if let Some(lookup) = resolver.and_then(|resolver| resolver.lookup(bare)) {
+        let result = lookup.await;
+        epoch.check()?;
+        let ips = result?;
         #[cfg(feature = "socket-protect")]
-        if let Some(lookup) = network_lookup(bare, DnsStrategy::Both, None) {
-            return lookup.await;
-        }
-        let resolver = NODE_HOSTS
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(lookup) = resolver.and_then(|resolver| resolver.lookup(bare)) {
-            let ips = lookup.await?;
-            #[cfg(feature = "socket-protect")]
-            if crate::util::ProtectPolicy::ipv4_only() {
-                let mut ips = ips;
-                ips.retain(IpAddr::is_ipv4);
-                if ips.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "node host returned no IPv4 addresses",
-                    ));
-                }
-                return Ok(ips);
+        if crate::util::ProtectPolicy::ipv4_only() {
+            let mut ips = ips;
+            ips.retain(IpAddr::is_ipv4);
+            if ips.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "node host returned no IPv4 addresses",
+                ));
             }
             return Ok(ips);
         }
+        return Ok(ips);
     }
     resolve_with(global(), host).await
 }
@@ -312,8 +304,7 @@ fn allowed(strategy: DnsStrategy, ip: IpAddr) -> bool {
 }
 
 /// A caller pin is private to this dial, never a shared DNS answer.
-pub fn local_ip(host: &str, strategy: DnsStrategy) -> Option<io::Result<IpAddr>> {
-    let configured = strategy;
+pub fn local_ip(host: &str, configured: DnsStrategy) -> Option<io::Result<IpAddr>> {
     let strategy = outbound_strategy(configured);
     let host = host.trim_matches(['[', ']']);
     let ip = crate::runtime::pinned_server_address(host).or_else(|| host.parse().ok())?;
@@ -341,6 +332,32 @@ fn remaining(deadline: Option<Instant>) -> io::Result<()> {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
+}
+
+fn mobile_servers() -> Option<Arc<[SocketAddr]>> {
+    #[cfg(feature = "socket-protect")]
+    return FALLBACK.read().clone();
+    #[cfg(not(feature = "socket-protect"))]
+    None
+}
+
+fn configured_servers(
+    primary: Option<BootstrapResolver>,
+    mobile: &[SocketAddr],
+) -> impl Iterator<Item = BootstrapResolver> {
+    let fallback = global_fallback().filter(|server| Some(*server) != primary);
+    let mobile = mobile
+        .iter()
+        .copied()
+        .map(udp)
+        .filter(move |s| Some(*s) != primary && Some(*s) != fallback);
+    let servers = primary.into_iter().chain(fallback).chain(mobile);
+    #[cfg(feature = "socket-protect")]
+    let servers = {
+        let ipv4_only = crate::util::ProtectPolicy::ipv4_only();
+        servers.filter(move |s| !ipv4_only || s.server.is_ipv4())
+    };
+    servers
 }
 
 /// Admit one resolver round at a time. Charge each send (QuotaExceeded stops all fallback).
@@ -372,47 +389,28 @@ where
             sort_by_strategy: true,
         });
     }
-    let global_fb = global_fallback().filter(|fb| Some(*fb) != resolver);
-    let has_fallback = global_fb.is_some();
-    let primary_deadline = match (deadline, has_fallback) {
-        (Some(dl), true) => {
+    let mobile = mobile_servers();
+    let mut servers = configured_servers(resolver, mobile.as_deref().unwrap_or_default()).peekable();
+    let mut last_error = None;
+    while let Some(server) = servers.next() {
+        remaining(deadline)?;
+        // Reserve 40% for a distinct, usable fallback on bounded Android lookups.
+        let mut server_deadline = deadline;
+        if let Some(end) = deadline
+            && Some(server) == resolver
+            && servers.peek().is_some()
+        {
             let now = Instant::now();
-            let rem = dl.saturating_duration_since(now);
-            // [honk-android] Reserve ~40% of a bounded deadline for
-            // `fallback_resolver` so a dead primary cannot starve fallback
-            // when callers pass 2s-3s budgets.
-            if rem > Duration::from_millis(600) {
-                Some(now + rem.mul_f32(0.6).min(QUERY_TIMEOUT))
-            } else {
-                Some(dl)
+            let budget = end.saturating_duration_since(now);
+            if budget > Duration::from_millis(600) {
+                server_deadline = Some(now + budget.mul_f32(0.6).min(QUERY_TIMEOUT));
             }
         }
-        _ => deadline,
-    };
-    let servers = resolver
-        .into_iter()
-        .map(|s| (s, primary_deadline))
-        .chain(global_fb.into_iter().map(|s| (s, deadline)));
-    #[cfg(feature = "socket-protect")]
-    let fallback = FALLBACK.read().clone();
-    #[cfg(feature = "socket-protect")]
-    let servers = servers
-        .chain(
-            fallback
-                .iter()
-                .flat_map(|list| list.iter().copied().map(|addr| (udp(addr), deadline))),
-        )
-        .filter(|(s, _)| !crate::util::ProtectPolicy::ipv4_only() || s.server.is_ipv4());
-    let mut last_error = None;
-    for (server, server_deadline) in servers {
-        remaining(deadline)?;
         let _guard = admit().await?;
         epoch.check()?;
-        let error = match server
-            .round(server_deadline, charge)
-            .query(host, strategy)
-            .await
-        {
+        let result = server.round(server_deadline, charge).query(host, strategy).await;
+        epoch.check()?;
+        let error = match result {
             Ok(records) if !records.ips.is_empty() => return Ok(records),
             Ok(_) => io::Error::new(
                 io::ErrorKind::NotFound,
@@ -445,6 +443,7 @@ where
     remaining(deadline)?;
     epoch.check()?;
     let system = system_nameserver().await;
+    epoch.check()?;
     remaining(deadline)?;
     // A missing resolv.conf is not a new lookup failure (notably on Android).
     let Some(server) = system else {
@@ -454,7 +453,9 @@ where
     };
     let _guard = admit().await?;
     epoch.check()?;
-    let records = server.round(deadline, charge).query(host, strategy).await?;
+    let result = server.round(deadline, charge).query(host, strategy).await;
+    epoch.check()?;
+    let records = result?;
     if records.ips.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -465,11 +466,8 @@ fn hosts_addresses(contents: &str, host: &str) -> Vec<IpAddr> {
     let mut addrs = Vec::new();
     let host = host.trim_end_matches('.');
     for line in contents.lines() {
-        let mut fields = line
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split_ascii_whitespace();
+        let line = line.split_once('#').map_or(line, |(value, _)| value);
+        let mut fields = line.split_ascii_whitespace();
         let Some(ip) = fields.next().and_then(|ip| ip.parse::<IpAddr>().ok()) else {
             continue;
         };
@@ -712,42 +710,35 @@ async fn system_nameserver() -> Option<BootstrapResolver> {
 pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> {
     // An address-only host API cannot query HTTPS records. Do not discover
     // optional ECH via an unapproved DNS socket on another network.
-    #[cfg(feature = "socket-protect")]
-    if crate::util::ProtectPolicy::resolver().is_some() {
+    let epoch = crate::util::current_network_epoch();
+    if has_network_resolver() {
         return Ok(None);
     }
     let host = host.trim_matches(['[', ']']);
     if host.parse::<IpAddr>().is_ok() {
         return Ok(None);
     }
-    let configured = global();
-    #[cfg(feature = "socket-protect")]
-    let fallback = FALLBACK.read().clone();
-    #[cfg(not(feature = "socket-protect"))]
-    let fallback: Option<Arc<[SocketAddr]>> = None;
-    #[cfg(feature = "socket-protect")]
-    let ipv4_only = crate::util::ProtectPolicy::ipv4_only();
-    #[cfg(not(feature = "socket-protect"))]
-    let ipv4_only = false;
-    if let Some(servers) = fallback {
-        for resolver in configured
-            .into_iter()
-            .chain(servers.iter().copied().map(udp))
-            .filter(|s| !ipv4_only || s.server.is_ipv4())
-        {
-            match query_ech_with(resolver, host).await {
-                Ok(Some(answer)) => return Ok(Some(answer)),
-                Err(e) if terminal(&e) => return Err(e),
-                _ => {}
-            }
+    let mobile = mobile_servers();
+    let mut servers = configured_servers(global(), mobile.as_deref().unwrap_or_default()).peekable();
+    while let Some(server) = servers.next() {
+        let result = query_ech_with(server, host).await;
+        epoch.check()?;
+        match result {
+            Ok(Some(answer)) => return Ok(Some(answer)),
+            Ok(None) if mobile.is_none() => return Ok(None),
+            Err(e) if terminal(&e) || e.kind() == io::ErrorKind::InvalidInput => return Err(e),
+            Err(e) if mobile.is_none() && servers.peek().is_none() => return Err(e),
+            _ => {}
         }
-    } else if let Some(resolver) = configured.filter(|s| !ipv4_only || s.server.is_ipv4()) {
-        return query_ech_with(resolver, host).await;
     }
-    match system_nameserver().await {
-        Some(server) => query_ech_with(server, host).await,
-        None => Ok(None),
-    }
+    let server = system_nameserver().await;
+    epoch.check()?;
+    let Some(server) = server else {
+        return Ok(None);
+    };
+    let result = query_ech_with(server, host).await;
+    epoch.check()?;
+    result
 }
 
 async fn query_ech_with(

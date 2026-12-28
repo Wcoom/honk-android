@@ -140,7 +140,7 @@ impl EndpointEntry {
 }
 
 impl UdpEndpointPool {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::control) fn register_ready_tracker(
         self: &Arc<Self>,
@@ -173,17 +173,13 @@ impl UdpEndpointPool {
         attribution: Option<Box<crate::connection_tracker::NativeAttribution>>,
         make_entry: impl FnOnce() -> crate::connection_tracker::ConnectionEntry,
     ) -> Result<Option<uuid::Uuid>, ()> {
+        let packet_lineage = endpoint
+            .packet_source()
+            .and_then(SourceWork::optional_context)
+            .map(|source| source.lineage);
         let entry = self
             .endpoints
-            .get(&EndpointKey::new(
-                scope,
-                client,
-                dst,
-                endpoint
-                    .packet_source()
-                    .and_then(SourceWork::optional_context)
-                    .map(|source| source.lineage),
-            ))
+            .get(&EndpointKey::new(scope, client, dst, packet_lineage))
             .ok_or(())?;
         if !matches!(entry.value(), EndpointEntry::Ready(ready)
             if ready.generation == generation && ready.owner.token == token
@@ -204,10 +200,7 @@ impl UdpEndpointPool {
                 action: crate::connection_tracker::CloseAction::Udp {
                     pool: Arc::downgrade(self),
                     scope,
-                    packet_lineage: endpoint
-                        .packet_source()
-                        .and_then(SourceWork::optional_context)
-                        .map(|source| source.lineage),
+                    packet_lineage,
                     client,
                     destination: dst,
                     token,
@@ -256,29 +249,8 @@ impl UdpEndpointPool {
     }
 
     pub(in crate::control) fn finish_removal(&self, removal: &EndpointRemoval, success: bool) {
-        let io = self
-            .endpoints
-            .get(&EndpointKey::new(
-                removal.scope,
-                removal.client,
-                removal.dst,
-                removal.packet_lineage,
-            ))
-            .and_then(|entry| match entry.value() {
-                EndpointEntry::Retiring {
-                    io,
-                    native_terminal,
-                    ..
-                } if removal.matches(entry.value()) => {
-                    if !success && let Some(terminal) = native_terminal.get() {
-                        terminal.cleaned(false);
-                    }
-                    io.clone()
-                }
-                _ => None,
-            });
-        let acknowledged = success
-            && self.complete_removal(
+        if success {
+            self.complete_removal(
                 removal.scope,
                 removal.client,
                 removal.dst,
@@ -286,8 +258,24 @@ impl UdpEndpointPool {
                 removal.generation,
                 removal.packet_lineage,
             );
-        if let Some(io) = io {
-            io.close.finish(acknowledged);
+            return;
+        }
+        let key = EndpointKey::new(
+            removal.scope,
+            removal.client,
+            removal.dst,
+            removal.packet_lineage,
+        );
+        if let Some(entry) = self.endpoints.get(&key)
+            && removal.matches(entry.value())
+            && let EndpointEntry::Retiring { io, native_terminal, .. } = entry.value()
+        {
+            if let Some(terminal) = native_terminal.get() {
+                terminal.cleaned(false);
+            }
+            if let Some(io) = io {
+                io.close.finish(false);
+            }
         }
     }
     pub(crate) fn set_remove_sink(&self, tx: tokio::sync::mpsc::Sender<EndpointRemoval>) {
@@ -300,12 +288,7 @@ impl UdpEndpointPool {
             return;
         };
         let mut dirty = self.removal_dirty.lock();
-        dirty.retain(|removal| match tx.try_send(removal.clone()) {
-            Ok(()) => false,
-            Err(mpsc::error::TrySendError::Full(_)) | Err(mpsc::error::TrySendError::Closed(_)) => {
-                true
-            }
-        });
+        dirty.retain(|removal| tx.try_send(removal.clone()).is_err());
     }
 
     async fn drain_removal_dirty(&self) {
@@ -314,7 +297,8 @@ impl UdpEndpointPool {
         };
         let pending = std::mem::take(&mut *self.removal_dirty.lock());
         for removal in pending {
-            if tx.send(removal).await.is_err() {
+            if let Err(error) = tx.send(removal).await {
+                tracing::warn!(%error, "UDP removal sink closed while draining retirements");
                 break;
             }
         }
@@ -592,34 +576,29 @@ impl UdpEndpointPool {
         packet_lineage: Option<NonZeroU64>,
     ) -> bool {
         let key = EndpointKey::new(scope, client, dst, packet_lineage);
-        let removed = match self.endpoints.entry(key) {
-            dashmap::mapref::entry::Entry::Occupied(occupied)
-                if matches!(
-                    occupied.get(),
-                    EndpointEntry::Retiring { generation: found, owner: current, .. }
-                        if *found == generation && *current == owner
-                ) =>
-            {
-                if let EndpointEntry::Retiring {
-                    native_terminal, ..
-                } = occupied.get()
-                    && let Some(terminal) = native_terminal.get()
-                {
-                    terminal.cleaned(true);
-                }
-                // A late close must observe completion before the tombstone disappears.
-                if let EndpointEntry::Retiring { io: Some(io), .. } = occupied.get() {
-                    io.close.finish(true);
-                }
-                Some(occupied.remove())
-            }
-            _ => None,
+        let dashmap::mapref::entry::Entry::Occupied(occupied) = self.endpoints.entry(key) else {
+            return false;
         };
-        let removed = removed.is_some();
-        if removed && self.active_retirements.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let EndpointEntry::Retiring {
+            generation: found, owner: current, native_terminal, io, ..
+        } = occupied.get() else {
+            return false;
+        };
+        if *found != generation || *current != owner {
+            return false;
+        }
+        if let Some(terminal) = native_terminal.get() {
+            terminal.cleaned(true);
+        }
+        // A late close must observe completion before the tombstone disappears.
+        if let Some(io) = io {
+            io.close.finish(true);
+        }
+        occupied.remove();
+        if self.active_retirements.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.retirements_empty.notify_waiters();
         }
-        removed
+        true
     }
 
     /// Retire Ready and bound-Initializing mappings for a dead node.
@@ -751,9 +730,6 @@ impl UdpEndpointPool {
     pub(in crate::control) async fn wait_for_retirements(&self) -> bool {
         let wait = async {
             loop {
-                if self.active_retirements.load(Ordering::Acquire) == 0 {
-                    return;
-                }
                 let notified = self.retirements_empty.notified();
                 if self.active_retirements.load(Ordering::Acquire) == 0 {
                     return;
@@ -774,7 +750,6 @@ impl UdpEndpointPool {
         self.advance_initialization_epoch(true);
         let slow_tasks = {
             let mut tasks = self.slow_tasks.lock();
-            tasks.closed = true;
             std::mem::replace(&mut *tasks, TaskRegistry::closed())
         };
         {

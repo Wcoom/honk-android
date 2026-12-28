@@ -34,6 +34,13 @@ function data<T>(result: {data?: T; response: Response}): T {
   return result.data;
 }
 
+async function jsonBody<T>(request: Request, response: Response): Promise<T> {
+  const body = await response.json().catch(() => undefined);
+  if (body === undefined)
+    throw describe(clientError(response.status, 'empty_response', 'Response has no JSON body', 'ui.errNoJson'), request.method, request.url, response);
+  return body as T;
+}
+
 function accepted(result: {data?: Omit<OperationAccepted, 'retryAfter'>; response: Response}): OperationAccepted {
   return {...data(result), retryAfter: retryAfter(result.response)};
 }
@@ -408,28 +415,25 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
       ),
     coreUpdateStatus: async (refresh = false, signal) => {
       const url = resolveHref('/api/v1/x-honk/core/update' + (refresh ? '?refresh=1' : ''));
-      const response = await send(new Request(url, {headers, cache: 'no-store', signal}), undefined, false, refresh ? 30_000 : undefined);
+      const request = new Request(url, {headers, cache: 'no-store', signal});
+      const response = await send(request, undefined, false, refresh ? 30_000 : undefined);
       if (!response.ok) throw await responseError(response, 'GET');
-      const body = (await response.json()) as CoreUpdateStatus;
-      clock.note(body.observed_at);
+      const body = await jsonBody<CoreUpdateStatus>(request, response);
+      clock.note((body as {observed_at?: unknown} | null)?.observed_at);
       return body;
     },
     applyCoreUpdate: async (force = false, signal) => {
       const url = resolveHref('/api/v1/x-honk/core/update');
-      const response = await send(
-        new Request(url, {
-          method: 'POST',
-          headers: {...headers, 'Content-Type': 'application/json'},
-          body: JSON.stringify(force ? {force: true} : {}),
-          cache: 'no-store',
-          signal
-        }),
-        undefined,
-        true,
-        180_000
-      );
+      const request = new Request(url, {
+        method: 'POST',
+        headers: {...headers, 'Content-Type': 'application/json'},
+        body: JSON.stringify(force ? {force: true} : {}),
+        cache: 'no-store',
+        signal
+      });
+      const response = await send(request, undefined, true, 180_000);
       if (!response.ok) throw await responseError(response, 'POST');
-      return (await response.json()) as CoreUpdateApplyResult;
+      return jsonBody<CoreUpdateApplyResult>(request, response);
     },
     config: async signal => read(await client.GET('/api/v1/config', {signal})),
     validateConfig: async (body, signal) => read(await client.POST('/api/v1/config/validate', {body, signal})),

@@ -665,10 +665,11 @@ fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
     let gm = GroupManager::with_alive_set(&groups, &nodes, Some(alive.clone()));
     let mut ctx = context("scan", IpVersion::V4);
     let base = Instant::now();
+    let cap = super::super::model::capacity(100);
     for g in &groups {
         gm.selection_plan_for_target(&g.name, &ctx);
         let shard = gm.shard(&g.name, SelectionNetwork::Tcp).unwrap();
-        assert_eq!(shard.lock().hot.len(), 11);
+        assert_eq!(shard.lock().hot.len(), cap);
     }
     let mut s = Sim::new(1, SelectionNetwork::Tcp);
     s.at(0, move |_| {
@@ -689,7 +690,7 @@ fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
             .iter()
             .filter(|n| wave.wants(n.id, SelectionNetwork::Tcp))
             .count();
-        assert!((11..=13).contains(&physical));
+        assert!((cap..=cap + 2).contains(&physical));
         let mut calls = 0usize;
         let mut logical = 0usize;
         for g in &groups {
@@ -725,7 +726,7 @@ fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
                 ));
             }
         }
-        assert_eq!((logical, calls), (110, 11));
+        assert_eq!((logical, calls), (10 * cap, cap));
         assert!(logical >= 9 * calls);
         for (i, g) in groups.iter().enumerate() {
             let mut shard = gm.shard(&g.name, SelectionNetwork::Tcp).unwrap().lock();
@@ -2624,6 +2625,7 @@ fn direct_prefix_finishes_once_and_restarts_only_on_membership_change() {
         Tcp,
         Arc::default(),
     );
+    let cap = super::super::model::capacity(102);
     let mut seen = Vec::new();
     for i in 0..45 {
         if i == 20 {
@@ -2632,7 +2634,7 @@ fn direct_prefix_finishes_once_and_restarts_only_on_membership_change() {
             assert_eq!(s.shard().cold_init_remaining, before);
         }
         s.sweep(true, |s, w| {
-            let batch: Vec<_> = s.nodes[12..100]
+            let batch: Vec<_> = s.nodes[cap..100]
                 .iter()
                 .filter(|n| w.demands_custom("g", n.id))
                 .map(|n| n.id)
@@ -2644,7 +2646,7 @@ fn direct_prefix_finishes_once_and_restarts_only_on_membership_change() {
     }
     assert_eq!(
         seen,
-        nodes[12..100].iter().map(|n| n.id).collect::<Vec<_>>()
+        nodes[cap..100].iter().map(|n| n.id).collect::<Vec<_>>()
     );
     assert_eq!(s.shard().cold_init_remaining, 0);
     root.nodes.swap(15, 16);

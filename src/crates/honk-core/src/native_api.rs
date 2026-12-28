@@ -206,29 +206,28 @@ impl NativeState {
         core_update: core_update::CoreUpdateService,
     ) -> anyhow::Result<Self> {
         let published = control.published();
-        let (settings, geodata_file, clash_secret, data_dir) = {
+        let state_db = control.state_db();
+        let (settings, geodata_file, data_dir) = {
             let current = published.load();
             let config = &current.config;
+            for (api, secret) in [
+                ("native_api", &config.experimental.native_api.secret),
+                ("clash_api", &config.experimental.clash_api.secret),
+            ] {
+                if !secret.is_empty() && secret.len() < secrets::MIN_MASKED_SECRET {
+                    tracing::warn!(
+                        api,
+                        "listener secret shorter than {} bytes is not masked in native API responses",
+                        secrets::MIN_MASKED_SECRET
+                    );
+                }
+            }
             (
                 config.experimental.native_api.clone(),
                 config.assets.geodata.clone(),
-                config.experimental.clash_api.secret.clone(),
                 std::path::PathBuf::from(&config.global.data_dir),
             )
         };
-        for (api, secret) in [
-            ("native_api", &settings.secret),
-            ("clash_api", &clash_secret),
-        ] {
-            if !secret.is_empty() && secret.len() < secrets::MIN_MASKED_SECRET {
-                tracing::warn!(
-                    api,
-                    "listener secret shorter than {} bytes is not masked in native API responses",
-                    secrets::MIN_MASKED_SECRET
-                );
-            }
-        }
-        let state_db = control.state_db();
         // Password mode needs its record before the listener answers anything.
         let auth = if settings.password_auth {
             let db = state_db.clone();
@@ -255,17 +254,23 @@ impl NativeState {
         } else {
             None
         };
-        let subscription_db = state_db.clone();
-        if let Some(db) = subscription_db.as_ref()
-            && !observation.providers.has_auto_update()
-        {
-            let flag =
-                crate::subscription::SubscriptionSettings::load(Some(Arc::clone(db))).await?;
-            observation.providers.init_auto_update(flag);
+        if let Some(db) = &state_db {
+            if !observation.providers.has_auto_update() {
+                let flag =
+                    crate::subscription::SubscriptionSettings::load(Some(Arc::clone(db))).await?;
+                observation.providers.init_auto_update(flag);
+            }
+            observation
+                .settings
+                .load_persisted_modes(&observation, db)
+                .await?;
         }
-        let geodata = match state_db.clone() {
-            Some(db) => match geodata::Sources::open(db, &settings, &geodata_file) {
-                Ok(sources) => Some(Arc::new(sources)),
+        let geodata = match (&state_db, observation.geodata.get()) {
+            (Some(_), Some(sources)) => Some(Arc::clone(sources)),
+            (Some(db), None) => match geodata::Sources::open(Arc::clone(db), &settings, &geodata_file) {
+                Ok(sources) => Some(Arc::clone(
+                    observation.geodata.get_or_init(|| Arc::new(sources)),
+                )),
                 Err(error @ geodata::SourcesError::ScheduleUnavailable) => return Err(error.into()),
                 Err(geodata::SourcesError::Storage(error)) => {
                     tracing::warn!(
@@ -275,11 +280,12 @@ impl NativeState {
                     None
                 }
             },
-            None => None,
+            (None, _) => None,
         };
-        let cache = match (state_db, control.cache_db()) {
+        let cache = match (&state_db, control.cache_db()) {
             (Some(_), Some(cache)) => Some(cache),
             (Some(db), None) => {
+                let db = Arc::clone(db);
                 match tokio::task::spawn_blocking(move || crate::state::cache::CacheDb::open(db))
                     .await?
                 {
@@ -310,7 +316,7 @@ impl NativeState {
             auth,
             geodata,
             core_update: Arc::new(core_update),
-            subscription_db,
+            subscription_db: state_db,
             usage,
             ui: ui::load(&settings.ui).await?,
             settings,
@@ -612,13 +618,7 @@ async fn ui_fallback(
             .serve(request)
             .await;
     }
-    error(
-        StatusCode::NOT_FOUND,
-        ErrorCode::ResourceNotFound,
-        "Resource not found",
-        &id,
-    )
-    .into_response()
+    not_found(Extension(id)).await
 }
 
 fn error(status: StatusCode, code: ErrorCode, message: &'static str, id: &RequestId) -> ApiError {
@@ -786,7 +786,13 @@ struct Candidate {
     observed: Instant,
     started_at: SystemTime,
     tcp: bool,
+    deferred: Option<DeferredAttribution>,
     value: Connection,
+}
+
+struct DeferredAttribution {
+    known_chain: bool,
+    has_rule: bool,
 }
 impl PartialEq for Candidate {
     fn eq(&self, other: &Self) -> bool {
@@ -812,7 +818,9 @@ fn connection(
     entry: &ConnectionEntry,
     attribution: Option<&crate::connection_tracker::NativeAttribution>,
     full: bool,
+    defer: bool,
 ) -> Connection {
+    let immediate = attribution.filter(|_| !defer);
     Connection {
         id: entry.id,
         flow_id: entry.has_flow.then_some(entry.id),
@@ -824,11 +832,11 @@ fn connection(
         dst: full.then(|| entry.destination.to_string()),
         domain: full.then(|| entry.domain.clone()),
         outbound: entry.routed_outbound.clone(),
-        chain: attribution.map_or_else(Vec::new, |item| item.chain.clone()),
-        chain_source: attribution.map_or("unknown", |item| item.chain_source),
-        rule_id: attribution.and_then(|item| item.rule_id.clone()),
-        rule_expression: attribution.and_then(|item| item.rule_expression.clone()),
-        rule_source: attribution
+        chain: immediate.map_or_else(Vec::new, |item| item.chain.clone()),
+        chain_source: immediate.map_or("unknown", |item| item.chain_source),
+        rule_id: immediate.and_then(|item| item.rule_id.clone()),
+        rule_expression: immediate.and_then(|item| item.rule_expression.clone()),
+        rule_source: immediate
             .map_or(crate::observe::vocab::RuleSource::Unknown, |item| {
                 item.rule_source
             }),
@@ -851,6 +859,8 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
     let mut total_tcp = 0;
     let mut total_udp = 0;
     let mut selected: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit);
+    let flows = &state.observation.core.flows;
+    let recording = flows.recording();
     state.tracker.visit_native(|entry, attribution| {
         let tcp = match entry.network {
             "tcp" => true,
@@ -874,39 +884,74 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
             }
             selected.pop();
         }
+        let deferred = attribution
+            .filter(|_| recording && entry.has_flow)
+            .map(|item| DeferredAttribution {
+                known_chain: item.chain_source != "unknown",
+                has_rule: item.rule_id.is_some(),
+            });
         selected.push(Candidate {
             observed: entry.start_time,
             started_at: entry.started_at,
             tcp,
-            value: connection(entry, attribution, full),
+            value: connection(entry, attribution, full, deferred.is_some()),
+            deferred,
         });
     });
     let truncated = total_tcp + total_udp > selected.len() as u64;
-    let mut tcp = Vec::new();
-    let mut udp = Vec::new();
-    for mut entry in selected.into_sorted_vec() {
-        // A tracker guard must be released before reading the flow recorder.
+    let mut selected = selected.into_sorted_vec();
+    let mut fallback = HashMap::new();
+    // Never hold the tracker guard and the recorder lock together.
+    for entry in &mut selected {
         let value = &mut entry.value;
-        let found = value.flow_id.as_ref().and_then(|id| {
-            state.observation.core.flows.with_summary(id, |summary| {
-                if summary.chain_source != "unknown" || value.chain_source == "unknown" {
-                    value.chain.clone_from(&summary.chain);
+        let mut use_chain = entry.deferred.is_some();
+        let mut use_rule = entry.deferred.is_some();
+        let started_at = value.flow_id.filter(|_| recording).and_then(|id| {
+            flows.with_summary(&id, |summary| {
+                use_chain = summary.chain_source == "unknown"
+                    && entry.deferred.as_ref().is_some_and(|item| item.known_chain);
+                use_rule = summary.rule_id.is_none()
+                    && entry.deferred.as_ref().is_some_and(|item| item.has_rule);
+                if !use_chain {
+                    value.chain = summary.chain.clone();
                     value.chain_source = summary.chain_source;
                 }
-                if summary.rule_id.is_some() || value.rule_id.is_none() {
-                    value.rule_id.clone_from(&summary.rule_id);
-                    value.rule_expression.clone_from(&summary.rule_expression);
+                if !use_rule {
+                    value.rule_id = summary.rule_id.clone();
+                    value.rule_expression = summary.rule_expression.clone();
                     value.rule_source = summary.rule_source;
                 }
-                if summary.domain_source.is_some() {
-                    value.domain_source = summary.domain_source;
-                }
-                value.started_at = Some(summary.started_at.clone());
+                value.domain_source = summary.domain_source.or(value.domain_source);
+                summary.started_at.clone()
             })
         });
-        if found.is_none() {
-            value.started_at = Some(timestamp(entry.started_at));
+        value.started_at = Some(started_at.unwrap_or_else(|| timestamp(entry.started_at)));
+        if use_chain || use_rule {
+            fallback.insert(value.id, (value, use_chain, use_rule));
         }
+    }
+    // Admission strings are borrowed only inside visit_native. Revisit the tracker
+    // only for selected rows whose flow is missing or lacks attribution.
+    if !fallback.is_empty() {
+        state.tracker.visit_native(|entry, attribution| {
+            let Some((value, use_chain, use_rule)) = fallback.remove(&entry.id) else {
+                return;
+            };
+            let Some(item) = attribution else { return };
+            if use_chain {
+                value.chain = item.chain.clone();
+                value.chain_source = item.chain_source;
+            }
+            if use_rule {
+                value.rule_id = item.rule_id.clone();
+                value.rule_expression = item.rule_expression.clone();
+                value.rule_source = item.rule_source;
+            }
+        });
+    }
+    let mut tcp = Vec::new();
+    let mut udp = Vec::new();
+    for entry in selected {
         if entry.tcp {
             tcp.push(entry.value);
         } else {

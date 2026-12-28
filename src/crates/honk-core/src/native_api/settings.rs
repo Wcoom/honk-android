@@ -13,6 +13,81 @@ impl SubscriptionSettings {
 use crate::subscription::SubscriptionSettings;
 use tokio::time::{Duration, Instant};
 
+const RECORDING_SETTINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS recording_settings (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecordingSettings {
+    flows: RecorderMode,
+    logs: RecorderMode,
+    dns_log: RecorderMode,
+}
+
+impl RecordingSettings {
+    fn from_modes(modes: [RecorderMode; 3]) -> Self {
+        Self {
+            flows: modes[0],
+            logs: modes[1],
+            dns_log: modes[2],
+        }
+    }
+
+    fn into_modes(self) -> [RecorderMode; 3] {
+        [self.flows, self.logs, self.dns_log]
+    }
+
+    async fn load(
+        db: Option<Arc<crate::state::StateDb>>,
+    ) -> anyhow::Result<Option<[RecorderMode; 3]>> {
+        let Some(db) = db else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<[RecorderMode; 3]>> {
+            use rusqlite::OptionalExtension as _;
+            let connection = db.strict();
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recording_settings')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            let record: Option<String> = connection
+                .query_row(
+                    "SELECT record FROM recording_settings WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match record {
+                Some(raw) => match serde_json::from_str::<Self>(&raw) {
+                    Ok(parsed) => Ok(Some(parsed.into_modes())),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "ignoring invalid persisted recording settings in state db"
+                        );
+                        Ok(None)
+                    }
+                },
+                None => Ok(None),
+            }
+        })
+        .await?
+    }
+
+    fn store(self, connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let record = serde_json::to_string(&self).expect("recording settings serialize");
+        connection.execute_batch(RECORDING_SETTINGS_DDL)?;
+        connection.execute(
+            "INSERT INTO recording_settings (id, record) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET record = excluded.record",
+            [record],
+        )?;
+        Ok(())
+    }
+}
+
 use axum::{
     Json,
     extract::Request,
@@ -108,6 +183,7 @@ impl Demand {
 
 #[derive(Clone, Copy)]
 struct Values {
+    stopped: bool,
     level: Level,
     /// Identifies the manual level also applied to the console and file filters.
     level_version: Option<Uuid>,
@@ -118,12 +194,14 @@ struct Values {
     overridden: bool,
     allowed: [bool; 3],
     modes: [RecorderMode; 3],
+    persisted_modes: Option<[RecorderMode; 3]>,
     attached: bool,
     demand: Demand,
 }
 impl Values {
     fn configured(config: &Config) -> Self {
         Self {
+            stopped: false,
             level: Level::configured(&config.global.log_level),
             level_version: None,
             logs: super::logs::MAX_RECORDS,
@@ -141,6 +219,7 @@ impl Values {
             } else {
                 RecorderMode::Auto
             }; 3],
+            persisted_modes: None,
             attached: false,
             demand: Demand::NONE,
         }
@@ -183,19 +262,20 @@ impl Values {
     }
     fn apply_recording(self, owner: &NativeObservation) {
         let active = self.active();
-        if self.events_active() {
+        let events_active = self.events_active();
+        if events_active {
             owner.events.set_recording(true);
         }
         owner.core.flows.set_recording(active[0]);
         owner.logs.set_recording(active[1]);
         owner.dns.recorder.set_recording(active[2]);
-        if !self.events_active() {
+        if !events_active {
             owner.events.set_recording(false);
         }
         owner
             .core
             .trace
-            .set(crate::observe::TraceMask::EVENTS, self.events_active());
+            .set(crate::observe::TraceMask::EVENTS, events_active);
     }
 }
 
@@ -241,11 +321,10 @@ impl Drop for StreamLease {
 
 pub(crate) struct Settings {
     values: Mutex<Values>,
-    /// Serializes PATCHes across their durable commit, which runs unlocked.
+    /// Held by the blocking commit even if the HTTP request is cancelled.
     gate: Arc<tokio::sync::Mutex<()>>,
     // General attachment and each diagnostic demand expire independently.
     attachment: Arc<Mutex<[Attachment; 4]>>,
-    stopped: std::sync::atomic::AtomicBool,
 }
 impl Settings {
     pub(crate) fn new(config: &Config) -> Self {
@@ -253,20 +332,46 @@ impl Settings {
             values: Mutex::new(Values::configured(config)),
             gate: Arc::default(),
             attachment: Arc::new(Mutex::new(std::array::from_fn(|_| Attachment::default()))),
-            stopped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    pub(super) async fn load_persisted_modes(
+        &self,
+        owner: &NativeObservation,
+        db: &Arc<crate::state::StateDb>,
+    ) -> anyhow::Result<()> {
+        // A second listener must not publish an old snapshot over a concurrent PATCH.
+        let _gate = self.gate.lock().await;
+        if let Some(modes) = RecordingSettings::load(Some(Arc::clone(db))).await? {
+            self.init_persisted_modes(owner, modes);
+        }
+        Ok(())
+    }
+    fn init_persisted_modes(
+        &self,
+        owner: &NativeObservation,
+        modes: [RecorderMode; 3],
+    ) {
+        let mut current = self.values.lock();
+        if current.stopped {
+            return;
+        }
+        current.persisted_modes = Some(modes);
+        current.modes = modes;
+        current.apply_recording(owner);
     }
     pub(crate) fn activate(&self, owner: &NativeObservation, config: &Config) {
         let mut current = self.values.lock();
+        if current.stopped {
+            return;
+        }
         let mut next = Values::configured(config);
         next.allowed = current.allowed;
-        next.attached =
-            current.attached && !self.stopped.load(std::sync::atomic::Ordering::Acquire);
-        next.demand = if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
-            Demand::NONE
-        } else {
-            current.demand
-        };
+        next.persisted_modes = current.persisted_modes;
+        if let Some(modes) = current.persisted_modes {
+            next.modes = modes;
+        }
+        next.attached = current.attached;
+        next.demand = current.demand;
         next.apply(owner);
         *current = next;
         drop(current);
@@ -308,12 +413,13 @@ impl Settings {
     }
     pub(crate) fn renew(&self, owner: &NativeObservation, demand: Demand) {
         let mut current = self.values.lock();
-        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        if current.stopped {
             return;
         }
         let mut attachments = self.attachment.lock();
+        let deadline = Instant::now() + Duration::from_secs(60);
         for index in demand.attachments() {
-            attachments[index].deadline = Some(Instant::now() + Duration::from_secs(60));
+            attachments[index].deadline = Some(deadline);
         }
         drop(attachments);
         self.refresh(&mut current, owner);
@@ -328,7 +434,7 @@ impl Settings {
     fn refresh(&self, current: &mut Values, owner: &NativeObservation) {
         let [attached, flows, logs, dns_log] = {
             let attachment = self.attachment.lock();
-            let running = !self.stopped.load(std::sync::atomic::Ordering::Acquire);
+            let running = !current.stopped;
             let now = Instant::now();
             std::array::from_fn(|index| running && attachment[index].active(now))
         };
@@ -350,10 +456,10 @@ impl Settings {
 
     pub(crate) fn shutdown(&self, owner: &NativeObservation) {
         let mut current = self.values.lock();
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::Release);
+        current.stopped = true;
         current.attached = false;
         current.demand = Demand::NONE;
+        current.persisted_modes = None;
         current.modes = [RecorderMode::Off; 3];
         current.apply_recording(owner);
     }
@@ -365,7 +471,7 @@ impl Settings {
     ) -> Result<super::events::Subscription, ApiError> {
         let mut current = self.values.lock();
         let mut stream = admit()?;
-        if !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        if !current.stopped {
             let mut attachments = self.attachment.lock();
             for index in demand.attachments() {
                 attachments[index].streams += 1;
@@ -387,18 +493,16 @@ impl Settings {
         patch: Patch,
         id: &RequestId,
     ) -> Result<Value, ApiError> {
-        self.check(settings, patch, id)?;
-        self.land(owner, settings, patch, None, id)
+        self.land(owner, settings, patch, None, None, id)
     }
 
-    /// The values `patch` yields over `current`, and whether it names a
-    /// recorder or setting the configuration does not advertise.
+    /// Validate the entire patch before publishing any of its fields.
     fn staged(
         current: Values,
         settings: &honk_config::experimental::NativeApiConfig,
         patch: Patch,
         id: &RequestId,
-    ) -> Result<(Values, bool), ApiError> {
+    ) -> Result<Values, ApiError> {
         let mut next = current;
         // A bound or schema error is 400 even when the same patch also names
         // an unadvertised field, so 422 waits until every value is checked.
@@ -466,7 +570,10 @@ impl Settings {
                 next.modes[index] = mode;
             }
         }
-        Ok((next, unadvertised))
+        if unadvertised {
+            return Err(unsupported(id));
+        }
+        Ok(next)
     }
 
     /// Rejects `patch` that is invalid or unadvertised now, before anything is stored.
@@ -477,27 +584,33 @@ impl Settings {
         id: &RequestId,
     ) -> Result<(), ApiError> {
         let current = self.values.lock();
-        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        if current.stopped {
             return Err(invalid(id));
         }
-        if Self::staged(*current, settings, patch, id)?.1 {
-            return Err(unsupported(id));
-        }
-        Ok(())
+        Self::staged(*current, settings, patch, id).map(|_| ())
     }
 
-    /// Applies a patch that `check` accepted, over the values as they are now.
-    /// A recorder that a reload disallowed meanwhile stays gated by `allowed`.
+    /// The PATCH gate excludes other writers. Keep reload and shutdown on the
+    /// same side of the recording commit as the log-level precondition.
     fn land(
         &self,
         owner: &NativeObservation,
         settings: &honk_config::experimental::NativeApiConfig,
         patch: Patch,
         if_match: Option<&IfMatch>,
+        persist_db: Option<&crate::state::StateDb>,
         id: &RequestId,
     ) -> Result<Value, ApiError> {
+        // Wait for other DB users before taking the recorder lock, never across an await.
+        let connection = persist_db
+            .filter(|_| {
+                patch.record_flows.is_some()
+                    || patch.record_logs.is_some()
+                    || patch.record_dns_log.is_some()
+            })
+            .map(|db| db.strict());
         let mut current = self.values.lock();
-        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        if current.stopped {
             return Err(super::error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::TemporarilyUnavailable,
@@ -505,12 +618,11 @@ impl Settings {
                 id,
             ));
         }
-        let (mut next, _) = Self::staged(*current, settings, patch, id)?;
+        let mut next = Self::staged(*current, settings, patch, id)?;
         if let Some(condition) = if_match
-            && !current.level_version.is_some_and(|version| {
-                let version = version.to_string();
-                condition.matches(&version)
-            })
+            && !current
+                .level_version
+                .is_some_and(|version| condition.matches(&version.to_string()))
         {
             return Err(super::error(
                 StatusCode::PRECONDITION_FAILED,
@@ -518,6 +630,15 @@ impl Settings {
                 "The log level override is no longer current",
                 id,
             ));
+        }
+        if let Some(connection) = connection {
+            RecordingSettings::from_modes(next.modes)
+                .store(&connection)
+                .map_err(|error| {
+                    tracing::warn!(%error, "failed to persist recording settings");
+                    unavailable(id)
+                })?;
+            next.persisted_modes = Some(next.modes);
         }
         if patch.log.is_some_and(|log| log.level.is_some()) {
             next.level_version = Some(Uuid::new_v4());
@@ -584,11 +705,10 @@ pub(super) async fn get(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
-    let active = state.published.load().config.clone();
     Ok(Json(with_stored_settings(
         state,
         state.observation.settings.snapshot(),
-        &active,
+        &state.published.load().config,
     ))
     .into_response())
 }
@@ -610,7 +730,7 @@ fn with_stored_settings(state: &NativeState, mut value: Value, active: &Config) 
 }
 
 pub(super) async fn patch(
-    state: &NativeState,
+    state: &Arc<NativeState>,
     request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
@@ -620,13 +740,9 @@ pub(super) async fn patch(
     let bytes = super::body::buffered(request.into_body()).await;
     let mut value = super::body::value(&bytes, || invalid(id))?;
     let object = value.as_object_mut().ok_or_else(|| invalid(id))?;
-    if (object.contains_key("geodata") || object.contains_key("subscriptions"))
-        && !state
-            .observation
-            .configuration
-            .profile
-            .credentialed(&state.settings)
-    {
+    let credentialed = state.observation.configuration.profile.credentialed(&state.settings);
+    let persistent = object.contains_key("geodata") || object.contains_key("subscriptions");
+    if persistent && !credentialed {
         return Err(super::error(
             StatusCode::FORBIDDEN,
             ErrorCode::PermissionDenied,
@@ -635,9 +751,7 @@ pub(super) async fn patch(
         ));
     }
     if if_match.is_some()
-        && (object.contains_key("geodata")
-            || object.contains_key("subscriptions")
-            || object.get("log").and_then(|log| log.get("level")).is_none())
+        && (persistent || object.get("log").and_then(|log| log.get("level")).is_none())
     {
         return Err(invalid(id));
     }
@@ -674,7 +788,7 @@ pub(super) async fn patch(
             .values()
             .filter_map(Value::as_object)
             .any(|object| object.values().any(Value::is_null))
-        || (!others && geodata.is_none() && subscriptions.is_none())
+        || (!others && !persistent)
     {
         return Err(invalid(id));
     }
@@ -683,10 +797,10 @@ pub(super) async fn patch(
         .await;
     let staged: Option<Patch> = if others {
         let patch: Patch = super::body::decode_value(value, "", || invalid(id))?;
-        state
-            .observation
-            .settings
-            .check(&state.settings, patch, id)?;
+        // Only a mixed PATCH needs validation before committing other stores.
+        if persistent {
+            state.observation.settings.check(&state.settings, patch, id)?;
+        }
         Some(patch)
     } else {
         None
@@ -708,31 +822,27 @@ pub(super) async fn patch(
             Some((sources, patch))
         }
     };
-    let owner = Arc::clone(&state.observation);
-    let config = state.settings.clone();
+    let commit = Arc::clone(state);
     let request_id = id.clone();
-    let unavailable = |id: &RequestId| {
-        super::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::TemporarilyUnavailable,
-            "Persistent runtime settings could not be stored",
-            id,
-        )
-    };
     // The commit and the in-memory landing run to completion on a blocking
     // thread even if this request is dropped, and keep the gate until then.
     let settings = tokio::task::spawn_blocking(move || {
         let _gate = gate;
+        let owner = &commit.observation;
         let geodata_stored = stored.is_some();
         if let Some((sources, patch)) = stored {
             sources.apply(patch).map_err(|error| match error {
                 super::geodata::SourcesError::ScheduleUnavailable => invalid(&request_id),
-                super::geodata::SourcesError::Storage(_) => unavailable(&request_id),
+                super::geodata::SourcesError::Storage(error) => {
+                    tracing::warn!(%error, "failed to store geodata settings");
+                    unavailable(&request_id)
+                }
             })?;
         }
         let subscriptions_stored = subscriptions.is_some();
         if let Some((db, patch)) = subscriptions {
-            patch.store(&db).map_err(|_| {
+            patch.store(&db).map_err(|cause| {
+                tracing::warn!(%cause, "failed to store subscription settings");
                 let error = unavailable(&request_id);
                 if geodata_stored {
                     error.with_details(json!({"geodata_stored":true}))
@@ -745,7 +855,14 @@ pub(super) async fn patch(
         match staged {
             Some(patch) => owner
                 .settings
-                .land(&owner, &config, patch, if_match.as_ref(), &request_id)
+                .land(
+                    owner,
+                    &commit.settings,
+                    patch,
+                    if_match.as_ref(),
+                    commit.subscription_db.as_deref().filter(|_| credentialed),
+                    &request_id,
+                )
                 .map_err(|error| match (geodata_stored, subscriptions_stored) {
                     (false, false) => error,
                     (true, false) => error.with_details(json!({"geodata_stored": true})),
@@ -758,9 +875,20 @@ pub(super) async fn patch(
         }
     })
     .await
-    .map_err(|_| unavailable(id))??;
-    let active = state.published.load().config.clone();
-    Ok(Json(with_stored_settings(state, settings, &active)).into_response())
+    .map_err(|error| {
+        tracing::error!(%error, "runtime settings commit worker failed");
+        unavailable(id)
+    })??;
+    Ok(Json(with_stored_settings(state, settings, &state.published.load().config)).into_response())
+}
+
+fn unavailable(id: &RequestId) -> ApiError {
+    super::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::TemporarilyUnavailable,
+        "Persistent runtime settings could not be stored",
+        id,
+    )
 }
 
 fn invalid(id: &RequestId) -> ApiError {

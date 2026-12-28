@@ -140,13 +140,12 @@ pub unsafe extern "C" fn honk_normalize_process_name(
     let mut state =
         core::mem::MaybeUninit::<honk_ebpf_common::routing_policy::ProcessNameNormalizer>::uninit();
     unsafe { honk_ebpf_common::conn::zero_in_place_volatile(state.as_mut_ptr()) };
-    let mut state = unsafe { state.assume_init() };
     for _ in 0..16 {
-        if unsafe { honk_normalize_process_step(&mut state, input, output) } != 0 {
+        if unsafe { honk_normalize_process_step(state.as_mut_ptr(), input, output) } != 0 {
             break;
         }
     }
-    state.normalized_len() as u32
+    unsafe { (*state.as_ptr()).normalized_len() as u32 }
 }
 
 /// Bounded inline process-name normalizer for `compat-5x` (zero bpf2bpf subprog
@@ -428,8 +427,24 @@ pub fn capture(
     if id == ROUTE_TRACE_LOST {
         return id;
     }
-    // Copy the initialized tuple padding as well as its fields.
-    unsafe { core::ptr::copy_nonoverlapping(tuple, &mut witness.tuple, 1) };
+    // Copy the initialized tuple padding as well as its fields without allowing
+    // LLVM to lower the fixed-size ABI copy to a memcpy in the TC caller.
+    unsafe {
+        let dst = &raw mut witness.tuple;
+        let src_ip = core::ptr::addr_of_mut!((*dst).src_ip) as *mut u64;
+        core::ptr::write_volatile(src_ip, tuple.src_ip.u6_addr64[0]);
+        core::ptr::write_volatile(src_ip.add(1), tuple.src_ip.u6_addr64[1]);
+        let dst_ip = core::ptr::addr_of_mut!((*dst).dst_ip) as *mut u64;
+        core::ptr::write_volatile(dst_ip, tuple.dst_ip.u6_addr64[0]);
+        core::ptr::write_volatile(dst_ip.add(1), tuple.dst_ip.u6_addr64[1]);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).src_port), tuple.src_port);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).dst_port), tuple.dst_port);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*dst).l4proto), tuple.l4proto);
+        let padding = core::ptr::addr_of_mut!((*dst).padding) as *mut u8;
+        core::ptr::write_volatile(padding, 0);
+        core::ptr::write_volatile(padding.add(1), 0);
+        core::ptr::write_volatile(padding.add(2), 0);
+    }
     witness.capture_id = id;
     witness.decision_token = token;
     witness.observed_ns = unsafe { aya_ebpf_bindings::helpers::bpf_ktime_get_ns() };
@@ -480,7 +495,15 @@ pub fn build_input(
     input.dscp = tuples.dscp as u32;
     input.is_wan = is_wan as u32;
     if let Some(mac) = mac {
-        input.mac[10..].copy_from_slice(mac);
+        let dst = unsafe { input.mac.as_mut_ptr().add(10) };
+        unsafe {
+            core::ptr::write_volatile(dst, mac[0]);
+            core::ptr::write_volatile(dst.add(1), mac[1]);
+            core::ptr::write_volatile(dst.add(2), mac[2]);
+            core::ptr::write_volatile(dst.add(3), mac[3]);
+            core::ptr::write_volatile(dst.add(4), mac[4]);
+            core::ptr::write_volatile(dst.add(5), mac[5]);
+        }
         input.flags = ROUTING_INPUT_MAC_PRESENT;
     }
 }

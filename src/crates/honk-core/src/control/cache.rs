@@ -32,13 +32,6 @@ impl StateTick {
     }
 }
 
-impl Drop for StateTick {
-    fn drop(&mut self) {
-        // The outer task retains its blocking write until it finishes.
-        self.stop.take();
-    }
-}
-
 impl ControlPlane {
     /// Open the cache tables of the state database, import a legacy
     /// `cache.db`, restore and persist Selector choices and delay samples, and
@@ -51,28 +44,27 @@ impl ControlPlane {
         state: Option<Arc<StateDb>>,
         legacy: Option<crate::state::import::LegacyCache>,
     ) {
-        let cache_cfg = self.published.load().config.experimental.cache_file.clone();
         let Some(state) = state else {
             return;
         };
+        let current = self.published.load();
+        let config = &current.config;
+        let cache_cfg = &config.experimental.cache_file;
         self.state_db = Some(Arc::clone(&state));
         if !cache_cfg.stores_selections() {
             self.start_state_tick(state, None);
             return;
         }
         if let Some(legacy) = legacy {
-            let scope = {
-                let config = self.published.load().config.clone();
-                crate::state::import::ImportScope {
-                    selector_groups: config
-                        .groups
-                        .iter()
-                        .filter(|group| group.policy == GroupPolicy::Selector)
-                        .map(|group| group.name.clone())
-                        .collect(),
-                    nodes: config.nodes.iter().map(|node| node.name.clone()).collect(),
-                    clash: crate::state::startup::clash_owner_active(&config),
-                }
+            let scope = crate::state::import::ImportScope {
+                selector_groups: config
+                    .groups
+                    .iter()
+                    .filter(|group| group.policy == GroupPolicy::Selector)
+                    .map(|group| group.name.clone())
+                    .collect(),
+                nodes: config.nodes.iter().map(|node| node.name.clone()).collect(),
+                clash: crate::state::startup::clash_owner_active(config),
             };
             crate::state::import::import_cache_db(&state, &legacy, &scope);
         }
@@ -96,10 +88,8 @@ impl ControlPlane {
         // Restore persisted selector choices before wiring the persist
         // callback so restoration does not rewrite the same values.
         {
-            let current = self.published.load();
-            let groups = &current.config.groups;
             let group_manager = &current.group_manager;
-            for group in groups
+            for group in config.groups
                 .iter()
                 .filter(|group| group.policy == GroupPolicy::Selector)
             {
@@ -107,24 +97,28 @@ impl ControlPlane {
                     honk_outbound::group::SelectionNetwork::Tcp,
                     honk_outbound::group::SelectionNetwork::Udp,
                 ] {
-                    if let Some(Ok(member)) = db.load_network_selector(&group.name, network)
-                        && let Ok(update) = group_manager.publish_selector_choice(
-                            &group.name,
-                            &member,
-                            network.into(),
-                        )
-                    {
-                        update
+                    let member = match db.load_network_selector(&group.name, network) {
+                        Some(Ok(member)) => member,
+                        Some(Err(error)) => {
+                            warn!(%error, group = %group.name, ?network, "invalid cached selector");
+                            continue;
+                        }
+                        None => continue,
+                    };
+                    match group_manager.publish_selector_choice(&group.name, &member, network.into()) {
+                        Ok(update) => update
                             .without_probe_wake()
-                            .run_callbacks_without_interrupt();
+                            .run_callbacks_without_interrupt(),
+                        Err(error) => {
+                            debug!(%error, group = %group.name, ?network, "ignoring stale selector choice");
+                        }
                     }
                 }
             }
         }
 
         let db_cb = db.clone();
-        self.published
-            .load()
+        current
             .group_manager
             .set_persist_callback(Some(Arc::new(move |group, network, member| {
                 db_cb.save_network_selector(group, network, member);
@@ -141,14 +135,11 @@ impl ControlPlane {
             // Delay samples are keyed by node name; resolve them onto this
             // generation's NodeIds — samples for nodes no longer configured
             // are dropped.
-            let id_by_name: std::collections::HashMap<String, uuid::Uuid> = {
-                let config = self.published.load().config.clone();
-                config
-                    .nodes
-                    .iter()
-                    .map(|n| (n.name.clone(), n.id))
-                    .collect()
-            };
+            let id_by_name: std::collections::HashMap<_, _> = config
+                .nodes
+                .iter()
+                .map(|n| (n.name.as_str(), n.id))
+                .collect();
             let mut restored = 0usize;
             for (node, delay_ms, measured_at) in samples {
                 let Some(node_id) = id_by_name.get(node.as_str()).copied() else {
@@ -175,15 +166,7 @@ impl ControlPlane {
             let service = self.dns_controller.dns_service();
             let resources = service.resources();
             let persister = crate::dns::persist::DnsCachePersister::spawn(db.clone());
-            if self
-                .published
-                .load()
-                .config
-                .dns
-                .cache
-                .policy
-                .is_none_or(|p| p.persist)
-            {
+            if config.dns.cache.policy.is_none_or(|p| p.persist) {
                 match persister
                     .restore(resources.cache.clone(), resources.pipeline.clone())
                     .await
@@ -217,77 +200,88 @@ impl ControlPlane {
         let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let mut missing = Missing::default();
-            let mut last_samples: Vec<(String, u64, u64)> = Vec::new();
-            let mut ticks_since_maint: u32 = 5;
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            interval.tick().await;
+            let mut last_samples = Vec::new();
+            let mut last_config = std::sync::Weak::new();
+            let mut ticks_since_maint = 5;
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                let (live, owners, names) = {
-                    let config = &published.load().config;
-                    (
-                        Live::of(config),
-                        TickOwners {
-                            store_dns: config.experimental.cache_file.stores_dns(),
-                            store_subscribe: config.global.store_subscribe,
-                        },
-                        config
-                            .nodes
-                            .iter()
-                            .map(|n| (n.id, n.name.clone()))
-                            .collect::<std::collections::HashMap<uuid::Uuid, String>>(),
-                    )
-                };
-                let mut current_samples: Vec<(String, u64, u64)> = if db.is_some() {
-                    alive
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    _ = interval.tick() => {}
+                }
+                ticks_since_maint += 1;
+                let current = published.load();
+                let config = &current.config;
+                let samples_changed = db.is_some() && {
+                    // Compare by ID at persisted precision. A reload can rename an
+                    // unchanged sample, so the config identity is part of the key.
+                    let mut samples: Vec<_> = alive
                         .store()
                         .latency_snapshot()
                         .into_iter()
-                        .filter_map(|(node_id, latency, at)| {
+                        .map(|(id, latency, at)| {
                             let measured_at = at
                                 .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            Some((
-                                names.get(&node_id)?.clone(),
-                                latency.as_millis() as u64,
-                                measured_at,
-                            ))
+                                .unwrap_or_default()
+                                .as_secs();
+                            (id, latency.as_millis() as u64, measured_at)
                         })
+                        .collect();
+                    samples.sort_unstable_by_key(|sample| sample.0);
+                    let changed = samples != last_samples
+                        || !std::ptr::eq(last_config.as_ptr(), Arc::as_ptr(config));
+                    last_samples = samples;
+                    changed
+                };
+                if !samples_changed && ticks_since_maint < 5 {
+                    continue;
+                }
+                ticks_since_maint = 0;
+                let samples_to_write = if samples_changed && !last_samples.is_empty() {
+                    let names: std::collections::HashMap<_, _> = config
+                        .nodes
+                        .iter()
+                        .map(|node| (node.id, node.name.as_str()))
+                        .collect();
+                    last_samples
+                        .iter()
+                        .filter_map(|(id, delay, at)| Some((names.get(id)?.to_string(), *delay, *at)))
                         .collect()
                 } else {
                     Vec::new()
                 };
-                current_samples.sort_by(|a, b| a.0.cmp(&b.0));
-                let samples_changed = current_samples != last_samples;
-                ticks_since_maint = ticks_since_maint.saturating_add(1);
-                if samples_changed || ticks_since_maint >= 5 {
-                    let samples_to_write = if samples_changed {
-                        last_samples = current_samples.clone();
-                        current_samples
-                    } else {
-                        Vec::new()
-                    };
-                    ticks_since_maint = 0;
-                    let (state, db) = (Arc::clone(&state), db.clone());
-                    missing = tokio::task::spawn_blocking(move || {
-                        maintenance_tick(
-                            &state,
-                            db.as_deref(),
-                            &live,
-                            samples_to_write,
-                            &mut missing,
-                            owners,
-                            unix_now(),
-                        );
-                        missing
-                    })
-                    .await
-                    .unwrap_or_default();
-                }
-                tokio::select! {
-                    _ = &mut stop => break,
-                    _ = interval.tick() => {}
-                }
+                let live = Live::of(config);
+                let owners = TickOwners {
+                    store_dns: config.experimental.cache_file.stores_dns(),
+                    store_subscribe: config.global.store_subscribe,
+                };
+                let (state, db) = (Arc::clone(&state), db.clone());
+                missing = match tokio::task::spawn_blocking(move || {
+                    maintenance_tick(
+                        &state,
+                        db.as_deref(),
+                        &live,
+                        samples_to_write,
+                        &mut missing,
+                        owners,
+                        unix_now(),
+                    );
+                    missing
+                })
+                .await
+                {
+                    Ok(updated) => {
+                        last_config = Arc::downgrade(config);
+                        updated
+                    }
+                    Err(error) => {
+                        warn!(%error, "state db maintenance task failed");
+                        last_config = std::sync::Weak::new();
+                        Missing::default()
+                    }
+                };
             }
         });
         self.state_tick.stop = Some(stop_tx);

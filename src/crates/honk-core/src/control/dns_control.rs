@@ -97,9 +97,9 @@ impl std::fmt::Debug for DnsAdmissionError {
 }
 
 impl DnsAdmissionError {
-    fn closed() -> Self {
+    fn without_udp_reply(error: TryAcquireError) -> Self {
         Self {
-            error: TryAcquireError::Closed,
+            error,
             udp_reply: None,
         }
     }
@@ -129,14 +129,10 @@ impl DnsController {
     pub fn new(
         resources: Arc<DnsResources>,
         ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
-        _router: Arc<RwLock<Router>>,
+        router: Arc<RwLock<Router>>,
         udp_query_limit: usize,
     ) -> Self {
-        let config = honk_config::Config::default();
-        let runtime_router = Arc::new(
-            Router::from_config(&config.routing)
-                .unwrap_or_else(|_| Router::new(&[], "direct").unwrap()),
-        );
+        let runtime_router = Arc::new(router.try_read().expect("test router is unlocked").clone());
         let runtime = crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
             generation: crate::dns::runtime::RuntimeGeneration::new(0),
             resources,
@@ -175,13 +171,10 @@ impl DnsController {
         projects_tc_domain_map: bool,
         udp_query_limit: usize,
     ) -> Self {
-        let snapshot = {
-            let runtime = dns_service
-                .provider()
-                .unwrap_or_else(|| unreachable!("controller requires runtime DNS service"))
-                .current();
-            Arc::clone(runtime.routing_projection())
-        };
+        let snapshot = dns_service
+            .provider()
+            .expect("controller requires runtime DNS service")
+            .with_current(|runtime| Arc::clone(runtime.routing_projection()));
         let routing_projection = crate::dns::projection::RoutingProjection::spawn(
             ebpf,
             snapshot,
@@ -208,7 +201,7 @@ impl DnsController {
     pub(crate) fn runtime_provider(&self) -> Arc<crate::dns::runtime::DnsServiceProvider> {
         self.dns_service
             .provider()
-            .unwrap_or_else(|| unreachable!("controller always uses runtime DNS service"))
+            .expect("controller requires runtime DNS service")
     }
 
     #[inline]
@@ -264,6 +257,8 @@ impl DnsController {
             .packet_domain_bitmap(ip, router, generation)
     }
 
+    /// Attribute a kernel decision against its pinned router and generation.
+    /// A mismatched snapshot yields no attribution and never triggers a hot fill.
     pub(in crate::control) fn cached_domain_bitmap(
         &self,
         ip: std::net::IpAddr,
@@ -314,15 +309,12 @@ impl DnsController {
         let runtime = self
             .dns_service
             .try_acquire_runtime()
-            .map_err(|_| DnsAdmissionError::closed())?;
+            .map_err(|_| DnsAdmissionError::without_udp_reply(TryAcquireError::Closed))?;
         let udp_permit = if udp {
             Some(
                 Arc::clone(&self.udp_query_limit)
                     .try_acquire_owned()
-                    .map_err(|error| DnsAdmissionError {
-                        error,
-                        udp_reply: None,
-                    })?,
+                    .map_err(DnsAdmissionError::without_udp_reply)?,
             )
         } else {
             None
@@ -359,12 +351,12 @@ impl DnsController {
         if retired() {
             return Err(PacketDnsScopeRetired);
         }
-        let mut observed_route = self
+        let mut observed_route = honk_dns::outcome::RouteSource::default();
+        let evidence = self
             .dns_service
             .observer
             .recording()
-            .then(honk_dns::outcome::RouteSource::default);
-        let evidence = observed_route.as_mut();
+            .then_some(&mut observed_route);
         // The match ends and the outcome moves into `project_answer` before
         // its await, so the answer future stores no second outcome.
         let response = 'failed: {
@@ -375,14 +367,14 @@ impl DnsController {
             {
                 _ if retired() => return Err(PacketDnsScopeRetired),
                 Ok(outcome) => outcome,
-                Err(error)
-                    if error.downcast_ref::<honk_dns::executor::ExchangeError>()
-                        == Some(&honk_dns::executor::ExchangeError::Overloaded) =>
-                {
-                    crate::stats::record_dns_event(crate::stats::DnsStatEvent::OutcomeRejected);
-                    break 'failed build_dns_refused(query.wire);
-                }
                 Err(error) => {
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(honk_dns::executor::ExchangeError::Overloaded)
+                    ) {
+                        crate::stats::record_dns_event(crate::stats::DnsStatEvent::OutcomeRejected);
+                        break 'failed build_dns_refused(query.wire);
+                    }
                     crate::logging::warn_throttled!(
                         error = %format_args!("{error:#}"),
                         "DNS controller forward failed; sending SERVFAIL"
@@ -402,14 +394,11 @@ impl DnsController {
                 Err(error) => {
                     crate::observe::flows::dns::decision("cancelled", Some("runtime_retired"));
                     tracing::debug!(%error, "DNS projection wait cancelled with runtime retirement");
-                    break 'failed build_dns_servfail(query.wire);
+                    build_dns_servfail(query.wire)
                 }
             }
         };
-        Ok(DnsClientAnswer(
-            Err(response),
-            observed_route.unwrap_or_default(),
-        ))
+        Ok(DnsClientAnswer(Err(response), observed_route))
     }
 
     /// Projects a resolved outcome before it is answered. Only a projection
@@ -428,7 +417,11 @@ impl DnsController {
                     biased;
                     error = lease.cancelled() => return Err(error),
                     () = self.routing_projection.submit_after_publication(|| {
-                        self.try_submit_projection(lease.runtime(), retired, &outcome, observed_at)
+                        // A shared negative answer may have expired behind the fence.
+                        // Recheck before it can clear a newer owner.
+                        self.try_submit_projection(
+                            lease.runtime(), retired, &outcome, tokio::time::Instant::now(),
+                        )
                     }) => {}
                 }
                 Ok(DnsClientAnswer(Ok(outcome), Default::default()))

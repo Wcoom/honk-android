@@ -9,30 +9,63 @@ use std::sync::Arc;
 pub(in crate::ebpf) const BTF_HEADER_LEN: usize = 24;
 
 #[cfg(feature = "legacy-tc")]
-pub(crate) fn load_kernel() -> anyhow::Result<(Vec<u8>, aya::Btf)> {
-    // Only raw BTF parses here; an ELF debug vmlinux needs HONK_VMLINUX_BTF pointed at its extracted `.BTF`.
-    const VMLINUX_BTF_PATH: &str = "/sys/kernel/btf/vmlinux";
-    // OpenWrt's vmlinux-btf package installs a detached raw BTF blob here for kernels built without BTF.
-    const VMLINUX_BTF_FALLBACK_PATH: &str = "/usr/lib/debug/boot/vmlinux";
-    const VMLINUX_BTF_ENV: &str = "HONK_VMLINUX_BTF";
-    let data = if let Some(path) = std::env::var_os(VMLINUX_BTF_ENV) {
-        std::fs::read(&path).with_context(|| {
+const VMLINUX_BTF_PATH: &str = "/sys/kernel/btf/vmlinux";
+#[cfg(feature = "legacy-tc")]
+const VMLINUX_BTF_FALLBACK_PATH: &str = "/usr/lib/debug/boot/vmlinux";
+#[cfg(feature = "legacy-tc")]
+const VMLINUX_BTF_ENV: &str = "HONK_VMLINUX_BTF";
+
+#[cfg(feature = "legacy-tc")]
+fn open_kernel_btf_file() -> anyhow::Result<std::fs::File> {
+    if let Some(path) = std::env::var_os(VMLINUX_BTF_ENV) {
+        let file = std::fs::File::open(&path).with_context(|| {
             format!(
-                "reading kernel BTF from {VMLINUX_BTF_ENV}={}",
+                "opening kernel BTF from {VMLINUX_BTF_ENV}={}",
                 std::path::Path::new(&path).display()
             )
-        })?
-    } else {
-        std::fs::read(VMLINUX_BTF_PATH)
-            .or_else(|_| std::fs::read(VMLINUX_BTF_FALLBACK_PATH))
-            .with_context(|| {
-                format!(
-                    "reading kernel BTF from {VMLINUX_BTF_PATH} or {VMLINUX_BTF_FALLBACK_PATH}; set {VMLINUX_BTF_ENV}"
-                )
-            })?
-    };
+        })?;
+        return Ok(file);
+    }
+
+    let mut last_error = None;
+    for path in [VMLINUX_BTF_PATH, VMLINUX_BTF_FALLBACK_PATH] {
+        match std::fs::File::open(path) {
+            Ok(file) => return Ok(file),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let error = last_error.expect("kernel BTF paths are non-empty");
+    Err(error).with_context(|| {
+        format!(
+            "opening kernel BTF from {VMLINUX_BTF_PATH} or {VMLINUX_BTF_FALLBACK_PATH}; set {VMLINUX_BTF_ENV}"
+        )
+    })
+}
+
+#[cfg(feature = "legacy-tc")]
+pub(crate) fn load_kernel() -> anyhow::Result<(Vec<u8>, aya::Btf)> {
+    // Only raw BTF parses here; an ELF debug vmlinux needs HONK_VMLINUX_BTF pointed at its extracted `.BTF`.
+    let mut file = open_kernel_btf_file()?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .context("reading selected kernel BTF")?;
     let btf = aya::Btf::parse(&data, Default::default()).context("parsing selected kernel BTF")?;
     Ok((data, btf))
+}
+
+/// Check the selected kernel BTF source without reading or parsing the full
+/// blob. Startup uses this during capability probing and loads the bytes only
+/// once in the backend loader.
+#[cfg(feature = "legacy-tc")]
+pub(crate) fn kernel_btf_header_is_valid() -> bool {
+    let Ok(mut file) = open_kernel_btf_file() else {
+        return false;
+    };
+    let mut header = [0u8; BTF_HEADER_LEN];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    declared_extent(&header).is_some()
 }
 
 pub(crate) struct RawKernelBtf {

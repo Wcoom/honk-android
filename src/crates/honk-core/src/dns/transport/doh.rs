@@ -5,15 +5,17 @@
 //! Query ID is forced to 0 on the wire (cache-friendly) and restored for the
 //! intercepted client.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use anyhow::Context;
 use bytes::Bytes;
 use h2::client::{SendRequest, handshake};
 use honk_outbound::SharedError;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
 use tracing::debug;
 
 use super::dial::CarrierIo;
@@ -32,18 +34,69 @@ pub(super) const DOH_ALPN_WIRE: &[u8] = b"\x02h2";
 
 type H2Sender = SendRequest<Bytes>;
 
+struct H2State {
+    sender: Option<H2Sender>,
+    in_flight: usize,
+    idle_deadline: Instant,
+}
+
 struct H2Session {
-    sender: Mutex<Option<H2Sender>>,
+    state: Arc<Mutex<H2State>>,
     driver: OwnedTask,
     carrier_failure: Option<Arc<OnceLock<SharedError>>>,
-    created_at: Instant,
-    last_activity_secs: Arc<AtomicU64>,
+}
+
+// Cancellation and errors end a request just like a completed response.
+struct H2Request {
+    session: Arc<H2Session>,
+    deadline: Instant,
+}
+
+impl Drop for H2Request {
+    fn drop(&mut self) {
+        let mut state = self.session.state.lock();
+        state.in_flight -= 1;
+        if state.in_flight == 0 {
+            state.idle_deadline = Instant::now() + DOH_H2_IDLE_CLOSE;
+        }
+    }
 }
 
 impl H2Session {
-    fn touch(&self) {
-        self.last_activity_secs
-            .store(self.created_at.elapsed().as_secs(), Ordering::Release);
+    async fn ready(
+        self: &Arc<Self>,
+        reused: bool,
+        timeout: Duration,
+    ) -> anyhow::Result<(H2Request, H2Sender)> {
+        if reused
+            && self
+                .carrier_failure
+                .as_ref()
+                .is_some_and(|failure| failure.get().is_some())
+        {
+            anyhow::bail!("DoH session is closing");
+        }
+        let sender = {
+            let mut state = self.state.lock();
+            let sender = state.sender.clone().context("DoH session is closing")?;
+            state.in_flight += 1;
+            sender
+        };
+        let request = H2Request {
+            session: Arc::clone(self),
+            deadline: Instant::now() + timeout,
+        };
+        let sender = tokio::time::timeout_at(request.deadline, sender.ready())
+            .await
+            .context("DoH session readiness timed out")?
+            .map_err(|error| {
+                if reused {
+                    anyhow::anyhow!("DoH session unusable: {error}")
+                } else {
+                    self.h2_error("DoH session unusable", error)
+                }
+            })?;
+        Ok((request, sender))
     }
 
     fn h2_error(&self, stage: &str, error: h2::Error) -> anyhow::Error {
@@ -51,7 +104,7 @@ impl H2Session {
     }
 
     async fn close(self: Arc<Self>, timeout: Duration) {
-        self.sender.lock().take();
+        self.state.lock().sender.take();
         self.driver.shutdown(timeout).await;
     }
 }
@@ -134,12 +187,13 @@ impl DohClient {
         reporter: Option<&super::AttemptFeedback>,
         routed: bool,
     ) -> anyhow::Result<Vec<u8>> {
-        let (session, mut sender) = self.get_sender(routed).await?;
+        let (request, mut sender) = self.get_sender(routed).await?;
+        let session = &request.session;
         if let Some(reporter) = reporter {
             reporter.setup_succeeded();
         }
 
-        tokio::time::timeout(self.dial.query_timeout, async {
+        tokio::time::timeout_at(request.deadline, async {
             let mut wire = raw_query.to_vec();
             let orig_id = force_dns_id_zero(&mut wire);
 
@@ -167,9 +221,10 @@ impl DohClient {
             let mut buf = DnsMessageBody::new("DoH", content_length)?;
             while let Some(chunk) = body.data().await {
                 let chunk = chunk.map_err(|error| session.h2_error("DoH body read", error))?;
-                let n = chunk.len();
                 buf.push(&chunk)?;
-                let _ = body.flow_control().release_capacity(n);
+                body.flow_control()
+                    .release_capacity(chunk.len())
+                    .map_err(|error| session.h2_error("DoH release capacity", error))?;
             }
 
             let body = buf.into_bytes();
@@ -189,53 +244,34 @@ impl DohClient {
             Ok::<_, anyhow::Error>(response)
         })
         .await
-        .unwrap_or_else(|_| {
-            Err(anyhow::anyhow!(
-                "DoH exchange timed out after {:?}",
-                self.dial.query_timeout
-            ))
-        })
-        .map_err(|error| SessionFailure::new(session, error).into())
+        .with_context(|| format!("DoH exchange timed out after {:?}", self.dial.query_timeout))
+        .and_then(std::convert::identity)
+        .map_err(|error| SessionFailure::new(Arc::clone(session), error).into())
     }
 
     /// A sender on a live session. The connection driver can stop between
     /// queries (server GOAWAY, idle close), leaving a sender clone that only
     /// fails; `ready` catches that, and the session is rebuilt once before
     /// the query goes out, instead of the query spending its retry on it.
-    async fn get_sender(&self, routed: bool) -> anyhow::Result<(Arc<H2Session>, H2Sender)> {
+    async fn get_sender(&self, routed: bool) -> anyhow::Result<(H2Request, H2Sender)> {
         let observation = SessionObservation::start();
         let result = async {
-            for attempt in 0..2 {
+            let mut retried = false;
+            loop {
                 let (session, reused) = self.session.acquire(|| self.handshake(routed)).await?;
-                let sender = session.sender.lock().clone().ok_or_else(|| {
-                    SessionFailure::new(
-                        Arc::clone(&session),
-                        anyhow::anyhow!("DoH session is closing"),
-                    )
-                })?;
-                let stale = reused && session.carrier_failure.as_ref().is_some_and(|failure| {
-                    failure.get().is_some()
-                });
-                let ready = if stale {
-                    Err(anyhow::anyhow!("DoH session is closing"))
-                } else {
-                    sender.ready().await.map_err(|error| {
-                        if reused {
-                            anyhow::anyhow!("DoH session unusable: {error}")
-                        } else {
-                            session.h2_error("DoH session unusable", error)
-                        }
-                    })
-                };
-                match ready {
-                    Ok(sender) => {
-                        session.touch();
+                match session.ready(reused, self.dial.query_timeout).await {
+                    Ok(ready) => {
                         if reused {
                             super::lifecycle::attached();
                         }
-                        return Ok((session, sender));
+                        return Ok(ready);
                     }
-                    Err(error) if attempt == 0 && (!routed || reused) => {
+                    Err(error)
+                        if !retried
+                            && (!routed || reused)
+                            && !error.is::<tokio::time::error::Elapsed>() =>
+                    {
+                        retried = true;
                         observation.record(honk_outbound::runtime::flow_observation::SessionEvent::DnsSessionReadyFailed);
                         observation.record(honk_outbound::runtime::flow_observation::SessionEvent::DnsSessionRetryStarted);
                         debug!(error = %error, transport = "doh", "DoH session is dead; rebuilding");
@@ -246,7 +282,6 @@ impl DohClient {
                     }
                 }
             }
-            unreachable!("the loop returns or fails on its second pass")
         }
         .await;
         observation.finish(
@@ -340,7 +375,7 @@ fn h2_error(
 /// devices do not wake Wi-Fi/5G radios every 25s all night.
 const DOH_H2_PING_INTERVAL: Duration = Duration::from_secs(25);
 const DOH_H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
-const DOH_H2_IDLE_CLOSE_SECS: u64 = 90;
+const DOH_H2_IDLE_CLOSE: Duration = Duration::from_secs(90);
 
 async fn spawn_h2<S>(
     tls: S,
@@ -353,17 +388,36 @@ where
     let (sender, mut conn) = handshake(tls)
         .await
         .map_err(|error| h2_error("HTTP/2 handshake", error, carrier_failure.as_deref()))?;
-    let ping_pong = conn.ping_pong();
-    let created_at = Instant::now();
-    let last_activity_secs = Arc::new(AtomicU64::new(0));
-    let keepalive_activity = Arc::clone(&last_activity_secs);
+    let mut ping_pong = conn
+        .ping_pong()
+        .expect("a new HTTP/2 connection owns its PING handle");
+    let idle_deadline = Instant::now() + DOH_H2_IDLE_CLOSE;
+    let state = Arc::new(Mutex::new(H2State {
+        sender: Some(sender),
+        in_flight: 0,
+        idle_deadline,
+    }));
+    let idle_state = Arc::clone(&state);
     let driver = OwnedTask::spawn(
         async move {
+            let idle_close = async {
+                let mut deadline = idle_deadline;
+                loop {
+                    tokio::time::sleep_until(deadline).await;
+                    // Claim closure under the same lock that admits a stream.
+                    let mut state = idle_state.lock();
+                    let now = Instant::now();
+                    if state.in_flight != 0 {
+                        deadline = now + DOH_H2_IDLE_CLOSE;
+                    } else if state.idle_deadline > now {
+                        deadline = state.idle_deadline;
+                    } else {
+                        state.sender.take();
+                        break;
+                    }
+                }
+            };
             let keepalive = async {
-                let Some(mut ping_pong) = ping_pong else {
-                    std::future::pending::<()>().await;
-                    return;
-                };
                 let mut interval = tokio::time::interval_at(
                     tokio::time::Instant::now() + DOH_H2_PING_INTERVAL,
                     DOH_H2_PING_INTERVAL,
@@ -371,18 +425,6 @@ where
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
-                    let idle_secs = created_at
-                        .elapsed()
-                        .as_secs()
-                        .saturating_sub(keepalive_activity.load(Ordering::Acquire));
-                    if idle_secs >= DOH_H2_IDLE_CLOSE_SECS {
-                        debug!(
-                            idle_secs,
-                            transport = "doh",
-                            "DoH HTTP/2 session idle; closing to save standby power"
-                        );
-                        break;
-                    }
                     match tokio::time::timeout(
                         DOH_H2_PING_TIMEOUT,
                         ping_pong.ping(h2::Ping::opaque()),
@@ -410,6 +452,10 @@ where
                 }
             };
             tokio::select! {
+                biased;
+                () = idle_close => {
+                    debug!(transport = "doh", "closing idle DoH HTTP/2 session");
+                }
                 result = conn => {
                     if let Err(error) = result {
                         debug!(
@@ -425,11 +471,9 @@ where
         active_tasks,
     );
     Ok(H2Session {
-        sender: Mutex::new(Some(sender)),
+        state,
         driver,
         carrier_failure,
-        created_at,
-        last_activity_secs,
     })
 }
 
@@ -521,7 +565,7 @@ mod tests {
                     .await
                     .unwrap();
                 let session = Arc::new(session);
-                let sender = session.sender.lock().as_ref().unwrap().clone();
+                let sender = session.state.lock().sender.clone().unwrap();
                 let mut pending = Vec::new();
                 for _ in 0..2 {
                     let request = http::Request::post("https://example.test/dns-query")

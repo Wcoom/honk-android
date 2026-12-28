@@ -23,14 +23,14 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
 ) -> Result<Value, ApiError> {
     let entry = store.entry();
     let mut documents = Vec::with_capacity(request.sources.len());
-    let mut ids = HashMap::new();
+    let mut ids = HashMap::with_capacity(request.sources.len());
     for (index, source) in request.sources.into_iter().enumerate() {
         let path = source.path.as_deref();
         let fallback_name = || format!("source-{}.dae", index + 1);
         let resolved = match &live {
             Some(live) => {
                 if request.mode == "syntax" {
-                    PathBuf::from(path.map(str::to_owned).unwrap_or_else(fallback_name))
+                    PathBuf::from(source.path.unwrap_or_else(fallback_name))
                 } else if index == 0 {
                     if let Some(path) = path
                         && store.resolve(path)? != entry
@@ -69,33 +69,35 @@ pub(in crate::native_api::config) fn validate_sources_blocking(
     let mut diagnostics = Vec::new();
     let mut initial_sources = Vec::new();
     let mut compatibility = None;
-    let default_active = Config::default();
     let result = if request.mode == "syntax" {
         parse_dae_sources(&documents, SourceLimits::DEFAULT, &mut diagnostics)
     } else {
         (|| {
             let overlay = documents.iter().cloned().collect();
-            let (mut loaded, index) = if live.is_some() {
-                store.load_indexed(&overlay, &mut diagnostics)?
+            let default_active;
+            let (loaded, index, root, active, deferred) = if let Some(live) = &live {
+                let (loaded, index) = store.load_indexed(&overlay, &mut diagnostics)?;
+                let (loaded, root) = store.prepare_for_admission(profile, loaded, &data_dir)?;
+                (
+                    loaded,
+                    index,
+                    root,
+                    live.active.as_ref(),
+                    live.deferred.as_slice(),
+                )
             } else {
-                load_indexed_dae_sources(
+                let (loaded, index) = load_indexed_dae_sources(
                     entry,
                     &overlay,
                     SourceAccess::Memory,
                     SourceLimits::DEFAULT,
                     &mut diagnostics,
-                )?
+                )?;
+                default_active = Config::default();
+                (loaded, index, entry.parent(), &default_active, &[][..])
             };
             initial_sources = loaded.sources.clone();
             check_unused_sources(&documents, &loaded.sources)?;
-            let active = live.as_ref().map_or(&default_active, |l| l.active.as_ref());
-            let deferred = live.as_ref().map_or(&[][..], |l| l.deferred.as_slice());
-            let root = if live.is_some() {
-                store.apply_db_defaults(profile, &mut loaded.config, &data_dir);
-                store.dependency_root()
-            } else {
-                entry.parent()
-            };
             let validated = offline::validate_for_coordinator(
                 profile,
                 loaded,
@@ -284,11 +286,9 @@ pub(super) struct SourceWrite<'a> {
 /// Each listener secret `source` declares, as its API and value in order.
 fn declared_secrets(source: &SourceSnapshot) -> Result<Vec<(String, String)>, SourceEditError> {
     let mut declared = Vec::new();
-    if source.contains_api_secret {
-        visit_listener_secret_values(source, |api, value| {
-            declared.push((api.to_owned(), value.to_owned()));
-        })?;
-    }
+    visit_listener_secret_values(source, |api, value| {
+        declared.push((api.to_owned(), value.to_owned()));
+    })?;
     Ok(declared)
 }
 
@@ -325,33 +325,30 @@ impl CandidateCheck {
         candidate: &[SourceSnapshot],
         edited: &HashMap<PathBuf, Arc<str>>,
     ) -> Option<WriteRefusal> {
-        let pairs = || {
-            accepted
-                .iter()
-                .filter(|before| edited.contains_key(&before.path))
-                .filter_map(|before| {
-                    candidate
-                        .iter()
-                        .find(|after| after.path == before.path)
-                        .map(|after| (before, after))
-                })
-        };
-        if pairs().any(|(before, after)| {
-            before.contains_api_secret != after.contains_api_secret
-                || !matches!(
-                    (declared_secrets(before), declared_secrets(after)),
-                    (Ok(before), Ok(after)) if before == after
-                )
-        }) {
-            return Some(WriteRefusal::ListenerSecretSource);
+        let mut missing_edit = false;
+        let mut added_secret = false;
+        for path in edited.keys() {
+            let (Some(before), Some(after)) = (
+                accepted.iter().find(|source| source.path == *path),
+                candidate.iter().find(|source| source.path == *path),
+            ) else {
+                missing_edit = true;
+                continue;
+            };
+            if before.contains_api_secret != after.contains_api_secret
+                || (before.contains_api_secret
+                    && !matches!(
+                        (declared_secrets(before), declared_secrets(after)),
+                        (Ok(before), Ok(after)) if before == after
+                    ))
+            {
+                return Some(WriteRefusal::ListenerSecretSource);
+            }
+            added_secret |= self.secrets.more_in(&before.content, &after.content);
         }
-        if pairs().any(|(before, after)| self.secrets.more_in(&before.content, &after.content)) {
+        if added_secret {
             return Some(WriteRefusal::ListenerSecretInContent);
         }
-        let missing_edit = edited.keys().any(|path| {
-            !accepted.iter().any(|source| source.path == *path)
-                || !candidate.iter().any(|source| source.path == *path)
-        });
         (missing_edit || credential_sources_changed(accepted, candidate, Some(edited)))
             .then_some(WriteRefusal::CredentialSourcesChanged)
     }
@@ -359,29 +356,32 @@ impl CandidateCheck {
     /// Validate once over the whole candidate, including every source this write owns.
     pub(super) fn validate(
         &self,
-        mut loaded: LoadedConfig,
+        loaded: LoadedConfig,
         diagnostics: &mut Vec<DetailedDiagnostic>,
         write: Option<SourceWrite<'_>>,
         fallback: Option<&str>,
         ids: Option<&HashMap<PathBuf, String>>,
     ) -> Result<offline::ValidatedConfig, ApiError> {
         let active = &self.active;
-        self.store
-            .apply_db_defaults(self.profile, &mut loaded.config, &self.data_dir);
         let parsed_sources = loaded.sources.clone();
-        let validated = offline::validate_for_coordinator(
-            self.profile,
-            loaded,
-            self.store.dependency_root(),
-            active,
-            &self.data_dir,
-            SourceLimits::DEFAULT,
-            diagnostics,
-            &self.deferred,
-            None,
-            &[],
-        )
-        .map_err(|error| config_error(error, diagnostics, &parsed_sources, fallback, ids))?;
+        let validated = self
+            .store
+            .prepare_for_admission(self.profile, loaded, &self.data_dir)
+            .and_then(|(loaded, root)| {
+                offline::validate_for_coordinator(
+                    self.profile,
+                    loaded,
+                    root,
+                    active,
+                    &self.data_dir,
+                    SourceLimits::DEFAULT,
+                    diagnostics,
+                    &self.deferred,
+                    None,
+                    &[],
+                )
+            })
+            .map_err(|error| config_error(error, diagnostics, &parsed_sources, fallback, ids))?;
         if diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error)
@@ -432,7 +432,11 @@ impl CandidateCheck {
             None
         };
         let refusal = refusal.or_else(|| {
-            (validated.config.experimental.native_api != active.experimental.native_api
+            (!validated
+                .config
+                .experimental
+                .native_api
+                .same_startup_settings(&active.experimental.native_api)
                 || validated.config.experimental.clash_api.secret
                     != active.experimental.clash_api.secret
                 || ((include_creation || matches!(self.store, SourceStore::Db(_)))

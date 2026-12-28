@@ -44,6 +44,8 @@ const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 
 /// Conn-state sweep interval below the elevated watermark: 60 seconds.
 const CONN_STATE_STEADY_INTERVAL_SECS: u64 = 60;
+/// Recheck idle maps even when the counter estimates keep reading zero.
+const EMPTY_MAP_RECHECK_SECS: u64 = 5 * CONN_STATE_STEADY_INTERVAL_SECS;
 /// Conn-state sweep interval between the elevated and pressure watermarks.
 const CONN_STATE_ELEVATED_INTERVAL_SECS: u64 = 15;
 /// Occupancy fraction of CONN_STATE_MAP that shortens the sweep interval.
@@ -201,7 +203,7 @@ impl BpfJanitor {
                     exit_guard.expected_stop();
                     return;
                 }
-                let next_sleep = if !cfg!(test) && state.is_quiet() {
+                let next_sleep = if state.is_quiet() {
                     Duration::from_secs(JANITOR_IDLE_TICK_INTERVAL_SECS)
                 } else {
                     Duration::from_secs(JANITOR_TICK_INTERVAL_SECS)

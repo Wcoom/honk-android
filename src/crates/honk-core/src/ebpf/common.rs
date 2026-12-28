@@ -19,18 +19,18 @@ pub(crate) fn load_pair(bpf: &mut aya::Ebpf, sock_name: &str, sock_addr_name: &s
                     tracing::warn!(
                         program = sock_name,
                         error = %err,
-                        "[K5X-DIAG] process_name load_pair CgroupSock load failed"
+                        "process_name load_pair CgroupSock load failed"
                     );
                     false
                 }
             },
             Err(err) => {
-                tracing::warn!(program = sock_name, error = %err, "[K5X-DIAG] load_pair wrong prog type");
+                tracing::warn!(program = sock_name, error = %err, "load_pair wrong prog type");
                 false
             }
         },
         None => {
-            tracing::warn!(program = sock_name, "[K5X-DIAG] load_pair program missing");
+            tracing::warn!(program = sock_name, "load_pair program missing");
             false
         }
     };
@@ -45,18 +45,18 @@ pub(crate) fn load_pair(bpf: &mut aya::Ebpf, sock_name: &str, sock_addr_name: &s
                     tracing::warn!(
                         program = sock_addr_name,
                         error = %err,
-                        "[K5X-DIAG] process_name load_pair CgroupSockAddr load failed"
+                        "process_name load_pair CgroupSockAddr load failed"
                     );
                     false
                 }
             },
             Err(err) => {
-                tracing::warn!(program = sock_addr_name, error = %err, "[K5X-DIAG] load_pair wrong prog type");
+                tracing::warn!(program = sock_addr_name, error = %err, "load_pair wrong prog type");
                 false
             }
         },
         None => {
-            tracing::warn!(program = sock_addr_name, "[K5X-DIAG] load_pair program missing");
+            tracing::warn!(program = sock_addr_name, "load_pair program missing");
             false
         }
     }

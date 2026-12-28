@@ -1,14 +1,17 @@
 //! Accepted-child ownership proof attachment and FD storage access.
 
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd as _, BorrowedFd};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use aya::{
     Ebpf,
     maps::SkStorage,
-    programs::{CgroupAttachMode, SockOps, sock_ops::SockOpsLink},
+    programs::{CgroupAttachMode, SockOps},
 };
+use aya_obj::generated::bpf_attach_type::BPF_CGROUP_SOCK_OPS;
 use honk_ebpf_common::redirect_need::TcpSocketBinding;
+
+use super::CgroupLink;
 
 /// An exact native lifetime pin; clones only the backend's shared map handle.
 pub struct TcpKernelPin {
@@ -70,34 +73,56 @@ pub(super) fn take_live_pins(bpf: &mut Ebpf) -> Result<std::sync::Arc<aya::maps:
     }
 }
 
-/// Attach the child-proof program to the root cgroup. On Linux >= 5.7 aya uses
-/// `BPF_LINK_CREATE` (`Single`), which coexists with other links and `ALLOW_MULTI`;
-/// on Linux < 5.7 (e.g. Android 5.4) aya falls back to `BPF_PROG_ATTACH`, which
-/// requires `AllowMultiple` (`BPF_F_ALLOW_MULTI`) to coexist with Android netd hooks.
-pub(super) fn attach(
-    bpf: &mut Ebpf,
-    cgroup: &std::fs::File,
-    mode: CgroupAttachMode,
-) -> Result<SockOpsLink> {
+/// Attach the child-proof program to the root cgroup with FD-owned
+/// `BPF_LINK_CREATE` on kernels >= 5.7, and Aya's legacy `BPF_PROG_ATTACH` path
+/// with `ALLOW_MULTI` on older kernels.
+pub(super) fn attach(bpf: &mut Ebpf, cgroup: &std::fs::File, legacy: bool) -> Result<CgroupLink> {
     let program: &mut SockOps = bpf
         .program_mut("honk_tcp_passive")
         .ok_or_else(|| anyhow!("required TCP child proof program missing"))?
         .try_into()?;
     if let Err(error) = program.load() {
         if let aya::programs::ProgramError::LoadError { verifier_log, .. } = &error {
-            super::kernel_diag::log_verifier_chunks("SOCK_OPS", "honk_tcp_passive", &verifier_log.to_string());
+            super::kernel_diag::log_verifier_chunks(
+                "SOCK_OPS",
+                "honk_tcp_passive",
+                &verifier_log.to_string(),
+            );
         }
         return Err(anyhow::Error::new(error).context("loading required TCP child proof"));
     }
-    tracing::info!(
-        ?mode,
-        "[K5X-DIAG] honk_tcp_passive (sock_ops) loaded OK; attaching to cgroup"
-    );
-    let link = program.attach(cgroup, mode).map_err(|error| {
-        anyhow::anyhow!("attaching required TCP child proof (mode={mode:?}): {error} / debug={error:?}")
-    })?;
-    tracing::info!(?mode, "[K5X-DIAG] honk_tcp_passive (sock_ops) attached OK");
-    Ok(program.take_link(link)?)
+    tracing::info!("honk_tcp_passive (sock_ops) loaded OK; attaching to cgroup");
+    if legacy {
+        let link = program
+            .attach(cgroup, CgroupAttachMode::AllowMultiple)
+            .context("attaching required TCP child proof with legacy ALLOW_MULTI")?;
+        tracing::info!("honk_tcp_passive (sock_ops) attached OK");
+        Ok(CgroupLink {
+            program: "honk_tcp_passive",
+            attach_type: BPF_CGROUP_SOCK_OPS,
+            _handle: super::CgroupLinkHandle::SockOps {
+                _link: program.take_link(link)?,
+            },
+        })
+    } else {
+        let prog_fd = program
+            .fd()
+            .context("reading required TCP child proof fd")?;
+        let link = crate::ebpf::common::syscall::attach_cgroup_link(
+            prog_fd.as_fd(),
+            cgroup.as_fd(),
+            BPF_CGROUP_SOCK_OPS,
+        )
+        .context(
+            "attaching required TCP child proof: the root cgroup sock_ops slot may be held by \
+             a legacy (flags=0) program",
+        )?;
+        Ok(CgroupLink {
+            program: "honk_tcp_passive",
+            attach_type: BPF_CGROUP_SOCK_OPS,
+            _handle: super::CgroupLinkHandle::Raw { _fd: link },
+        })
+    }
 }
 
 pub(super) fn lookup(

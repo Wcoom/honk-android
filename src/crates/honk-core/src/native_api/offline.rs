@@ -3,6 +3,7 @@
 mod admission;
 use super::AdmissionProfile;
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
@@ -116,7 +117,7 @@ pub(crate) fn validate_with_data_dir(
         .first()
         .and_then(|source| source.path.parent())
         .map(Path::to_path_buf);
-    let result = capture_inner(
+    validate_for_coordinator(
         AdmissionProfile::Daemon,
         loaded,
         entry_dir.as_deref(),
@@ -124,12 +125,10 @@ pub(crate) fn validate_with_data_dir(
         data_dir,
         limits,
         diagnostics,
+        &[],
         None,
         &[],
-        &[],
     )
-    .and_then(|captured| captured.validate_for(AdmissionProfile::Daemon));
-    finish_attempt(result, diagnostics)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -199,7 +198,7 @@ fn capture_inner(
 
     if config.subscriptions.iter().any(|sub| sub.enabled) {
         // No state db yet means no subscription has ever been fetched on this host.
-        let store = StoredBodies::open(&capture.data_dir)
+        let store = StoredBodies::open(data_dir)
             .map_err(|cause| dependency_error(source, "subscription", cause))?;
         for (index, subscription) in config
             .subscriptions
@@ -207,21 +206,22 @@ fn capture_inner(
             .enumerate()
             .filter(|(_, sub)| sub.enabled)
         {
-            let declared = declaring_source(&sources, subscription).unwrap_or(source);
             if deferred.iter().any(|owner| {
                 crate::subscription::supervisor::same_subscription_source_spec(owner, subscription)
             }) {
                 continue;
             }
-            let cached = match store.as_ref().map(|store| store.find(subscription)) {
-                Some(Ok(cached)) => cached,
-                Some(Err(cause)) => return Err(dependency_error(declared, "subscription", cause)),
-                None => None,
-            };
+            let declared = declaring_source(&sources, subscription).unwrap_or(source);
+            let cached = store
+                .as_ref()
+                .map(|store| store.find(subscription))
+                .transpose()
+                .map_err(|cause| dependency_error(declared, "subscription", cause))?
+                .flatten();
             // The runtime starts a never-fetched subscription with no nodes and
             // fills it in after the first fetch; offline admission mirrors that
             // instead of refusing the configuration that would add it.
-            let Some(body) = cached else {
+            let Some(mut body) = cached else {
                 diagnostics.push(DetailedDiagnostic::warning(
                     "subscription-not-fetched",
                     declared.clone(),
@@ -231,9 +231,9 @@ fn capture_inner(
                 ));
                 continue;
             };
-            let (label, length) = (body.label.clone(), body.length);
+            let label = std::mem::take(&mut body.label);
             let contents = capture
-                .stored(label, length, DependencyReader::Subscription(index), || {
+                .stored(label, body.length, DependencyReader::Subscription(index), || {
                     body.read()
                 })
                 .map_err(|cause| dependency_error(declared, "subscription", cause))?;
@@ -271,27 +271,27 @@ fn capture_inner(
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
     crate::control::reload::transaction::rebase_subscription_nodes(active, &mut config);
-    // Match runtime `drop_nodes_published_elsewhere`: when multiple enabled
-    // subscriptions publish the same endpoint, keep the first provider's copy
-    // instead of failing offline assembly with `duplicate-node-id` (#605).
-    deduplicate_cross_subscription_nodes(&mut config);
+    // Rebase emits providers in subscription order, so the first publisher wins (#605).
+    if config.subscriptions.len() > 1 {
+        deduplicate_cross_subscription_nodes(&mut config);
+    }
     let config = config.assemble(honk_config::parser::resolve_group_filters)?;
 
     let dns_requirements = GeoRequirements::for_dns(&config.dns);
     let requirements = GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);
-    let data_dir = capture.data_dir.clone();
-    let geo = match geo_override {
-        Some(geo) => geo.clone(),
-        None => GeoSourceSet::capture_for_admission(&requirements, &data_dir, |kind, path| {
-            capture.path(path, true, DependencyReader::Geo(kind))
-        })
-        .map_err(|cause| dependency_error(source, "routing", cause))?,
-    };
-    let mut dependencies = if geo_override.is_some() {
-        geo_dependencies(&geo, &requirements)
-            .map_err(|cause| dependency_error(source, "routing", cause))?
-    } else {
-        Vec::new()
+    let (geo, mut dependencies) = match geo_override {
+        Some(geo) => {
+            let dependencies = geo_dependencies(geo, &requirements)
+                .map_err(|cause| dependency_error(source, "routing", cause))?;
+            (geo.clone(), dependencies)
+        }
+        None => {
+            let geo = GeoSourceSet::capture_for_admission(&requirements, data_dir, |kind, path| {
+                capture.path(path, true, DependencyReader::Geo(kind))
+            })
+            .map_err(|cause| dependency_error(source, "routing", cause))?;
+            (geo, Vec::new())
+        }
     };
     let mut host_index = 0;
     let hosts = HostsSourceSet::load_captured(&config.dns, |path| {
@@ -347,31 +347,18 @@ fn capture_inner(
 /// Duplicate static `node {}` entries and duplicates within the same provider are
 /// preserved untouched so `config.assemble` still rejects them.
 fn deduplicate_cross_subscription_nodes(config: &mut Config) {
-    let mut first_provider: std::collections::HashMap<uuid::Uuid, uuid::Uuid> =
-        std::collections::HashMap::new();
-    let mut dropped = Vec::new();
+    let mut first_provider = HashMap::new();
+    let before = config.nodes.len();
     config.nodes.retain(|node| {
-        if node.chain_hops().is_some() {
-            return true;
-        }
         let Some(provider) = node.subscription_id else {
             return true;
         };
-        match first_provider.entry(node.id) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(provider);
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(entry) if *entry.get() == provider => true,
-            std::collections::hash_map::Entry::Occupied(_) => {
-                dropped.push(node.name.clone());
-                false
-            }
-        }
+        node.chain_hops().is_some() || *first_provider.entry(node.id).or_insert(provider) == provider
     });
-    if !dropped.is_empty() {
+    let dropped = before - config.nodes.len();
+    if dropped != 0 {
         tracing::warn!(
-            nodes = %dropped.join(", "),
+            dropped,
             "Offline admission skipped subscription nodes already published by another provider; keeping the first copy"
         );
     }
@@ -386,7 +373,7 @@ fn read_sized(mut reader: impl io::Read, expected: usize) -> io::Result<Arc<[u8]
     let mut filled = 0;
     while filled < expected {
         match reader.read(&mut slots[filled..]) {
-            Ok(0) => break,
+            Ok(0) => return Ok(Arc::from(&slots[..filled])),
             Ok(count) => filled += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
@@ -394,12 +381,10 @@ fn read_sized(mut reader: impl io::Read, expected: usize) -> io::Result<Arc<[u8]
     }
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest)?;
-    if filled == expected && rest.is_empty() {
+    if rest.is_empty() {
         return Ok(buffer);
     }
-    let mut bytes = slots[..filled].to_vec();
-    bytes.append(&mut rest);
-    Ok(bytes.into())
+    Ok(slots.iter().chain(&rest).copied().collect())
 }
 
 fn geo_dependencies(
@@ -530,8 +515,8 @@ fn dependency_error(
     )
 }
 
-struct Capture {
-    data_dir: PathBuf,
+struct Capture<'a> {
+    data_dir: &'a Path,
     roots: Vec<PathBuf>,
     explicitly_allowed: Vec<PathBuf>,
     limits: SourceLimits,
@@ -540,12 +525,12 @@ struct Capture {
     files: Vec<(DependencySnapshot, Arc<[u8]>)>,
 }
 
-impl Capture {
+impl<'a> Capture<'a> {
     fn new(
         sources: &[SourceSnapshot],
         dependency_root: Option<&Path>,
         active: &Config,
-        data_dir: &Path,
+        data_dir: &'a Path,
         limits: SourceLimits,
         submitted: &[(PathBuf, Arc<str>)],
     ) -> io::Result<Self> {
@@ -553,29 +538,34 @@ impl Capture {
             max_bytes: limits.max_bytes.min(SourceLimits::DEFAULT.max_bytes),
             max_sources: limits.max_sources.min(SourceLimits::DEFAULT.max_sources),
         };
-        let unused = submitted
-            .iter()
-            .filter(|(path, _)| !sources.iter().any(|source| source.path == *path));
-        let source_count = sources
-            .len()
-            .checked_add(unused.clone().count())
-            .filter(|count| *count <= limits.max_sources)
-            .ok_or(io::ErrorKind::QuotaExceeded)?;
-        let bytes = sources
+        let unused = submitted.iter().filter_map(|(path, content)| {
+            (!sources.iter().any(|source| source.path == *path)).then_some(content.len())
+        });
+        let (source_count, bytes) = sources
             .iter()
             .map(|source| source.content.len())
-            .chain(unused.map(|(_, content)| content.len()))
-            .try_fold(0usize, |total, bytes| total.checked_add(bytes))
-            .filter(|bytes| *bytes <= limits.max_bytes)
-            .ok_or(io::ErrorKind::FileTooLarge)?;
-        let data_dir = data_dir.to_path_buf();
+            .chain(unused)
+            .fold((0, 0usize), |(count, bytes), length| {
+                (count + 1, bytes.saturating_add(length))
+            });
+        if source_count > limits.max_sources {
+            return Err(io::ErrorKind::QuotaExceeded.into());
+        }
+        if bytes > limits.max_bytes {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         let mut roots = Vec::new();
         if let Some(root) = dependency_root {
             roots.push(fs::canonicalize(root)?);
         }
-        if let Ok(path) = fs::canonicalize(&data_dir) {
-            roots.push(path);
+        match fs::canonicalize(data_dir) {
+            Ok(path) => roots.push(path),
+            // A fresh installation can validate before its data directory exists.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
+        // Only resolvable active files grant extra access. Obsolete paths must
+        // not prevent a candidate from removing them.
         let explicitly_allowed = active
             .dns
             .hosts
@@ -592,10 +582,8 @@ impl Capture {
             )
             .chain(std::iter::once(honk_config::dns::SYSTEM_HOSTS_PATH))
             .filter_map(|path| {
-                fs::canonicalize(honk_config::paths::resolve_dependency_path_from(
-                    path, &data_dir,
-                ))
-                .ok()
+                fs::canonicalize(honk_config::paths::resolve_dependency_path_from(path, data_dir))
+                    .ok()
             })
             .collect();
         Ok(Self {
@@ -610,7 +598,7 @@ impl Capture {
     }
 
     fn text(&mut self, path: &str, reader: DependencyReader) -> io::Result<String> {
-        let path = honk_config::paths::resolve_dependency_path_from(path, &self.data_dir);
+        let path = honk_config::paths::resolve_dependency_path_from(path, self.data_dir);
         let bytes = self.path(&path, false, reader)?;
         String::from_utf8(bytes.to_vec()).map_err(|_| io::ErrorKind::InvalidData.into())
     }
@@ -691,16 +679,14 @@ impl Capture {
             .iter_mut()
             .find(|(snapshot, _)| snapshot.path == path && snapshot.asset == asset)
         {
-            if asset {
-                snapshot.readers.push(reader);
-                return Ok(Arc::clone(bytes));
+            if !asset {
+                // Each reference can materialize another hosts body or provider node set.
+                if bytes.len() > self.limits.max_bytes - self.bytes {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                self.source_count += 1;
+                self.bytes += bytes.len();
             }
-            if bytes.len() > self.limits.max_bytes - self.bytes {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            // Each reference can materialize another hosts body or provider node set.
-            self.source_count += 1;
-            self.bytes += bytes.len();
             snapshot.readers.push(reader);
             return Ok(Arc::clone(bytes));
         }

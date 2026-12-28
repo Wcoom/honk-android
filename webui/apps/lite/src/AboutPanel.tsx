@@ -9,6 +9,8 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {useToast} from '@astryxdesign/core/Toast';
 import {useCallback, useContext, useEffect, useRef, useState} from 'react';
 import {coreUpdateCapability} from '../../../src/api/coreUpdate';
+import type {CoreUpdateStatus} from '../../../src/api/model';
+import {pause} from '../../../src/api/wait';
 import type {Connection} from './api';
 import {docsHref} from './docs';
 import {LocaleContext, useMessages} from './i18n';
@@ -23,59 +25,65 @@ const repository = 'https://github.com/Zakkaus/doona';
 function CoreUpdateSection({connection}: {connection: Connection}) {
   const t = useMessages();
   const toast = useToast();
-  const capability = coreUpdateCapability(connection.capabilities);
   const status = useRead(useCallback((signal?: AbortSignal) => connection.api.coreUpdateStatus(false, signal), [connection]));
-  const [checking, setChecking] = useState(false);
-  const [applying, setApplying] = useState(false);
+  const [phase, setPhase] = useState<'idle' | 'checking' | 'applying'>('idle');
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [actionError, setActionError] = useState<unknown>();
-  const mounted = useRef(true);
+  const action = useRef<AbortController | null>(null);
   useEffect(() => {
-    mounted.current = true;
     return () => {
-      mounted.current = false;
+      action.current?.abort();
+      action.current = null;
     };
   }, []);
 
   const current = status.data;
-  const busy = checking || applying || !!current?.applying;
-  const canApply = current ? current.can_apply : (capability?.can_apply ?? false);
-  const forceReinstall = !!current && !current.has_update && !!current.latest_version;
+  const busy = phase !== 'idle' || !!current?.applying;
+  const applying = phase === 'applying';
+  const forceReinstall = !!current?.latest_version && !current.has_update;
 
-  const check = async () => {
-    setChecking(true);
+  const runAction = async (nextPhase: 'checking' | 'applying', run: (signal: AbortSignal) => Promise<void>) => {
+    action.current?.abort();
+    const controller = new AbortController();
+    action.current = controller;
+    setPhase(nextPhase);
     setActionError(undefined);
     try {
-      const next = await connection.api.coreUpdateStatus(true);
-      if (!mounted.current) return;
-      status.setData(next);
+      await run(controller.signal);
     } catch (error) {
-      if (mounted.current) setActionError(error);
+      if (!controller.signal.aborted) setActionError(error);
     } finally {
-      if (mounted.current) setChecking(false);
+      if (action.current === controller) {
+        action.current = null;
+        setPhase('idle');
+      }
     }
   };
 
-  const apply = async () => {
-    setConfirmOpen(false);
-    setApplying(true);
-    setActionError(undefined);
-    try {
-      const result = await connection.api.applyCoreUpdate(forceReinstall);
-      if (!mounted.current) return;
-      if (result.restarting) {
-        await new Promise(resolve => setTimeout(resolve, 1500));
+  const check = () =>
+    runAction('checking', async signal => {
+      const next = await connection.api.coreUpdateStatus(true, signal);
+      if (!signal.aborted) status.setData(next);
+    });
+
+  const apply = (snapshot: CoreUpdateStatus) =>
+    runAction('applying', async signal => {
+      setConfirmOpen(false);
+      const result = await connection.api.applyCoreUpdate(forceReinstall, signal);
+      if (signal.aborted) return;
+      if (result.status === 'restarting') {
+        await pause(1500, signal);
         let recovered = false;
-        for (let attempt = 0; attempt < 30 && mounted.current; attempt++) {
+        for (let attempt = 0; attempt < 30; attempt++) {
           try {
-            await connection.api.version();
+            await connection.api.version(signal);
             recovered = true;
             break;
           } catch {
-            await new Promise(resolve => setTimeout(resolve, 1500));
+            await pause(1500, signal);
           }
         }
-        if (!mounted.current) return;
+        if (signal.aborted) return;
         if (!recovered) {
           toast({body: t.coreUpdateRestartTimeout, type: 'info', isAutoHide: true});
           return;
@@ -83,18 +91,16 @@ function CoreUpdateSection({connection}: {connection: Connection}) {
       }
       invalidateReads();
       await status.reload().catch(() => {});
-      if (!mounted.current) return;
+      if (signal.aborted) return;
       toast({
-        body: noticeText(t.coreUpdateDone, {version: result.installed_version ?? current?.latest_version ?? current?.current_version ?? ''}),
+        body:
+          result.status === 'up_to_date'
+            ? noticeText(t.coreUpdateUpToDate, {version: result.current_version ?? snapshot.current_version})
+            : noticeText(t.coreUpdateDone, {version: result.installed_version ?? snapshot.latest_version ?? snapshot.current_version}),
         type: 'info',
         isAutoHide: true
       });
-    } catch (error) {
-      if (mounted.current) setActionError(error);
-    } finally {
-      if (mounted.current) setApplying(false);
-    }
-  };
+    });
 
   const rows = [
     {label: t.coreUpdateCurrent, value: current?.current_version ?? (status.loading ? t.loading : t.unknown)},
@@ -135,11 +141,11 @@ function CoreUpdateSection({connection}: {connection: Connection}) {
         </VStack>
       </Card>
       <HStack gap={2} wrap="wrap" vAlign="center">
-        <Button label={checking ? t.coreUpdateChecking : t.coreUpdateCheck} variant="secondary" onClick={() => void check()} isDisabled={busy} />
+        <Button label={phase === 'checking' ? t.coreUpdateChecking : t.coreUpdateCheck} variant="secondary" onClick={() => void check()} isDisabled={busy} />
         <Button
           label={applying ? t.coreUpdateApplying : forceReinstall ? t.coreUpdateReinstall : t.coreUpdateApply}
           onClick={() => setConfirmOpen(true)}
-          isDisabled={busy || !canApply || !current?.latest_version}
+          isDisabled={busy || !current?.can_apply || !current.latest_version}
         />
         {current?.release_url && (
           <Link href={current.release_url} isExternalLink isStandalone>
@@ -148,17 +154,19 @@ function CoreUpdateSection({connection}: {connection: Connection}) {
         )}
       </HStack>
       {!!failure && <Feedback notice={{error: failure}} />}
-      <EditDialog
-        open={confirmOpen}
-        title={t.coreUpdateConfirmTitle}
-        close={() => setConfirmOpen(false)}
-        pending={applying}
-        confirm={() => void apply()}
-        label={forceReinstall ? t.coreUpdateReinstall : t.coreUpdateApply}
-        cancelLabel={t.cancel}
-      >
-        <Text>{noticeText(t.coreUpdateConfirmHelp, {latest: current?.latest_version ?? current?.current_version ?? ''})}</Text>
-      </EditDialog>
+      {current && (
+        <EditDialog
+          open={confirmOpen}
+          title={t.coreUpdateConfirmTitle}
+          close={() => setConfirmOpen(false)}
+          pending={applying}
+          confirm={() => void apply(current)}
+          label={forceReinstall ? t.coreUpdateReinstall : t.coreUpdateApply}
+          cancelLabel={t.cancel}
+        >
+          <Text>{noticeText(t.coreUpdateConfirmHelp, {latest: current.latest_version ?? current.current_version})}</Text>
+        </EditDialog>
+      )}
     </VStack>
   );
 }
@@ -166,7 +174,7 @@ function CoreUpdateSection({connection}: {connection: Connection}) {
 export function AboutPanel({connection}: {connection: Connection}) {
   const t = useMessages();
   const locale = useContext(LocaleContext);
-  const version = useRead(useCallback(() => connection.api.version(), [connection]));
+  const version = useRead(useCallback((signal?: AbortSignal) => connection.api.version(signal), [connection]));
   const engine = version.data?.engine;
   const rows = [
     {label: t.address, value: connection.address === 'mock' ? t.demoName : connection.address},

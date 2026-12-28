@@ -15,9 +15,9 @@
 | **完整 UDP / QUIC 透明代理 & 内核追踪** | 支持完整 UDP / HTTP3 (QUIC) 透明转发、节点评分 QUIC 探测，并新增 ARM64 `kprobe`/`kretprobe` 内核 UDP 接收跟踪回退（解决 GKI 6.1+ / 6.6+ `fentry` `ENOTSUPP` 问题） |
 | **数据路径实时健康校验** | 通过 `BPF_PROG_QUERY` 与 Netlink `cls_bpf` 实时核查 cgroup、`daens` `sk_lookup` 与 TC 链，Doona 面板数据路径完整显示 **`活动 / 已附加 / 健康`** |
 | **官方原版 BoxProxy 原生支持** | 已正式**取消自维护的 Rust 重构版 BoxProxy / `boxctl`（同步解决 `#6`、`#7`）**，全面回归官方原版 **BoxProxy（`com.boxproxy.box`，`>= 26.12.14.dfd5404` / `v386`，官方链接：<https://t.me/zero_o0/341>）**；官方客户端内置的 `boxctl` 与核心更新器已原生支持 `honk` 核心、`ebpf` 模式、Doona 面板及 `Wcoom/honk-android` 在线更新 |
-| **双面板无缝协同** | 同时启用本机 `Clash API`（`127.0.0.1:9090`，驱动 BoxProxy 原生「面板」页）与内嵌 **Doona 原生面板**（同步上游 `Zakkaus/doona` `d3caa943` / `0.1.0-rc.10`，`http://127.0.0.1:9527/ui/`，BoxProxy 首页点击「WebUI」直连；兼容官方 BoxProxy `startup-config.dae` 自动恢复 `--store db` 全功能编辑；连接准入冻结链路与规则归属修复 `#9`；支持设备代理作用域、监听密钥下编辑策略组/规则/DNS、修订历史、独立 cgroup 内存遥测、地理数据更新及 **核心在线检测更新与热重启**） |
+| **双面板无缝协同** | BoxProxy 原生「面板」使用本机 Clash API（`127.0.0.1:9090`），首页「WebUI」打开内嵌 Doona（`http://127.0.0.1:9527/ui/`）。Doona 基于 `Zakkaus/doona` 的 `a421682f`（`0.1.0-rc.10`），标准版与 Lite 版均保留 Android 核心在线更新入口。 |
 | **双端核心在线更新** | 内核 Native API `/api/v1/x-honk/core/update`（Doona **设置 → 核心更新**）与官方 BoxProxy **工具 → 更新核心** 均原生对接 `Wcoom/honk-android` GitHub Releases，支持 SHA-256 与 ELF64 校验后原子替换并分离自重启 |
-| **DNS 与连接恢复** | 同步 `daeuniverse/honk` 主线至 `a0d602b3`（`v0.1.0-beta.8`）。路由失效时替换直连 UDP DNS 套接字，保留在途查询；合入 NFQUEUE 单次写锁激活、非法 TLS 指纹链接隔离及 Android Wi-Fi 热点 `dae0_ingress` 回复包类型与 headroom 扩容修复（`#10`）。保留 Android 主备解析超时预算、DNS 大小写兼容、DoH 连接保活和跨订阅去重。|
+| **上游核心同步** | `daeuniverse/honk` 主线同步至 `3c38c326`，包含 Shadowsocks 多跳 UDP 链、DNS 复用 TCP 流失败后新建连接重试、地理数据热重载和 TUN/Direct 轮询优化。详见 [v1.0.21 发布记录](./CHANGELOG.md#v1021-2026-12-28)。 |
 | **USB 共享网络免劫持** | 内核 `wan_egress_l3` 自动放行 `rndis0`/`ncm0`/`usb0` 转发包，默认配置放行 `dnsmasq`，开启 USB 热点不劫持宿主电脑流量 |
 
 ---
@@ -35,8 +35,8 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `honk-android-arm64` | 静态链接 `aarch64-unknown-linux-musl` 的 `honk-core`（支持 Linux 5.4+ / 5.10+ / GKI 6.1+ / 6.6+ / 6.18+，基于上游 `a0d602b3` + 内嵌 Doona `d3caa943` / `0.1.0-rc.10`，含双对象 eBPF 适配、Wi-Fi 热点 `bcmdhd` headroom 修复 `#10`、独立 cgroup 内存遥测、核心在线更新、连接归属修复 `#9` 及上游 `#569`/`#583`/`#596`/`#605`/`#606`/`#611`/`#617` 修复） |
-| `config.example.dae` | 脱敏后的 Android 全功能 7 源融合分流配置模板（默认路径 `/data/user/0/com.boxproxy.box/files/box/honk/data`，国内域名/App/IP 全面采用 `direct(must) && !dport(53)` 内核原生直连，前置 `dport(853)` 防私人 DNS 穿透，含去广告、WebRTC 防泄漏、抖音 CDN UDP DNS 优化及 `Wcoom/honk-rules-dat` 云端自动拉取） |
+| `honk-android-arm64` | 静态链接的 `honk-core`（`aarch64-unknown-linux-musl`），基于 honk `3c38c326` 与 Doona `a421682f`，内置现代与 `compat-5x` eBPF 对象以及标准版和 Lite 版面板。 |
+| `config.example.dae` | 脱敏的 Android 分流配置模板，含国内直连、DNS、去广告、WebRTC 防泄漏和地理数据下载设置。 |
 | `SHA256SUMS.txt` | 所有发布产物的 SHA-256 校验值 |
 
 > 官方配套客户端 APK（`BoxProxy-26.12.14.dfd5404-arm64-v8a.apk`，SHA-256 `66985aff0a88699cf57e88184c2356f98808140876ee32c34ffd3031261f8c51`）请直接从官方发布渠道 <https://t.me/zero_o0/341> 获取，不再由本仓库二次打包分发。
@@ -79,8 +79,8 @@ python3 stackmap.py src/crates/honk-ebpf/target/bpfel-unknown-none/release/prebu
 
 ```text
 honk-android/
-├── src/                  honk 完整源码（同步上游 main a0d602b3）+ Android 适配与上游 Issue 修复
-├── webui/                嵌入式 Doona 原生前端（同步上游 Zakkaus/doona d3caa943 + 核心更新扩展）
+├── src/                  honk 完整源码（同步上游 main 3c38c326）+ Android 适配与上游 Issue 修复
+├── webui/                嵌入式 Doona 原生前端（同步上游 Zakkaus/doona a421682f + 核心更新扩展）
 ├── toolchain/            zig + rust-lld 的 aarch64-linux-musl 交叉编译包装器
 ├── lib/                  静态链接所需的 aarch64 libc++ / libc++abi / compiler_rt 归档
 ├── config/               脱敏后的 Android 推荐配置模板（config.example.dae）

@@ -164,7 +164,6 @@ struct Fact {
     key: Key,
     code: CompatCode,
     location: SourceLocation,
-    embedded_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -174,7 +173,12 @@ impl CompatFacts {
     pub fn report(&self, profile: CompatProfile) -> CompatReport {
         let mut report = CompatReport::default();
         for fact in &self.0 {
-            if fact.embedded_only && profile != CompatProfile::EmbeddedBareTun {
+            if profile == CompatProfile::Daemon
+                && matches!(
+                    fact.code,
+                    CompatCode::HostOwned | CompatCode::InProcessListener | CompatCode::NoClashListener
+                )
+            {
                 continue;
             }
             let (effect, code, message) = fact.code.description();
@@ -234,27 +238,23 @@ impl<'d> Declarations<'d> {
             };
             use CompatCode::*;
             use Key::*;
-            let (code, embedded_only) = match key {
+            let code = match key {
                 Protect | Pprof | WaitNetwork | AutoKernel | AllowInsecure | SniffTimeout
                 | Fragment | FragmentLength | FragmentInterval | Mptcp | BandwidthTx
-                | BandwidthRx => (Some(NoRuntimeConsumer), false),
-                // 守护进程会在启动和重载时应用备用 DNS，嵌入模式由宿主提供。
-                FallbackResolver => (Some(NoRuntimeConsumer), true),
-                Tproxy | Mark | LogFile | ShutdownWait | Name | Mtu | Address4 | Address6
-                | Table | Priority => (Some(HostOwned), true),
+                | BandwidthRx => Some(NoRuntimeConsumer),
+                FallbackResolver | Tproxy | Mark | LogFile | ShutdownWait | Name | Mtu
+                | Address4 | Address6 | Table | Priority => Some(HostOwned),
                 Enabled | Listen | Secret | Password | Anonymous | Origins | Hosts | Ui | Write => {
-                    (Some(InProcessListener), true)
+                    Some(InProcessListener)
                 }
-                Controller | ClashUi | Download | Detour | ClashSecret | Mode => {
-                    (Some(NoClashListener), true)
-                }
+                Controller | ClashUi | Download | Detour | ClashSecret | Mode => Some(NoClashListener),
                 HttpTargets | DnsTargets => {
                     let targets = scalars::list_value(
                         value,
                         scalars::ListOptions::CHECK_TARGETS,
                         diagnostics,
                     );
-                    let code = if key == HttpTargets {
+                    if key == HttpTargets {
                         (targets
                             .iter()
                             .filter(|url| decode_health_http_target(url).is_ok())
@@ -270,16 +270,12 @@ impl<'d> Declarations<'d> {
                             && select_dns_check_target(&targets)
                                 .is_ok_and(|target| target.is_some()))
                         .then_some(SelectedDnsTarget)
-                    };
-                    (code, false)
+                    }
                 }
                 Fingerprint => {
                     let requested = value.unquote().raw().trim();
-                    (
-                        (!requested.is_empty() && !requested.starts_with("chrome"))
-                            .then_some(ChromeFingerprint),
-                        false,
-                    )
+                    (!requested.is_empty() && !requested.starts_with("chrome"))
+                        .then_some(ChromeFingerprint)
                 }
                 Bind | Capture | Upstream | Policy | CheckUrl => {
                     unreachable!("handled by declaration owner")
@@ -291,7 +287,6 @@ impl<'d> Declarations<'d> {
                     Fact {
                         key,
                         code,
-                        embedded_only,
                         location: locate(line.span),
                     },
                 );
@@ -308,7 +303,6 @@ impl<'d> Declarations<'d> {
                 key,
                 location,
                 code: CompatCode::HostOwned,
-                embedded_only: true,
             },
         );
     }
@@ -334,7 +328,6 @@ impl<'d> Declarations<'d> {
             let fact = |key, code| Fact {
                 key,
                 code,
-                embedded_only: false,
                 location: locate(line.span),
             };
             match key.raw() {
@@ -372,10 +365,9 @@ impl<'d> Declarations<'d> {
                 key: Key::Upstream,
                 code: CompatCode::CombinedDnsTransport,
                 location,
-                embedded_only: false,
             }))
             .collect();
-        facts.sort_by_key(|f| {
+        facts.sort_unstable_by_key(|f| {
             (
                 f.location.source_index,
                 f.location.span.start_line,

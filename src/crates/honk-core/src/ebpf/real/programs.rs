@@ -70,15 +70,6 @@ pub(super) fn retain_consumer_maps(bpf: &mut Ebpf) -> anyhow::Result<KernelMaps>
 }
 
 impl ProgramLoader {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn new(
-        object: Ebpf,
-        maps: KernelMaps,
-        trace_available: bool,
-    ) -> anyhow::Result<(Arc<Self>, KernelMaps)> {
-        Self::new_with_mode(object, maps, trace_available, false)
-    }
-
     pub(super) fn new_with_mode(
         mut object: Ebpf,
         mut maps: KernelMaps,

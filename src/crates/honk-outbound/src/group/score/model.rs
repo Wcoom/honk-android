@@ -13,7 +13,7 @@ const CANARY: Duration = Duration::from_secs(30);
 const PRESSURE_INTERVAL: Duration = Duration::from_secs(15);
 const RECENT: Duration = Duration::from_secs(120);
 const PROMOTE_MARGIN_FLOOR: Duration = Duration::from_millis(15);
-pub(in crate::group) const HOT_MAX: usize = 12;
+pub(in crate::group) const HOT_MAX: usize = 32;
 
 fn escape_limit(rtt: Duration) -> Duration {
     rtt.saturating_add((rtt / 2).max(Duration::from_millis(40)))
@@ -28,7 +28,8 @@ fn significantly_faster(challenger: Duration, incumbent: Duration) -> bool {
 
 pub(in crate::group) fn capacity(n: usize) -> usize {
     let floor = n.isqrt();
-    n.min((floor + usize::from(floor * floor < n) + 1).clamp(4, HOT_MAX))
+    let sqrt_bound = floor + usize::from(floor * floor < n) + 1;
+    n.min((n / 4).max(sqrt_bound).clamp(4, HOT_MAX))
 }
 
 #[derive(Default)]
@@ -596,8 +597,9 @@ impl Score {
         self.hot = hot;
         self.epoch += 1;
         self.challenger = None;
-        if self.winner.is_some_and(|id| !self.contains(id)) && self.canary.is_some() {
-            let c = self.take_canary(TrialOutcome::Cancelled).unwrap();
+        if self.winner.is_some_and(|id| !self.contains(id))
+            && let Some(c) = self.take_canary(TrialOutcome::Cancelled)
+        {
             self.rollback(*c, now, true);
         } else if self.winner.is_none_or(|id| {
             !self.contains(id)
@@ -765,9 +767,7 @@ impl Score {
             return None;
         };
         let canary = self.canary_id(id, now);
-        if canary.is_some()
-            && let Some(c) = &mut self.canary
-        {
+        if let Some(c) = self.canary.as_mut().filter(|_| canary.is_some()) {
             c.flows += 1;
         }
         Some((lease, canary))
@@ -1237,8 +1237,6 @@ impl Score {
         preferred: Option<Uuid>,
     ) {
         let k = capacity(self.members.len());
-        let rescue = self.network == SelectionNetwork::Udp
-            || self.hot.iter().all(|s| !self.members[&s.node].closed());
         let mut changed = false;
         for id in cold {
             let Some(&Some(rtt)) = readings.get(&id) else {
@@ -1277,7 +1275,10 @@ impl Score {
                         .filter(|s| self.cluster(s.node) == Some(c))
                         .count()
                 };
-                let new_cluster = cluster.filter(|&c| undemoted && count(c) == 0);
+                let new_cluster = undemoted && cluster.is_some_and(|c| count(c) == 0);
+                // Once a cold leaf can serve TCP, keep the remaining slots for live recovery.
+                let rescue = self.network == SelectionNetwork::Udp
+                    || self.hot.iter().all(|s| !self.members[&s.node].closed());
                 let victim =
                     self.hot
                         .iter()
@@ -1302,9 +1303,8 @@ impl Score {
                             let priority = if undemoted && rtt <= old && m.demoted.is_some() {
                                 Priority::Demoted
                             } else if rtt <= old
-                                && let (Some(cc), Some(vc)) = (new_cluster, m.cluster)
-                                && cc != vc
-                                && count(vc) >= 3
+                                && new_cluster
+                                && m.cluster.is_some_and(|c| count(c) >= 3)
                             {
                                 Priority::Redundant
                             } else if significantly_faster(rtt, old) {
@@ -1639,6 +1639,25 @@ mod telemetry_tests {
     }
 
     #[test]
+    fn tcp_cold_rescue_keeps_the_other_tripped_slots_in_the_same_wave() {
+        let ids = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+        let [a, b, c, d, e, f] = ids;
+        let now = Instant::now();
+        let mut s = Score::new(SelectionNetwork::Tcp, ids);
+        s.install([a, b, c, d].map(|node| Slot { node, via: None }).into(), None, now);
+        for id in [a, b, c, d] {
+            for _ in 0..TRIP {
+                s.members.get_mut(&id).unwrap().failure(None, now);
+            }
+        }
+        let readings = HashMap::from([e, f].map(|id| (id, Some(Duration::from_millis(40)))));
+        s.observe_cold([e, f].into_iter(), &readings, now, None);
+        assert_eq!(s.winner, Some(e));
+        assert!(!s.contains(f));
+        assert_eq!(s.evictions_since_success, 1);
+    }
+
+    #[test]
     fn cluster_cold_victims_follow_health_before_diversity_and_rtt() {
         let ids = [1, 2, 3, 4, 5].map(Uuid::from_u128);
         let [a, b, c, d, e] = ids;
@@ -1858,6 +1877,22 @@ mod telemetry_tests {
         s.transfer(b, fast, false, t);
         assert_eq!(s.slow_trial, None);
         assert_eq!(s.origin_hold_until, None);
+    }
+
+    #[test]
+    fn capacity_scales_for_large_groups_within_hot_max() {
+        assert_eq!(capacity(0), 0);
+        assert_eq!(capacity(4), 4);
+        assert_eq!(capacity(6), 4);
+        assert_eq!(capacity(8), 4);
+        assert_eq!(capacity(10), 5);
+        assert_eq!(capacity(14), 5);
+        assert_eq!(capacity(50), 12);
+        assert_eq!(capacity(64), 16);
+        assert_eq!(capacity(102), 25);
+        assert_eq!(capacity(128), 32);
+        assert_eq!(capacity(144), HOT_MAX);
+        assert_eq!(capacity(512), HOT_MAX);
     }
 
     #[test]

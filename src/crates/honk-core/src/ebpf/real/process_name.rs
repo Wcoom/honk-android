@@ -39,9 +39,7 @@ fn probe_pair(
     let mm_arg_start_offset = offsets.map(|value| value.mm_arg_start).unwrap_or_default();
     let mut loader = EbpfLoader::new();
     if std::env::var_os("HONK_KERNEL_5X_DIAG").is_some() {
-        loader.verifier_log_level(
-            aya::VerifierLogLevel::DEBUG | aya::VerifierLogLevel::STATS,
-        );
+        loader.verifier_log_level(aya::VerifierLogLevel::DEBUG | aya::VerifierLogLevel::STATS);
     }
     loader
         .btf(kernel_btf)
@@ -56,7 +54,7 @@ fn probe_pair(
                 sock_addr_name,
                 error = %err,
                 error_debug = ?err,
-                "[K5X-DIAG] process_name probe EbpfLoader::load failed (falling back to Comm)"
+                "process_name probe EbpfLoader::load failed (falling back to Comm)"
             );
             return false;
         }

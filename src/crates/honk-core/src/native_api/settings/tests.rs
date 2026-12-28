@@ -490,3 +490,70 @@ async fn recorder_modes_and_activation_preserve_separate_demand() {
         drop(admitted);
     }
 }
+
+#[tokio::test]
+async fn persisted_recording_modes_survive_reload_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::state::StateDb::open(dir.path()).unwrap());
+    let config = Config::default();
+    let id = RequestId("persist-recording".into());
+
+    // Fresh DB has no persisted recording settings yet.
+    assert!(
+        RecordingSettings::load(Some(Arc::clone(&db)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let owner = NativeObservation::new(&config);
+    let patch: Patch =
+        serde_json::from_value(json!({"record_flows":"on","record_logs":"off"})).unwrap();
+    owner
+        .settings
+        .check(&config.experimental.native_api, patch, &id)
+        .unwrap();
+    let landed = owner
+        .settings
+        .land(
+            &owner,
+            &config.experimental.native_api,
+            patch,
+            None,
+            Some(&db),
+            &id,
+        )
+        .unwrap();
+    assert_eq!(landed["recording"]["flows"]["mode"], "on");
+    assert_eq!(landed["recording"]["flows"]["active"], true);
+    assert_eq!(landed["recording"]["logs"]["mode"], "off");
+    assert_eq!(landed["recording"]["dns_log"]["mode"], "auto");
+
+    // Reload preserves persisted recording modes while still resetting ephemeral fields.
+    owner.settings.activate(&owner, &config);
+    let reloaded = owner.settings.snapshot();
+    assert_eq!(reloaded["recording"]["flows"]["mode"], "on");
+    assert_eq!(reloaded["recording"]["flows"]["active"], true);
+    assert_eq!(reloaded["recording"]["logs"]["mode"], "off");
+    assert_eq!(reloaded["recording"]["dns_log"]["mode"], "auto");
+    assert!(owner.core.flows.recording());
+
+    // Simulate process restart against the same StateDb.
+    drop(owner);
+    let reopened = Arc::new(crate::state::StateDb::open(dir.path()).unwrap());
+    let loaded = RecordingSettings::load(Some(reopened))
+        .await
+        .unwrap()
+        .expect("persisted modes");
+    assert_eq!(
+        loaded,
+        [RecorderMode::On, RecorderMode::Off, RecorderMode::Auto]
+    );
+    let restarted = NativeObservation::new(&config);
+    restarted.settings.init_persisted_modes(&restarted, loaded);
+    let snap = restarted.settings.snapshot();
+    assert_eq!(snap["recording"]["flows"]["mode"], "on");
+    assert_eq!(snap["recording"]["flows"]["active"], true);
+    assert_eq!(snap["recording"]["logs"]["mode"], "off");
+    assert!(restarted.core.flows.recording());
+}

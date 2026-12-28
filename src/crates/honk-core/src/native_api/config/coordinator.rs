@@ -74,12 +74,13 @@ impl ConfigService {
         *self.sender.lock() = Some(sender);
         let (stop, mut stopping) = watch::channel(false);
         let service = Arc::clone(self);
+        let source_managed = initial.is_some();
         let task = tokio::spawn(async move {
             let mut worker = Worker {
                 service,
                 store,
                 data_dir,
-                source_managed: initial.is_some(),
+                source_managed,
                 active,
                 log_files,
                 startup_downgrades,
@@ -93,15 +94,7 @@ impl ConfigService {
             }
             receiver.close();
             while let Some(work) = receiver.recv().await {
-                match work {
-                    Work::Validate { response, .. } => {
-                        let _ = response.send(Err(unavailable()));
-                    }
-                    Work::Manage { response, .. } => {
-                        let _ = response.send(Err(unavailable()));
-                    }
-                    _ => {}
-                }
+                worker.reject(work, unavailable());
             }
         });
         ConfigCoordinator {
@@ -134,24 +127,30 @@ impl ConfigCoordinator {
 }
 
 impl Worker {
+    fn reject(&self, work: Work, error: ApiError) {
+        match work {
+            Work::Validate { response, .. } => {
+                let _ = response.send(Err(error));
+            }
+            Work::Manage { response, .. } => {
+                let _ = response.send(Err(error));
+            }
+            Work::Replace { reservation, .. }
+            | Work::Create { reservation, .. }
+            | Work::GeoUpdate { reservation, .. }
+            | Work::GroupPatch { reservation, .. }
+            | Work::Reload { reservation }
+            | Work::Import { reservation }
+            | Work::ActivateRevision { reservation, .. } => {
+                self.service.operations.reject(&reservation.id, error);
+            }
+            Work::Sighup => tracing::warn!("SIGHUP refused while engine is not running"),
+        }
+    }
+
     async fn perform(&mut self, work: Work) {
         if let Err(error) = self.service.check_phase(&work) {
-            match work {
-                Work::Manage { response, .. } => {
-                    let _ = response.send(Err(error));
-                }
-                Work::Replace { reservation, .. }
-                | Work::Create { reservation, .. }
-                | Work::GeoUpdate { reservation, .. }
-                | Work::GroupPatch { reservation, .. }
-                | Work::Reload { reservation }
-                | Work::Import { reservation }
-                | Work::ActivateRevision { reservation, .. } => {
-                    self.service.operations.reject(&reservation.id, error);
-                }
-                Work::Sighup => tracing::warn!("SIGHUP refused while engine is not running"),
-                _ => unreachable!("excluded non-activation work"),
-            }
+            self.reject(work, error);
             return;
         }
         match work {
@@ -177,7 +176,7 @@ impl Worker {
                 catalog,
                 reservation,
             } => {
-                let id = reservation.id.clone();
+                let id = &reservation.id;
                 let group_id = patch.id.clone();
                 let revision = patch.revision.clone();
                 match self
@@ -186,7 +185,7 @@ impl Worker {
                 {
                     Ok(Some((name, (candidate, sources, diagnostics, committed)))) => {
                         self.replace_operation(
-                            &id,
+                            id,
                             ActivationRequest {
                                 candidate,
                                 sources: Some(sources),
@@ -200,10 +199,10 @@ impl Worker {
                         .await;
                     }
                     Ok(None) => {
-                        self.service.operations.accept(&id);
-                        self.service.operations.running(&id);
+                        self.service.operations.accept(id);
+                        self.service.operations.running(id);
                         self.service.operations.succeed(
-                            &id,
+                            id,
                             crate::native_api::operations::OperationResult::GroupUpdate {
                                 group_id,
                                 config_revision: revision,
@@ -211,7 +210,7 @@ impl Worker {
                         );
                     }
                     Err(error) => {
-                        self.service.operations.reject(&id, error);
+                        self.service.operations.reject(id, error);
                     }
                 }
             }
@@ -225,8 +224,7 @@ impl Worker {
                 if_match,
                 reservation,
             } => {
-                let id = reservation.id.clone();
-                match self
+                let prepared = self
                     .prepare_replace(
                         &source_id,
                         content,
@@ -236,26 +234,8 @@ impl Worker {
                         |_| Ok(()),
                     )
                     .await
-                {
-                    Ok(((candidate, sources, diagnostics, committed), ())) => {
-                        self.replace_operation(
-                            &id,
-                            ActivationRequest {
-                                candidate,
-                                sources: Some(sources),
-                                diagnostics,
-                                expected_group_revision: None,
-                                deferred_provider: None,
-                            },
-                            None,
-                            committed,
-                        )
-                        .await;
-                    }
-                    Err(error) => {
-                        self.service.operations.reject(&id, error);
-                    }
-                }
+                    .map(|(prepared, ())| prepared);
+                self.tree_operation(&reservation.id, prepared).await;
             }
             Work::Create {
                 path,
@@ -263,27 +243,26 @@ impl Worker {
                 include_in,
                 reservation,
             } => {
-                let id = reservation.id.clone();
                 let prepared = self
                     .prepare_create(path, content, include_in, &reservation.principal)
                     .await;
-                self.tree_operation(&id, prepared).await;
+                self.tree_operation(&reservation.id, prepared).await;
             }
             Work::Import { reservation } => {
-                let id = reservation.id.clone();
                 let prepared = self.prepare_import(&reservation.principal).await;
-                self.tree_operation(&id, prepared).await;
+                self.tree_operation(&reservation.id, prepared).await;
             }
             Work::ActivateRevision {
                 number,
                 condition,
                 reservation,
             } => {
-                let id = reservation.id.clone();
-                let SourceStore::Db(db) = self.store.clone() else {
-                    unreachable!("revision activation requires a database")
-                };
+                let id = &reservation.id;
+                let store = self.store.clone();
                 let state = tokio::task::spawn_blocking(move || {
+                    let SourceStore::Db(db) = store else {
+                        return Err(unsupported());
+                    };
                     let head = db.head().map_err(|_| unavailable())?;
                     if let Some(condition) = condition {
                         condition.check_head(head)?;
@@ -298,20 +277,20 @@ impl Worker {
                     Ok((head, noop))
                 })
                 .await
-                .unwrap_or(Err(unavailable()));
+                .unwrap_or_else(|_| Err(unavailable()));
                 let (head, noop) = match state {
                     Ok(state) => state,
                     Err(error) => {
-                        self.service.operations.reject(&id, error);
+                        self.service.operations.reject(id, error);
                         return;
                     }
                 };
                 if noop {
-                    self.service.operations.accept(&id);
-                    self.service.operations.running(&id);
+                    self.service.operations.accept(id);
+                    self.service.operations.running(id);
                     let generation = self.active.load().generation;
                     self.service.operations.succeed(
-                        &id,
+                        id,
                         super::super::operations::OperationResult::Reload {
                             active_generation_id: Some(format!(
                                 "{}:{generation}",
@@ -324,17 +303,17 @@ impl Worker {
                     let prepared = self
                         .prepare_revision(number, head, &reservation.principal)
                         .await;
-                    self.tree_operation(&id, prepared).await;
+                    self.tree_operation(id, prepared).await;
                 }
             }
             Work::Reload { reservation } => {
-                let id = reservation.id.clone();
-                self.service.operations.accept(&id);
-                self.service.operations.running(&id);
+                let id = &reservation.id;
+                self.service.operations.accept(id);
+                self.service.operations.running(id);
                 match self.load().await {
                     Ok((candidate, sources, diagnostics)) => {
                         self.reload_operation(
-                            &id,
+                            id,
                             ActivationRequest {
                                 candidate,
                                 sources,
@@ -364,7 +343,7 @@ impl Worker {
                         {
                             rows.retain(|row| row["level"] == "error");
                         }
-                        self.failed(&id, code, message, details);
+                        self.failed(id, code, message, details);
                     }
                 }
             }
@@ -454,7 +433,7 @@ impl Worker {
                 .deferred_subscriptions()
                 .await
                 .map_err(|_| unavailable())?;
-            Some((active, self.data_dir.clone(), deferred))
+            Some((active, deferred))
         } else {
             None
         };
@@ -475,18 +454,17 @@ impl Worker {
                 config.ensure_builtin_nodes();
                 return Ok((config, None, diagnostics));
             }
-            let mut loaded = store
-                .load(&HashMap::new(), &mut diagnostics)
+            let (loaded, root) = store
+                .load_current(profile, &data_dir, &mut diagnostics)
                 .map_err(|error| reject(error, &diagnostics, &[]))?;
-            store.apply_db_defaults(profile, &mut loaded.config, &data_dir);
             // Reload admission permits unavailable geo assets; failed fingerprint capture
             // must not tighten that contract or retain a stale dependency baseline.
             let dependencies = capture
-                .and_then(|(active, data_dir, deferred)| {
+                .map(|(active, deferred)| {
                     offline::capture_for_coordinator(
                         profile,
                         loaded.clone(),
-                        store.dependency_root(),
+                        root,
                         &active,
                         &data_dir,
                         SourceLimits::DEFAULT,
@@ -494,8 +472,16 @@ impl Worker {
                         &deferred,
                         None,
                     )
-                    .ok()
-                    .map(|captured| captured.dependencies)
+                    .map_or_else(
+                        |error| {
+                            tracing::warn!(
+                                code = error.diagnostic.code,
+                                "Reload could not capture dependency fingerprints"
+                            );
+                            Vec::new()
+                        },
+                        |captured| captured.dependencies,
+                    )
                 })
                 .unwrap_or_default();
             let mut config = profile
@@ -785,21 +771,21 @@ impl Worker {
         if let Some(reason) = refusal {
             return Err(denied().with_reason(reason));
         }
-        let target = accepted.update.sources[index].path.clone();
         let mut check = self.candidate_check().await?;
-        let source_id = source_id.to_owned();
         let principal = principal.to_owned();
         #[cfg(test)]
         let before_replace = self.service.before_replace.lock().take();
         let service = Arc::clone(&self.service);
         tokio::task::spawn_blocking(move || {
-            let store = check.store.clone();
-            let moved = || condition.refused(&store, &target, changed);
+            let store = &check.store;
+            let target = &accepted.update.sources[index].path;
+            let source_id = &accepted.ids[target];
+            let moved = || condition.refused(store, target, changed);
             let refused = |error| match error {
                 WriteError::Conflict => moved(),
-                error => store_write_error(&store, error),
+                error => store_write_error(store, error),
             };
-            let pin = store.pin(&target).map_err(refused)?;
+            let pin = store.pin(target).map_err(refused)?;
             if !condition.holds(&pin.sha256()) {
                 return Err(moved());
             }
@@ -815,15 +801,15 @@ impl Worker {
                     return Err(moved());
                 }
             }
-            let mut overlay = HashMap::new();
-            overlay.insert(target.clone(), Arc::<str>::from(content.as_str()));
+            let content: Arc<str> = content.into();
+            let overlay = HashMap::from([(target.clone(), Arc::clone(&content))]);
             let mut diagnostics = Vec::new();
             let loaded = store.load(&overlay, &mut diagnostics).map_err(|error| {
                 config_error(
                     error,
                     &diagnostics,
                     &accepted.update.sources,
-                    Some(&source_id),
+                    Some(source_id),
                     Some(&accepted.ids),
                 )
             })?;
@@ -854,11 +840,11 @@ impl Worker {
                 &mut diagnostics,
                 Some(validation::SourceWrite {
                     accepted: &accepted,
-                    target: (&target, &content),
+                    target: (target, &content),
                     include_in: false,
                     block_edits: block_edit.then_some(&overlay),
                 }),
-                Some(&source_id),
+                Some(source_id),
                 Some(&accepted.ids),
             )?;
             let projection = project(&validated.config)?;
@@ -1114,8 +1100,7 @@ impl Precondition {
         let still = match self {
             Self::Source(if_match) => store
                 .pin(target)
-                .ok()
-                .is_some_and(|pin| if_match.matches(&pin.sha256())),
+                .is_ok_and(|pin| if_match.matches(&pin.sha256())),
             // No client condition: any concurrent change is a conflict.
             Self::Internal { .. } => true,
         };

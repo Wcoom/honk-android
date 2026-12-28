@@ -126,7 +126,13 @@ echo "[4/5] Installing files, fixing ownership/permissions, and validating confi
 set -e
 BOX="$BOX"
 OWNER=\$(stat -c "%u:%g" "\$BOX")
-mkdir -p "\$BOX/bin" "\$BOX/honk/data"
+mkdir -p "\$BOX/bin"
+for dir in "\$BOX/honk" "\$BOX/honk/data"; do
+  if [ ! -d "\$dir" ]; then
+    mkdir "\$dir"
+    chown "\$OWNER" "\$dir"
+  fi
+done
 
 if [ "$PUSH_HONK" = "1" ]; then
   cp /data/local/tmp/honk_deploy_bin "\$BOX/bin/honk"
@@ -154,7 +160,6 @@ if [ "$PUSH_GEOSITE" = "1" ]; then
   chown "\$OWNER" "\$BOX/honk/data/geosite.dat"
 fi
 
-chown -R "\$OWNER" "\$BOX/honk"
 rm -f /data/local/tmp/honk_deploy_bin /data/local/tmp/boxctl_deploy_bin \
       /data/local/tmp/honk_deploy_config.dae /data/local/tmp/honk_deploy_geoip.dat \
       /data/local/tmp/honk_deploy_geosite.dat

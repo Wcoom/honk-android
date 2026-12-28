@@ -85,14 +85,27 @@ export function scanConfig(text: string) {
     if (kind === 'symbol' && c === '{') {
       let headIndex = tokens.length - 1;
       while (headIndex >= 0 && (tokens[headIndex].kind === 'comment' || text.slice(tokens[headIndex].from, tokens[headIndex].to) === ':')) headIndex--;
+      let firstIndex = headIndex;
+      if (headIndex >= 0) {
+        const headLine = tokens[headIndex].line;
+        while (firstIndex > 0) {
+          const prev = tokens[firstIndex - 1];
+          const prevRaw = text.slice(prev.from, prev.to);
+          if (prev.line !== headLine || prev.depth !== stack.length || prev.kind === 'comment' || prevRaw === '{' || prevRaw === '}') break;
+          firstIndex--;
+        }
+      }
+      const first = tokens[firstIndex];
       const head = tokens[headIndex];
+      const rawName = first && head ? text.slice(first.from, head.to) : '';
+      const name = first && head ? (first === head ? unquote(rawName) : rawName) : '';
       const block: TextBlock = {
-        name: head ? unquote(text.slice(head.from, head.to)) : '',
-        from: head?.from ?? from,
+        name,
+        from: first?.from ?? from,
         open: from,
         close: text.length,
         to: text.length,
-        line: head?.line ?? line,
+        line: first?.line ?? line,
         endLine: line,
         depth: stack.length,
         children: []

@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::Read,
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -21,7 +22,9 @@ use super::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, timestamp,
     types::{RequestId, TrafficSummary},
 };
-use crate::control::resource_budget::{bounded_read, cgroup_limit, process_cgroup, unsigned};
+use crate::control::resource_budget::{
+    bounded_read, cgroup_directory, cgroup_limit, mount_path, unsigned,
+};
 
 pub(super) const TRAFFIC_RETENTION: Duration = Duration::from_secs(3600);
 pub(super) const MEMORY_RETENTION: Duration = Duration::from_secs(600);
@@ -451,27 +454,6 @@ fn rss(status: &str) -> Option<u64> {
     })
 }
 
-fn mount_path(value: &str) -> Option<PathBuf> {
-    let mut bytes = Vec::with_capacity(value.len());
-    let mut source = value.as_bytes().iter().copied();
-    while let Some(byte) = source.next() {
-        bytes.push(if byte == b'\\' {
-            match [source.next()?, source.next()?, source.next()?] {
-                [b'0', b'4', b'0'] => b' ',
-                [b'0', b'1', b'1'] => b'\t',
-                [b'0', b'1', b'2'] => b'\n',
-                [b'1', b'3', b'4'] => b'\\',
-                _ => return None,
-            }
-        } else {
-            byte
-        });
-    }
-    use std::os::unix::ffi::OsStringExt;
-    let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-    safe_absolute(&path).then_some(path)
-}
-
 fn safe_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -520,39 +502,33 @@ fn cgroup_v1_memory_directory(membership: &str, mountinfo: &str) -> Option<PathB
 }
 
 fn cgroup_v1_events(failcnt: Option<&str>, oom_control: Option<&str>) -> [Option<u64>; 3] {
-    let high = failcnt.and_then(unsigned);
-    let parsed = oom_control.map(cgroup_events).unwrap_or([None; 3]);
-    let oom = oom_control.and_then(|text| {
-        let mut matching = text.lines().filter_map(|line| {
-            let mut words = line.split_whitespace();
-            if words.next()? != "under_oom" {
-                return None;
-            }
-            let value = words.next().and_then(unsigned);
-            Some(if words.next().is_none() { value } else { None })
-        });
-        let val = matching.next().flatten();
-        if matching.next().is_some() { None } else { val }
-    });
-    [high, oom, parsed[2]]
+    let [oom, killed] = event_values(oom_control.unwrap_or_default(), ["under_oom", "oom_kill"]);
+    [failcnt.and_then(unsigned), oom, killed]
 }
+
 fn cgroup_events(contents: &str) -> [Option<u64>; 3] {
-    let mut result = [None; 3];
-    for (index, name) in ["high", "oom", "oom_kill"].into_iter().enumerate() {
-        let mut matching = contents.lines().filter_map(|line| {
-            let mut words = line.split_whitespace();
-            if words.next()? != name {
-                return None;
-            }
-            let value = words.next().and_then(unsigned);
-            Some(if words.next().is_none() { value } else { None })
-        });
-        result[index] = matching.next().flatten();
-        if matching.next().is_some() {
-            result[index] = None;
-        }
+    event_values(contents, ["high", "oom", "oom_kill"])
+}
+
+/// A malformed or repeated field is unknown, even if a later line looks valid.
+fn event_values<const N: usize>(contents: &str, names: [&str; N]) -> [Option<u64>; N] {
+    let mut values = [None; N];
+    let mut seen = [false; N];
+    for line in contents.lines() {
+        let mut words = line.split_whitespace();
+        let Some(name) = words.next() else { continue };
+        let Some(index) = names.iter().position(|&key| key == name) else {
+            continue;
+        };
+        let value = words.next().and_then(unsigned);
+        values[index] = if seen[index] || words.next().is_some() {
+            None
+        } else {
+            value
+        };
+        seen[index] = true;
     }
-    result
+    values
 }
 
 /// `service` only when honk is alone in a leaf cgroup, so the cgroup's memory is honk's own.
@@ -630,13 +606,16 @@ async fn read_memory(proc_self: &Path) -> MemoryReading {
 
 const EBPF_MEMLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
+const CGROUP_MISS_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
 enum CachedCgroupDir {
-    V2(PathBuf),
-    V1(PathBuf),
-    None,
+    V2(Arc<Path>),
+    V1(Arc<Path>),
+    None(Instant),
 }
 
-static LIVE_CGROUP_CACHE: Mutex<Option<(Instant, CachedCgroupDir)>> = Mutex::new(None);
+static LIVE_CGROUP_CACHE: Mutex<Option<CachedCgroupDir>> = Mutex::new(None);
 static LIVE_EBPF_CACHE: Mutex<Option<(Instant, Option<(u64, SystemTime)>)>> = Mutex::new(None);
 
 fn read_cgroup_v2(directory: &Path) -> Option<CgroupReading> {
@@ -683,21 +662,38 @@ fn read_cgroup_v1(directory: &Path) -> Option<CgroupReading> {
     }
 }
 
-fn resolve_and_read_cgroup(proc_self: &Path) -> (CachedCgroupDir, Option<CgroupReading>) {
-    if let Some((directory, _)) = process_cgroup(proc_self)
+fn resolve_and_read_cgroup(proc_self: &Path) -> Option<(CachedCgroupDir, CgroupReading)> {
+    let membership = bounded_read(proc_self.join("cgroup"), 64 * 1024)?;
+    let mounts = bounded_read(proc_self.join("mountinfo"), 256 * 1024)?;
+    if let Some((directory, _)) = cgroup_directory(&membership, &mounts)
         && let Some(reading) = read_cgroup_v2(&directory)
     {
-        return (CachedCgroupDir::V2(directory), Some(reading));
+        return Some((CachedCgroupDir::V2(directory.into()), reading));
     }
-    let membership = bounded_read(proc_self.join("cgroup"), 64 * 1024);
-    let mounts = bounded_read(proc_self.join("mountinfo"), 256 * 1024);
-    if let (Some(membership_text), Some(mounts_text)) = (membership.as_deref(), mounts.as_deref())
-        && let Some(directory) = cgroup_v1_memory_directory(membership_text, mounts_text)
-        && let Some(reading) = read_cgroup_v1(&directory)
-    {
-        return (CachedCgroupDir::V1(directory), Some(reading));
-    }
-    (CachedCgroupDir::None, None)
+    let directory = cgroup_v1_memory_directory(&membership, &mounts)?;
+    let reading = read_cgroup_v1(&directory)?;
+    Some((CachedCgroupDir::V1(directory.into()), reading))
+}
+
+fn read_live_cgroup(proc_self: &Path) -> Option<CgroupReading> {
+    // Keep filesystem I/O outside the cache lock. Re-resolve a stale positive hit immediately.
+    let cached = LIVE_CGROUP_CACHE.lock().clone();
+    let reading = match cached {
+        Some(CachedCgroupDir::V2(dir)) => read_cgroup_v2(&dir),
+        Some(CachedCgroupDir::V1(dir)) => read_cgroup_v1(&dir),
+        Some(CachedCgroupDir::None(at)) if at.elapsed() < CGROUP_MISS_TTL => return None,
+        _ => None,
+    };
+    reading.or_else(|| match resolve_and_read_cgroup(proc_self) {
+        Some((dir, reading)) => {
+            *LIVE_CGROUP_CACHE.lock() = Some(dir);
+            Some(reading)
+        }
+        None => {
+            *LIVE_CGROUP_CACHE.lock() = Some(CachedCgroupDir::None(Instant::now()));
+            None
+        }
+    })
 }
 
 fn read_memory_sync(proc_self: &Path) -> MemoryReading {
@@ -724,36 +720,9 @@ fn read_memory_sync(proc_self: &Path) -> MemoryReading {
         ebpf_bytes(proc_self).map(|bytes| (bytes, SystemTime::now()))
     };
     let cgroup = if is_live {
-        let now = Instant::now();
-        let cached_dir = {
-            let guard = LIVE_CGROUP_CACHE.lock();
-            match guard.as_ref() {
-                Some((_, CachedCgroupDir::V2(p))) => Some(CachedCgroupDir::V2(p.clone())),
-                Some((_, CachedCgroupDir::V1(p))) => Some(CachedCgroupDir::V1(p.clone())),
-                Some((at, CachedCgroupDir::None))
-                    if now.saturating_duration_since(*at) < EBPF_MEMLOCK_REFRESH_INTERVAL =>
-                {
-                    Some(CachedCgroupDir::None)
-                }
-                _ => None,
-            }
-        };
-        let fast = match cached_dir {
-            Some(CachedCgroupDir::V2(dir)) => read_cgroup_v2(&dir).map(Some),
-            Some(CachedCgroupDir::V1(dir)) => read_cgroup_v1(&dir).map(Some),
-            Some(CachedCgroupDir::None) => Some(None),
-            None => None,
-        };
-        match fast {
-            Some(reading) => reading,
-            None => {
-                let (kind, reading) = resolve_and_read_cgroup(proc_self);
-                *LIVE_CGROUP_CACHE.lock() = Some((now, kind));
-                reading
-            }
-        }
+        read_live_cgroup(proc_self)
     } else {
-        resolve_and_read_cgroup(proc_self).1
+        resolve_and_read_cgroup(proc_self).map(|(_, reading)| reading)
     };
     MemoryReading { rss, cgroup, ebpf }
 }

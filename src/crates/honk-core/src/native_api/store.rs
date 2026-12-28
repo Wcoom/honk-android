@@ -13,8 +13,8 @@ use honk_config::parser::{
     source_edit::SourceIndex,
 };
 
-use super::ApiError;
 use super::config_write::{SourceFile, WriteError};
+use super::{AdmissionProfile, ApiError};
 use crate::configuration::MAX_SOURCE_BYTES;
 
 pub(crate) mod db;
@@ -122,17 +122,6 @@ pub(crate) enum SourceStore {
 }
 
 impl SourceStore {
-    pub(super) fn apply_db_defaults(
-        &self,
-        profile: super::AdmissionProfile,
-        config: &mut Config,
-        data_dir: &Path,
-    ) {
-        if matches!(self, Self::Db(_)) && !profile.in_process() {
-            startup::apply_daemon_data_dir(config, data_dir);
-        }
-    }
-
     pub(crate) fn entry(&self) -> &Path {
         match self {
             Self::File(entry) => entry,
@@ -140,13 +129,39 @@ impl SourceStore {
         }
     }
 
-    /// Extra authorisation root for dependencies: the entry directory in file mode,
-    /// `None` in db mode.
-    pub(crate) fn dependency_root(&self) -> Option<&Path> {
-        match self {
+    /// Reload and geodata updates admit the currently stored tree without edits.
+    pub(super) fn load_current(
+        &self,
+        profile: AdmissionProfile,
+        data_dir: &Path,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> Result<(LoadedConfig, Option<&Path>), DetailedConfigError> {
+        let loaded = self.load(&HashMap::new(), diagnostics)?;
+        self.prepare_for_admission(profile, loaded, data_dir)
+    }
+
+    /// Resolve runtime defaults and the extra dependency root together. Imports and
+    /// historical revisions also pass here after their original documents are checked.
+    pub(super) fn prepare_for_admission(
+        &self,
+        profile: AdmissionProfile,
+        mut loaded: LoadedConfig,
+        data_dir: &Path,
+    ) -> Result<(LoadedConfig, Option<&Path>), DetailedConfigError> {
+        let root = match self {
             Self::File(entry) => entry.parent(),
-            Self::Db(_) => None,
-        }
+            Self::Db(_) => {
+                if !profile.in_process() {
+                    startup::apply_daemon_data_dir(
+                        &mut loaded.config,
+                        data_dir,
+                        &loaded.sources[0].source,
+                    )?;
+                }
+                None
+            }
+        };
+        Ok((loaded, root))
     }
 
     /// Map a client source label to the path the loader knows it by.
@@ -160,6 +175,7 @@ impl SourceStore {
         }
     }
 
+    /// Read the original documents for comparison or editing, before runtime defaults.
     pub(crate) fn load(
         &self,
         overlay: &HashMap<PathBuf, Arc<str>>,
@@ -288,7 +304,8 @@ impl SourceStore {
         match (self, committed) {
             (Self::Db(db), Committed::Pending(pending)) => db.promote(pending).map(drop),
             (Self::Db(db), Committed::Resync(head)) => db.unblock(head),
-            _ => Ok(()),
+            // The coordinator finishes file writes before this database-only step.
+            _ => Err(WriteError::Conflict),
         }
     }
 

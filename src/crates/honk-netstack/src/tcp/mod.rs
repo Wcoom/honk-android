@@ -114,6 +114,74 @@ struct Counters {
     ooo_drops: u32,
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct Readers {
+    flows: u32,
+    credit: u64,
+}
+
+/// Count active readers across a bucket boundary. After one to two RTO floors
+/// idle, a reader stops limiting its peers, but retains all promised storage.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct GroWindows {
+    pub(crate) cap: Option<u32>,
+    round: u64,
+    current: Readers,
+    previous: Readers,
+}
+
+impl GroWindows {
+    fn enabled(&self) -> bool {
+        self.cap.is_some()
+    }
+
+    fn advance(&mut self, epoch: Instant, now: Instant) {
+        // Stack-relative, nonzero and monotonic even for delayed ingress.
+        let round = 1 + elapsed_ns(epoch, now) / rtt::MIN_RTO.as_nanos() as u64;
+        if round > self.round {
+            self.previous = std::mem::take(&mut self.current);
+            if round - self.round > 1 {
+                self.previous = Readers::default();
+            }
+            self.round = round;
+        }
+    }
+
+    #[cfg(feature = "fuzz-checks")]
+    pub(crate) fn recount(&self, cap: Option<u32>) -> Self {
+        Self {
+            cap,
+            round: if cap.is_some() { self.round } else { 0 },
+            ..Self::default()
+        }
+    }
+
+    fn join(&mut self, credit: u32) -> u64 {
+        self.current.flows += 1;
+        self.current.credit += u64::from(credit);
+        self.round
+    }
+
+    fn leave(&mut self, round: u64, credit: u32) {
+        let readers = match self.round - round {
+            0 => &mut self.current,
+            1 => &mut self.previous,
+            _ => return,
+        };
+        readers.flows -= 1;
+        readers.credit -= u64::from(credit);
+    }
+
+    // The caller has withdrawn its own old span. Account for both fair share
+    // and promises to incumbents that have not yet drained to their new shares.
+    fn share(&self) -> u32 {
+        let cap = self.cap.expect("only enrolled readers share credit");
+        let fair = cap / (1 + self.current.flows + self.previous.flows);
+        let used = self.current.credit + self.previous.credit;
+        fair.min(u64::from(cap).saturating_sub(used) as u32)
+    }
+}
+
 pub struct Tcb {
     pub tuple: FourTuple,
     pub state: TcpState,
@@ -185,15 +253,16 @@ pub struct Tcb {
     pub write_blocked: bool,
     pub write_wait_queued: bool,
     snd_max: u32,
-    rcv_max: usize,
-    rcv_target: usize,
+    rcv_max: u32,
+    rcv_target: u32,
+    gro_round: u64,
     rcv_mss: usize,
     rcv_last_size: usize,
     rcv_rtt: Duration,
     rcv_rtt_seq: u32,
     rcv_rtt_time: Instant,
     drs_time: Instant,
-    drs_copied: usize,
+    drs_copied: u32,
     /// Last data (new or retransmitted) segment sent; ACKs and probes do not count as activity
     /// for the idle restart (RFC 5681 §4.1).
     last_data_tx: Instant,
@@ -222,7 +291,6 @@ impl Tcb {
             .checked_add(ring::index_floor_bytes())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tuple: FourTuple,
         cfg: &Config,
@@ -237,9 +305,9 @@ impl Tcb {
             .max(1);
         let peer_mss = if tuple.local.is_ipv6() { 1220 } else { 536 };
         let chunk = cfg.chunk();
-        let rcv_max = cfg.tcp_rcv_buf_max.clamp(chunk, 1 << 30);
+        let rcv_max = cfg.tcp_rcv_buf_max.clamp(chunk, 1 << 30) as u32;
         let mut rcv_shift = 0;
-        while rcv_shift < 14 && (u16::MAX as usize) << rcv_shift < rcv_max {
+        while rcv_shift < 14 && u32::from(u16::MAX) << rcv_shift < rcv_max {
             rcv_shift += 1;
         }
         Tcb {
@@ -316,7 +384,8 @@ impl Tcb {
             write_wait_queued: false,
             snd_max: cfg.tcp_snd_buf_max.clamp(chunk, 1 << 30) as u32,
             rcv_max,
-            rcv_target: usize::from(u16::MAX).min(rcv_max),
+            rcv_target: u32::from(u16::MAX).min(rcv_max),
+            gro_round: 0,
             rcv_mss: usize::from(local_mss.min(536)),
             rcv_last_size: 0,
             rcv_rtt: Duration::from_millis(100),
@@ -379,15 +448,29 @@ impl Tcb {
         self.max_adv_right.wrapping_sub(self.rcv_nxt)
     }
 
-    fn grow_window(&mut self, pool: &mut Pool) {
-        let want = self.rx.rd_seq.wrapping_add(self.rcv_target as u32);
+    fn rx_credit(&self) -> u32 {
+        self.committed_right.wrapping_sub(self.rx.rd_seq)
+    }
+
+    pub(crate) fn leave_gro(&mut self, pool: &mut Pool) {
+        if self.gro_round != 0 {
+            pool.gro.leave(self.gro_round, self.rx_credit());
+            self.gro_round = 0;
+        }
+    }
+
+    fn grow_window(&mut self, pool: &mut Pool, target: u32) {
+        let want = self.rx.rd_seq.wrapping_add(target);
         if !seq::gt(want, self.committed_right) {
             return;
         }
         let candidate = self.rx.limit_right(pool, want);
-        if seq::gt(candidate, self.committed_right) && self.rx.grow(pool, candidate) {
+        if !seq::gt(candidate, self.committed_right) {
+            return;
+        }
+        if self.rx.grow(pool, candidate) {
             self.committed_right = candidate;
-        } else if pool.index_budget().is_some() {
+        } else if pool.index_budget().is_some() && candidate.wrapping_sub(self.rx.rd_seq) > pool.chunk() as u32 {
             // Optional growth cannot take away the already funded progress floor.
             let floor = self
                 .rx
@@ -473,7 +556,7 @@ impl Tcb {
     }
 
     fn send_limit(&self, chunk: usize) -> usize {
-        (2 * self.cc.cwnd() as usize)
+        (self.cc.cwnd() as usize).saturating_mul(2)
             .max(4 * chunk)
             .min(self.snd_max as usize)
     }
@@ -529,6 +612,7 @@ impl Tcb {
     }
 
     fn read_progress(&mut self, pool: &mut Pool, n: usize, now: Instant, old_window: u16) {
+        let n = n as u32;
         self.drs_copied = self.drs_copied.saturating_add(n);
         if now.saturating_duration_since(self.drs_time) >= self.rcv_rtt {
             self.rcv_target = self
@@ -536,7 +620,7 @@ impl Tcb {
                 .max(
                     self.drs_copied
                         .saturating_mul(2)
-                        .saturating_add(16 * usize::from(self.local_mss)),
+                        .saturating_add(16 * u32::from(self.local_mss)),
                 )
                 .min(self.rcv_max);
             self.drs_copied = 0;
@@ -547,10 +631,18 @@ impl Tcb {
         } else {
             self.rx.shrink(pool, self.committed_right);
         }
-        if !self.peer_fin_seen {
-            self.grow_window(pool);
+        if !self.peer_fin_seen && self.state != TcpState::Closed {
+            if self.gro_round == 0 {
+                self.grow_window(pool, self.rcv_target);
+            } else {
+                pool.gro.leave(self.gro_round, self.rx_credit() + n);
+                pool.gro.advance(self.epoch, now);
+                let share = pool.gro.share().max(pool.chunk() as u32);
+                self.grow_window(pool, self.rcv_target.min(share));
+                self.gro_round = pool.gro.join(self.rx_credit());
+            }
             let right = self.wire_right(false);
-            if (old_window == 0 && self.wire_window(false) != 0)
+            if (old_window == 0 && right != self.rcv_nxt)
                 || (seq::gt(right, self.last_adv_right)
                     && right.wrapping_sub(self.last_adv_right) >= 2 * u32::from(self.local_mss))
             {
@@ -859,7 +951,23 @@ impl Tcb {
 
     /// The slower whole-flow invariants the fuzz targets assert after every operation.
     #[cfg(feature = "fuzz-checks")]
-    pub fn check_invariants(&self) {
+    pub fn check_invariants(&self, gro: &mut GroWindows) {
+        assert!(self.rcv_target <= self.rcv_max && self.rx_credit() <= self.rcv_max);
+        if self.gro_round != 0 {
+            assert!(gro.enabled());
+            assert_ne!(self.state, TcpState::Closed);
+            assert!(!self.peer_fin_seen && self.gro_round <= gro.round);
+            let age = gro.round - self.gro_round;
+            if age <= 1 {
+                let group = if age == 0 {
+                    &mut gro.current
+                } else {
+                    &mut gro.previous
+                };
+                group.flows += 1;
+                group.credit += u64::from(self.rx_credit());
+            }
+        }
         self.sent.check();
         assert!(self.limited_left <= self.sent.outstanding);
         for (i, d) in self.sent.queue.iter().enumerate() {
@@ -915,6 +1023,43 @@ impl Tcb {
 mod tests {
     use super::ring::CHUNK;
     use super::*;
+
+    #[test]
+    fn gro_shares_survive_a_boundary_and_expire_after_idle() {
+        let (now, cap) = (Instant::now(), 1 << 20);
+        let mut gro = GroWindows {
+            cap: Some(cap),
+            ..Default::default()
+        };
+        gro.advance(now, now);
+        let first = gro.join(60000);
+        gro.advance(now, now + rtt::MIN_RTO);
+        assert_eq!(gro.share(), cap / 2);
+        gro.advance(now, now);
+        assert!(gro.round > first);
+        let second = gro.join(cap / 2);
+        gro.leave(first, 60000);
+        assert_eq!(gro.share(), cap / 2);
+        gro.advance(now, now + Duration::from_secs(4 * 3600));
+        gro.leave(second, cap / 2);
+        assert_eq!(gro.share(), cap);
+    }
+
+    #[test]
+    fn gro_share_respects_promises_across_rounds_even_above_cap() {
+        let now = Instant::now();
+        let mut gro = GroWindows { cap: Some(100_000), ..Default::default() };
+        gro.advance(now, now);
+        let first = gro.join(90_000);
+        gro.advance(now, now + rtt::MIN_RTO);
+        assert_eq!(gro.share(), 10_000);
+        let second = gro.join(16_384);
+        assert_eq!(gro.share(), 0);
+        gro.leave(first, 90_000);
+        assert_eq!(gro.share(), 50_000);
+        gro.leave(second, 16_384);
+        assert_eq!(gro.share(), 100_000);
+    }
 
     #[test]
     fn empty_application_reads_do_not_report_false_eof_or_discard_data() {

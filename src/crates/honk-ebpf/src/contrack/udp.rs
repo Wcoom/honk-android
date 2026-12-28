@@ -6,7 +6,7 @@ use super::{
 use crate::{
     event::{send_dae_event, send_flow_expired},
     maps::{
-        BPF_STATS_MAP, CONN_STATE_MAP, CONNTRACK_ARGS_MAP, UDP_DECISION_SEQUENCE, tuple_retiring,
+        CONN_STATE_MAP, CONNTRACK_ARGS_MAP, UDP_DECISION_SEQUENCE, increment_bpf_stat, tuple_retiring,
     },
 };
 use aya_ebpf_bindings::{
@@ -15,43 +15,22 @@ use aya_ebpf_bindings::{
 };
 use honk_ebpf_common::{
     NFQUEUE_TOKEN_MASK, RoutingMeta, UDP_DECISION_SEQUENCE_MASK,
-    conn::{
-        BpfStatsKey, ConnState, FlowMapValue, OCCUPANCY_INSERTS, UDP_CONN_STATE_TIMEOUT_NS,
-        UdpDecisionState,
-    },
+    conn::{BpfStatsKey, ConnState, OCCUPANCY_INSERTS, UDP_CONN_STATE_TIMEOUT_NS, UdpDecisionState},
     redirect_need::TuplesKey,
 };
 
-/// Lazy-timestamp update interval: only bump `last_seen_ns` when > 1 s elapsed.
+/// Refresh at most once per second.
 const UDP_CONN_STATE_UPDATE_INTERVAL_NS: u64 = 1_000_000_000;
 
-/// Atomically reserve a fresh UDP tuple for this producer, never replacing a hit.
+/// Keep Preparing in the per-CPU snapshot. A stack FlowMapValue would push
+/// the WAN egress call chain past the GKI limit.
 #[inline(always)]
 pub fn claim_udp_preparing(key: &TuplesKey, mac: &[u8; 6]) -> Option<u64> {
-    if tuple_retiring(key) {
-        return None;
-    }
-    let incarnation = allocate_flow_incarnation()?;
-    let mut state = core::mem::MaybeUninit::<ConnState>::uninit();
-    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(state.as_mut_ptr()) };
-    let mut state = unsafe { state.assume_init() };
-    state.state = UdpDecisionState::Preparing as u8;
-    state.incarnation = incarnation;
-    state.last_seen_ns = unsafe { bpf_ktime_get_ns() };
-    state.mac.copy_from_slice(mac);
-
-    let inserted = CONN_STATE_MAP
-        .insert(key, &FlowMapValue::new(state), BPF_NOEXIST as u64)
-        .is_ok();
-    claim_udp_preparing_finish(key, inserted, incarnation)
+    claim_udp_preparing_in(key, Some(mac), conntrack_output()?)
 }
 
-/// [honk-android] 同 `claim_udp_preparing`，但 Preparing 快照建在调用方给的
-/// per-CPU scratch（`conntrack_output()`）里，而不是栈上 —— WAN egress 的
-/// UDP 调用链在 6.6 verifier 下栈只差 32 字节就超 512。
-/// 调用方必须在此之后自行重写 `scratch`。
 #[inline(always)]
-pub fn claim_udp_preparing_in(
+fn claim_udp_preparing_in(
     key: &TuplesKey,
     mac: Option<&[u8; 6]>,
     scratch: *mut ConnState,
@@ -69,36 +48,18 @@ pub fn claim_udp_preparing_in(
         state.mac.copy_from_slice(m);
     }
 
-    let inserted = CONN_STATE_MAP
-        .insert(
-            key,
-            unsafe { &*super::conntrack_output_flow_value(scratch) },
-            BPF_NOEXIST as u64,
-        )
-        .is_ok();
-    claim_udp_preparing_finish(key, inserted, incarnation)
-}
-
-#[inline(always)]
-pub fn claim_udp_preparing_scratch(key: &TuplesKey, mac: &[u8; 6]) -> Option<u64> {
-    let output = conntrack_output()?;
-    claim_udp_preparing_in(key, Some(mac), output)
-}
-
-#[inline(always)]
-fn claim_udp_preparing_finish(key: &TuplesKey, inserted: bool, incarnation: u64) -> Option<u64> {
-    if inserted {
+    let Err(error) = CONN_STATE_MAP.insert(
+        key,
+        unsafe { &*super::conntrack_output_flow_value(scratch) },
+        BPF_NOEXIST as u64,
+    ) else {
         occupancy_add(OCCUPANCY_INSERTS);
         return Some(incarnation);
-    }
+    };
 
-    if CONN_STATE_MAP.get_ptr(key).is_none() {
-        let stats_key = BpfStatsKey::UdpConnOverflow as u32;
-        if let Some(counter) = BPF_STATS_MAP.get_ptr_mut(stats_key) {
-            unsafe {
-                *counter += 1;
-            }
-        }
+    // A competing publisher is not an overflow, even if it retires immediately.
+    if error != -crate::errno::EEXIST {
+        increment_bpf_stat(BpfStatsKey::UdpConnOverflow);
         send_dae_event(
             honk_ebpf_common::event::DaeEventType::UdpConnOverflow as u32,
             0,
@@ -228,23 +189,33 @@ fn udp_conn_state_expired(state: &ConnState, now: u64) -> bool {
         || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS
 }
 
+/// Keep a true miss distinct from retirement and expiry. Re-querying after
+/// unlocking can observe a different incarnation, or miss an expired owner.
 #[inline(always)]
-fn lookup_udp_seen_at(key: &TuplesKey, now: u64) -> Option<&'static mut ConnState> {
+fn lookup_udp_seen_at(
+    key: &TuplesKey,
+    now: u64,
+) -> Result<Option<&'static mut ConnState>, ()> {
     if tuple_retiring(key) {
-        return None;
+        return Err(());
     }
-    let output = conntrack_output()?;
-    let ptr = CONN_STATE_MAP.get_ptr_mut(key)?;
+    let Some(ptr) = CONN_STATE_MAP.get_ptr_mut(key) else {
+        return Ok(None);
+    };
+    let output = conntrack_output().ok_or(())?;
     unsafe { bpf_spin_lock(&mut (*ptr).lock) };
     let state = unsafe { &mut (*ptr).value };
-    let expired = udp_conn_state_expired(state, now);
-    // Staging lasts at most three seconds. Freezing these snapshots makes the
-    // backend the sole writer between its locked read and in-place activation.
-    if !expired
-        && state.state != UdpDecisionState::Preparing as u8
+    if udp_conn_state_expired(state, now) {
+        let incarnation = state.incarnation;
+        unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
+        send_flow_expired(key, incarnation);
+        return Err(());
+    }
+    // Staging freezes the timestamp until userspace activates the decision.
+    if state.state != UdpDecisionState::Preparing as u8
         && state.state != UdpDecisionState::Pending as u8
         && state.state != UdpDecisionState::DirectArmed as u8
-        && now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_UPDATE_INTERVAL_NS
+        && now.saturating_sub(state.last_seen_ns) >= UDP_CONN_STATE_UPDATE_INTERVAL_NS
     {
         state.last_seen_ns = now;
     }
@@ -252,43 +223,31 @@ fn lookup_udp_seen_at(key: &TuplesKey, now: u64) -> Option<&'static mut ConnStat
         crate::flow::copy_payload(output, state);
         bpf_spin_unlock(&mut (*ptr).lock);
     }
-    if expired {
-        send_flow_expired(key, unsafe { (*output).incarnation });
-        return None;
-    }
-    Some(unsafe { &mut *output })
+    Ok(Some(unsafe { &mut *output }))
 }
 
-/// Look up an existing live UDP entry and lazily refresh its timestamp.
-/// Missing or expired entries are never allocated on this path.
 #[inline(always)]
 pub fn lookup_udp_seen(key: &TuplesKey) -> Option<&'static mut ConnState> {
-    lookup_udp_seen_at(key, unsafe { bpf_ktime_get_ns() })
+    lookup_udp_seen_at(key, unsafe { bpf_ktime_get_ns() }).ok().flatten()
 }
 
-/// A live hit already decided expiry and renewal under one lock. A failed
-/// lookup may be a fence/expired hit, never permission to replace that owner.
 #[inline(always)]
 pub(crate) fn lookup_udp_available(key: &TuplesKey) -> Result<Option<&'static mut ConnState>, ()> {
-    match lookup_udp_seen(key) {
+    match lookup_udp_seen_at(key, unsafe { bpf_ktime_get_ns() })? {
         Some(state) if state.state == UdpDecisionState::Preparing as u8 => Err(()),
-        Some(state) => Ok(Some(state)),
-        None if tuple_retiring(key) || CONN_STATE_MAP.get_ptr(key).is_some() => Err(()),
-        None => Ok(None),
+        state => Ok(state),
     }
 }
 
-/// [honk-android] Returns true when `key` points to a non-retiring, expired
-/// native-direct (offload or `direct(must)`) UDP entry with no userspace proxy
-/// or staging state. Callers may re-evaluate the live policy instead of
-/// blackholing packets while awaiting janitor reclamation.
+/// Only a timed-out native route can be re-evaluated while awaiting reclamation.
+/// WAN may also pass an untracked direct packet when insertion failed for capacity.
 #[inline(always)]
-pub(crate) fn is_expired_native_direct_udp(key: &TuplesKey) -> bool {
+pub(crate) fn native_udp_fallback(key: &TuplesKey, allow_missing: bool) -> bool {
     if tuple_retiring(key) {
         return false;
     }
     let Some(lc) = crate::flow::conn_lifecycle(key) else {
-        return false;
+        return allow_missing;
     };
     if !lc.is_native_direct || lc.state != UdpDecisionState::None as u8 {
         return false;
@@ -340,17 +299,14 @@ fn __mark_udp_seen(
 ) -> *mut ConnState {
     let key = unsafe { &*key };
     let args = unsafe { &*args };
-    let now = unsafe { bpf_ktime_get_ns() };
-
-    if tuple_retiring(key) {
-        return core::ptr::null_mut();
-    }
-    if let Some(state) = lookup_udp_seen_at(key, now) {
-        // A cached lifecycle never inherits a competing producer's new route.
-        if args.has_routing() {
-            return core::ptr::null_mut();
+    // Routed producers already looked up the tuple before routing. NOEXIST
+    // arbitrates concurrent misses without refreshing the winner's lifecycle.
+    if !args.has_routing() {
+        match lookup_udp_seen_at(key, unsafe { bpf_ktime_get_ns() }) {
+            Ok(Some(state)) => return state,
+            Ok(None) => {}
+            Err(()) => return core::ptr::null_mut(),
         }
-        return state as *mut ConnState;
     }
 
     // Build the immutable publication in the existing invocation snapshot, not on
@@ -366,23 +322,16 @@ fn __mark_udp_seen(
     let Some(incarnation) = claim_udp_preparing_in(key, mac, output) else {
         return core::ptr::null_mut();
     };
-    let has_rt = args.has_routing();
-
-    unsafe { honk_ebpf_common::conn::zero_in_place_volatile(output) };
+    // The claim already zeroed the snapshot, set its identity, timestamp and MAC.
     let new_state = unsafe { &mut *output };
     new_state.is_wan_ingress_direction = (is_wan_ingress_direction != 0) as u8;
     new_state.state = UdpDecisionState::None as u8;
-    new_state.incarnation = incarnation;
-    new_state.last_seen_ns = now;
     new_state.pid = args.pid;
     new_state.trace_id = args.trace_id;
 
-    if has_rt {
+    if args.has_routing() {
         new_state.meta = build_routing_meta(args.outbound, args.mark, args.must, args.dscp);
         unsafe { new_state.meta.raw |= routing_meta_flags };
-        if args.has_mac() {
-            new_state.mac.copy_from_slice(&args.mac);
-        }
         if args.has_pname() {
             new_state.pname.copy_from_slice(&args.pname);
         }
@@ -411,8 +360,7 @@ pub fn mark_udp_seen(
     trace_id: u32,
     routing_meta_flags: u64,
 ) -> Option<&'static mut ConnState> {
-    let zero: u32 = 0;
-    let args = unsafe { CONNTRACK_ARGS_MAP.get_ptr_mut(zero).map(|ptr| &mut *ptr)? };
+    let args = unsafe { &mut *CONNTRACK_ARGS_MAP.get_ptr_mut(0)? };
 
     // Build routing tuple (all three must be present for routing to be set).
     let routing = match (outbound, mark, must) {
@@ -422,19 +370,8 @@ pub fn mark_udp_seen(
 
     args.set(dscp, pid, routing, mac, pname);
     args.trace_id = trace_id;
-    let key_ptr: *const TuplesKey = key;
-    let args_ptr: *const ConntrackArgs = args;
-    let result = __mark_udp_seen(
-        key_ptr,
-        is_wan_ingress_direction,
-        args_ptr,
-        routing_meta_flags,
-    );
-    if result.is_null() {
-        None
-    } else {
-        Some(unsafe { &mut *result })
-    }
+    let result = __mark_udp_seen(key, is_wan_ingress_direction, args, routing_meta_flags);
+    unsafe { result.as_mut() }
 }
 
 /// Reverse observations cannot claim new conn capacity while the janitor's
@@ -463,7 +400,7 @@ pub fn reverse_udp_available(key: &TuplesKey, learn: bool) -> bool {
             // entry has zero userspace proxy/handoff state; allow its replies
             // through while janitor retires the stale map slot instead of
             // dropping packets.
-            is_expired_native_direct_udp(key)
+            native_udp_fallback(key, false)
         }
         Ok(Some(_)) => true,
         Ok(None) => {

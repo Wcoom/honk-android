@@ -5,7 +5,10 @@ pub(crate) use seed::CONFIG_FIELDS;
 pub use seed::ConfigSeed;
 use seed::RawConfigSeed;
 
+use std::ffi::CStr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::ops::Range;
+use std::ptr::NonNull;
 
 use crate::diagnostic::{
     DetailedDiagnostic, DiagnosticSources, SettingPath, SourceRef, finish_attempt,
@@ -251,66 +254,106 @@ pub fn is_auto_interface(name: &str) -> bool {
     name.is_empty() || name.eq_ignore_ascii_case("auto")
 }
 
-/// Host CIDRs (`addr/32`, `addr/128`) for every global-scoped address on
-/// `iface`. An auto entry (see [`is_auto_interface`]) resolves through the
-/// active IPv4 and IPv6 default routes. Missing or unresolved interfaces yield
-/// an empty list.
-pub fn interface_host_cidrs(iface: &str) -> Vec<String> {
-    let iface = iface.trim();
-    let interface_names = if is_auto_interface(iface) {
-        let names = default_route_interfaces();
-        if names.is_empty() {
-            return Vec::new();
+struct Interfaces(NonNull<libc::ifaddrs>);
+
+struct Interface<'a> {
+    name: &'a str,
+    flags: u32,
+    ip: Option<IpAddr>,
+}
+
+impl Interfaces {
+    fn load() -> Option<Self> {
+        let mut head = std::ptr::null_mut();
+        // SAFETY: getifaddrs writes the owned list head on success.
+        if unsafe { libc::getifaddrs(&mut head) } != 0 {
+            tracing::debug!(error = %std::io::Error::last_os_error(), "getifaddrs failed");
+            return None;
         }
-        names
-    } else {
-        vec![iface.to_owned()]
-    };
-    // getifaddrs(3) — no `ip` subprocess needed. Link-local addresses
-    // (v4 169.254/16, v6 fe80::/10) are excluded, matching the old
-    // "not scope link" filter.
-    let mut cidrs = Vec::new();
-    // SAFETY: getifaddrs allocates a linked list freed by freeifaddrs;
-    // all pointers are checked before dereference.
-    unsafe {
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 {
-            return cidrs;
-        }
-        let mut cur = head;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
-            if interface_names
-                .iter()
-                .any(|candidate| candidate.as_str() == name.as_ref())
-                && !ifa.ifa_addr.is_null()
-            {
-                let family = (*ifa.ifa_addr).sa_family as i32;
-                if family == libc::AF_INET {
-                    // s_addr is network byte order in memory — read it in
-                    // native order to get the wire bytes as-is.
-                    let a = (*(ifa.ifa_addr as *const libc::sockaddr_in))
-                        .sin_addr
-                        .s_addr
-                        .to_ne_bytes();
-                    if !(a[0] == 169 && a[1] == 254) {
-                        cidrs.push(format!("{}.{}.{}.{}/32", a[0], a[1], a[2], a[3]));
-                    }
-                } else if family == libc::AF_INET6 {
-                    let a = (*(ifa.ifa_addr as *const libc::sockaddr_in6))
-                        .sin6_addr
-                        .s6_addr;
-                    if !(a[0] == 0xfe && (a[1] & 0xc0) == 0x80) {
-                        cidrs.push(format!("{}/128", std::net::Ipv6Addr::from(a)));
-                    }
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(head);
+        NonNull::new(head).map(Self)
     }
-    cidrs
+
+    fn iter(&self) -> impl Iterator<Item = Interface<'_>> {
+        // SAFETY: the list and its names remain valid for the borrow of this guard.
+        let head = unsafe { self.0.as_ref() };
+        std::iter::successors(Some(head), |entry| unsafe { entry.ifa_next.as_ref() })
+            .filter_map(|entry| {
+                if entry.ifa_name.is_null() {
+                    return None;
+                }
+                let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_str().ok()?;
+                // Keep link flags even for records without an IP address.
+                let addr = entry.ifa_addr;
+                // SAFETY: the address family determines the concrete sockaddr layout.
+                let ip = unsafe {
+                    addr.as_ref().and_then(|sa| match sa.sa_family as i32 {
+                        libc::AF_INET => {
+                            let raw = (*addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr;
+                            Some(IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())))
+                        }
+                        libc::AF_INET6 => {
+                            let raw = (*addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr;
+                            Some(IpAddr::V6(Ipv6Addr::from(raw)))
+                        }
+                        _ => None,
+                    })
+                };
+                Some(Interface {
+                    name,
+                    flags: entry.ifa_flags,
+                    ip,
+                })
+            })
+    }
+}
+
+impl Drop for Interfaces {
+    fn drop(&mut self) {
+        // SAFETY: only this guard owns the original head returned by getifaddrs.
+        unsafe { libc::freeifaddrs(self.0.as_ptr()) };
+    }
+}
+
+fn is_wan_candidate(name: &str) -> bool {
+    !name.is_empty() && name != "lo" && name != "dummy0" && !name.starts_with("dae")
+}
+
+/// Host CIDRs for a named interface or the active default routes for an auto entry.
+/// Explicit LAN names do not have to qualify for automatic WAN selection.
+pub fn interface_host_cidrs(iface: &str) -> Vec<String> {
+    host_cidrs(std::iter::once(iface))
+}
+
+fn host_cidrs<'a>(interfaces: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut auto = false;
+    for name in interfaces {
+        if is_auto_interface(name) {
+            auto = true;
+        } else {
+            names.push(name.trim());
+        }
+    }
+    let routes;
+    if auto {
+        routes = default_route_interfaces();
+        names.extend(routes.iter().map(String::as_str));
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let Some(interfaces) = Interfaces::load() else {
+        return Vec::new();
+    };
+    interfaces
+        .iter()
+        .filter(|entry| names.contains(&entry.name))
+        .filter_map(|entry| match entry.ip? {
+            IpAddr::V4(ip) if !ip.is_link_local() => Some(format!("{ip}/32")),
+            IpAddr::V6(ip) if !ip.is_unicast_link_local() => Some(format!("{ip}/128")),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Active default-route interfaces across IPv4 and IPv6, deduplicated in order.
@@ -322,15 +365,11 @@ pub fn interface_host_cidrs(iface: &str) -> Vec<String> {
 /// cellular IPv6). Probe both families independently.
 pub fn default_route_interfaces() -> Vec<String> {
     let mut routes = Vec::with_capacity(2);
-    let ipv4 = std::fs::read_to_string("/proc/net/route")
-        .ok()
-        .and_then(|text| default_route_interface_from(&text))
-        .or_else(default_route_interface_v4_by_socket_probe);
-    if let Some(name) = ipv4 {
+    if let Some(name) = default_route_interface_v4() {
         routes.push(name);
     }
     if let Some(name) = default_route_interface_v6_by_socket_probe()
-        && !routes.iter().any(|existing| existing == &name)
+        && !routes.contains(&name)
     {
         routes.push(name);
     }
@@ -340,162 +379,83 @@ pub fn default_route_interfaces() -> Vec<String> {
 /// Interface owning the lowest-metric IPv4 default route, falling back to
 /// Android policy-routing IPv4/IPv6 probes.
 pub fn default_route_interface() -> Option<String> {
-    default_route_interfaces().into_iter().next()
+    default_route_interface_v4().or_else(default_route_interface_v6_by_socket_probe)
+}
+
+fn default_route_interface_v4() -> Option<String> {
+    std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|text| default_route_interface_from(&text))
+        .or_else(default_route_interface_v4_by_udp_probe)
+        .or_else(|| {
+            let trie = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
+                .or_else(|_| std::fs::read_to_string("/proc/net/fib_trie"))
+                .ok()?;
+            select_android_netd_ifindex_name(&parse_android_netd_default_ifindices(&trie))
+        })
 }
 
 /// Probe the IPv4 outbound interface chosen by the kernel routing policy
 /// via a connected UDP socket (`223.5.5.5:53`, no wire traffic), requiring
 /// the matched interface to be `IFF_UP`.
 pub fn default_route_interface_v4_by_udp_probe() -> Option<String> {
-    probe_default_interface_via_udp_connect()
+    const TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53);
+    probe_default_interface(Ipv4Addr::UNSPECIFIED.into(), &[TARGET])
 }
 
-/// Probe the IPv4 outbound interface chosen by Android netd's policy routing tables:
-///  1. First connect a UDP socket (`223.5.5.5:53`, no wire traffic) so the
-///     kernel itself evaluates `ip rule` (including Android netd's active
-///     default-network rule 31000 when Wi-Fi and cellular coexist), then map
-///     the selected source IPv4 back to an `IFF_UP` interface via `getifaddrs`;
-///  2. Fall back to scanning `/proc/thread-self/net/fib_trie` for per-interface
-///     policy tables `Id <1000 + ifindex>:` containing `/0 universe UNICAST`,
-///     preferring `UP+RUNNING` links over `UP` links and skipping `DOWN` links.
-pub fn default_route_interface_v4_by_socket_probe() -> Option<String> {
-    if let Some(iface) = probe_default_interface_via_udp_connect() {
-        return Some(iface);
-    }
-    let trie = std::fs::read_to_string("/proc/thread-self/net/fib_trie")
-        .or_else(|_| std::fs::read_to_string("/proc/net/fib_trie"))
-        .ok()?;
-    let ifindices = parse_android_netd_default_ifindices(&trie);
-    select_android_netd_ifindex_name(&ifindices)
-}
-
-/// Probe the IPv6 outbound interface chosen by the kernel routing policy via a
-/// connected UDPv6 socket (no wire traffic), requiring an `IFF_UP` interface.
+/// Probe both IPv6 destinations independently, without sending a datagram.
 pub fn default_route_interface_v6_by_socket_probe() -> Option<String> {
-    probe_default_interface_via_udp_connect_v6()
+    const TARGETS: [SocketAddr; 2] = [
+        SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+            53,
+            0,
+            0,
+        )),
+        SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+            53,
+            0,
+            0,
+        )),
+    ];
+    probe_default_interface(Ipv6Addr::UNSPECIFIED.into(), &TARGETS)
 }
 
-/// Probe the active default-route interface (IPv4 first, then IPv6).
-pub fn default_route_interface_by_socket_probe() -> Option<String> {
-    default_route_interface_v4_by_socket_probe().or_else(default_route_interface_v6_by_socket_probe)
-}
-
-fn probe_default_interface_via_udp_connect_v6() -> Option<String> {
-    use std::net::{SocketAddr, UdpSocket};
-
-    for target in ["[2001:4860:4860::8888]:53", "[2606:4700:4700::1111]:53"] {
-        let Ok(target) = target.parse::<SocketAddr>() else {
-            continue;
-        };
-        let Ok(socket) = UdpSocket::bind("[::]:0") else {
-            return None;
-        };
+fn probe_default_interface(bind: IpAddr, targets: &[SocketAddr]) -> Option<String> {
+    for &target in targets {
+        // A fresh socket lets netd choose a different source for the next destination.
+        let socket = UdpSocket::bind((bind, 0)).ok()?;
         if socket.connect(target).is_err() {
             continue;
         }
-        let Ok(SocketAddr::V6(local)) = socket.local_addr() else {
+        let Ok(local) = socket.local_addr() else {
             continue;
         };
-        let source = *local.ip();
-        if usable_ipv6_route_source(&source)
-            && let Some(interface) = interface_for_ipv6_address(source)
+        let source = local.ip();
+        let usable = match source {
+            IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback(),
+            IpAddr::V6(ip) => usable_ipv6_route_source(&ip),
+        };
+        if usable
+            && let Some(interfaces) = Interfaces::load()
+            && let Some(entry) = interfaces.iter().find(|entry| {
+                entry.ip == Some(source)
+                    && entry.flags & libc::IFF_UP as u32 != 0
+                    && is_wan_candidate(entry.name)
+            })
         {
-            return Some(interface);
+            return Some(entry.name.to_owned());
         }
     }
     None
 }
 
-fn usable_ipv6_route_source(address: &std::net::Ipv6Addr) -> bool {
+fn usable_ipv6_route_source(address: &Ipv6Addr) -> bool {
     !address.is_unspecified()
         && !address.is_loopback()
         && !address.is_multicast()
         && !address.is_unicast_link_local()
-}
-
-fn interface_for_ipv6_address(address: std::net::Ipv6Addr) -> Option<String> {
-    let wanted = address.octets();
-    unsafe {
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 {
-            return None;
-        }
-        let mut found = None;
-        let mut current = head;
-        while !current.is_null() {
-            let entry = &*current;
-            if (entry.ifa_flags & libc::IFF_UP as u32) != 0
-                && !entry.ifa_addr.is_null()
-                && (*entry.ifa_addr).sa_family as i32 == libc::AF_INET6
-            {
-                let source = (*(entry.ifa_addr as *const libc::sockaddr_in6))
-                    .sin6_addr
-                    .s6_addr;
-                if source == wanted {
-                    let name = std::ffi::CStr::from_ptr(entry.ifa_name)
-                        .to_string_lossy()
-                        .into_owned();
-                    if !name.is_empty()
-                        && name != "lo"
-                        && name != "dummy0"
-                        && !name.starts_with("dae")
-                    {
-                        found = Some(name);
-                        break;
-                    }
-                }
-            }
-            current = entry.ifa_next;
-        }
-        libc::freeifaddrs(head);
-        found
-    }
-}
-
-fn probe_default_interface_via_udp_connect() -> Option<String> {
-    use std::net::UdpSocket;
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("223.5.5.5:53").ok()?;
-    let local_ip = match sock.local_addr().ok()? {
-        std::net::SocketAddr::V4(v4) => *v4.ip(),
-        _ => return None,
-    };
-    if local_ip.is_unspecified() || local_ip.is_loopback() {
-        return None;
-    }
-    let target = local_ip.octets();
-    unsafe {
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 {
-            return None;
-        }
-        let mut found: Option<String> = None;
-        let mut cur = head;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if (ifa.ifa_flags & libc::IFF_UP as u32) != 0
-                && !ifa.ifa_addr.is_null()
-                && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
-            {
-                let a = (*(ifa.ifa_addr as *const libc::sockaddr_in))
-                    .sin_addr
-                    .s_addr
-                    .to_ne_bytes();
-                if a == target {
-                    let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
-                        .to_string_lossy()
-                        .into_owned();
-                    if name != "lo" && name != "dummy0" && !name.starts_with("dae") {
-                        found = Some(name);
-                        break;
-                    }
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(head);
-        found
-    }
 }
 
 /// Extract all interface indices from Android netd's per-network routing tables
@@ -535,57 +495,31 @@ pub fn parse_android_netd_default_ifindices(trie: &str) -> Vec<u32> {
     result
 }
 
-/// Extract the first interface index from Android netd's per-network routing tables
-/// in `/proc/net/fib_trie` (`Id <1000 + ifindex>:` containing `/0 universe UNICAST`).
-pub fn parse_android_netd_default_ifindex(trie: &str) -> Option<u32> {
-    parse_android_netd_default_ifindices(trie).into_iter().next()
-}
-
+// Android netd can retain several default routes. Prefer UP+RUNNING, then UP,
+// preserving table order within a class. Missing flags must not look like UP.
 fn select_android_netd_ifindex_name(ifindices: &[u32]) -> Option<String> {
-    let candidates: Vec<String> = ifindices
-        .iter()
-        .filter_map(|&idx| ifindex_to_name(idx))
-        .collect();
-    if candidates.is_empty() {
-        return None;
+    let mut candidates = ifindices.iter().filter_map(|&idx| ifindex_to_name(idx)).peekable();
+    candidates.peek()?;
+    let Some(interfaces) = Interfaces::load() else {
+        return candidates.next();
+    };
+    let mut flags = std::collections::HashMap::<&str, u32>::new();
+    for entry in interfaces.iter() {
+        *flags.entry(entry.name).or_default() |= entry.flags;
     }
-    let mut flags_by_name = std::collections::HashMap::<String, u32>::new();
-    unsafe {
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) == 0 {
-            let mut cur = head;
-            while !cur.is_null() {
-                let ifa = &*cur;
-                let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
-                    .to_string_lossy()
-                    .into_owned();
-                flags_by_name
-                    .entry(name)
-                    .and_modify(|f| *f |= ifa.ifa_flags)
-                    .or_insert(ifa.ifa_flags);
-                cur = ifa.ifa_next;
+    let mut first_up = None;
+    for name in candidates {
+        let Some(&state) = flags.get(name.as_str()) else {
+            continue;
+        };
+        if state & libc::IFF_UP as u32 != 0 {
+            if state & libc::IFF_RUNNING as u32 != 0 {
+                return Some(name);
             }
-            libc::freeifaddrs(head);
+            first_up.get_or_insert(name);
         }
     }
-    if flags_by_name.is_empty() {
-        return candidates.into_iter().next();
-    }
-    let up_running = libc::IFF_UP as u32 | libc::IFF_RUNNING as u32;
-    let up = libc::IFF_UP as u32;
-    candidates
-        .iter()
-        .find(|name| {
-            flags_by_name
-                .get(*name)
-                .is_some_and(|flags| (flags & up_running) == up_running)
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|name| flags_by_name.get(*name).is_some_and(|flags| (flags & up) != 0))
-        })
-        .cloned()
+    first_up
 }
 
 #[cfg(test)]
@@ -636,46 +570,30 @@ Id 1021:
 
 fn ifindex_to_name(ifindex: u32) -> Option<String> {
     let mut buf = [0 as libc::c_char; libc::IFNAMSIZ];
+    // SAFETY: if_indextoname writes a NUL-terminated name to the IFNAMSIZ buffer on success.
     let ptr = unsafe { libc::if_indextoname(ifindex, buf.as_mut_ptr()) };
     if ptr.is_null() {
         return None;
     }
-    let name = unsafe { std::ffi::CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned();
-    if name.is_empty() || name == "lo" || name == "dummy0" || name.starts_with("dae") {
-        None
-    } else {
-        Some(name)
-    }
+    let name = unsafe { CStr::from_ptr(ptr) }.to_str().ok()?;
+    is_wan_candidate(name).then(|| name.to_owned())
 }
 
 /// Parse `/proc/net/route` and select a real destination/mask-zero route.
 pub fn default_route_interface_from(text: &str) -> Option<String> {
-    let mut best: Option<(u32, String)> = None;
-    for line in text.lines().skip(1) {
-        let mut fields = line.split_whitespace();
-        let Some(interface) = fields.next() else {
-            continue;
-        };
-        let Some(destination) = fields.next() else {
-            continue;
-        };
-        let Some(metric) = fields.nth(4) else {
-            continue;
-        };
-        let Some(mask) = fields.next() else {
-            continue;
-        };
-        if destination != "00000000" || mask != "00000000" {
-            continue;
-        }
-        let metric = metric.parse::<u32>().unwrap_or(u32::MAX);
-        if best.as_ref().is_none_or(|(current, _)| metric < *current) {
-            best = Some((metric, interface.to_string()));
-        }
-    }
-    best.map(|(_, interface)| interface)
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?;
+            let destination = fields.next()?;
+            let metric = fields.nth(4)?.parse::<u32>().ok()?;
+            let mask = fields.next()?;
+            (destination == "00000000" && mask == "00000000" && is_wan_candidate(name))
+                .then_some((metric, name))
+        })
+        .min_by_key(|&(metric, _)| metric)
+        .map(|(_, name)| name.to_owned())
 }
 
 #[cfg(test)]
@@ -1012,13 +930,13 @@ impl Config {
     /// address changes rather than synthesize routing rules. Missing
     /// interfaces and an unresolved `auto` entry are omitted.
     pub fn local_direct_cidrs(&self) -> Vec<String> {
-        let mut cidrs = Vec::new();
-        for iface in &self.global.lan_interface {
-            cidrs.extend(interface_host_cidrs(iface));
-        }
-        for iface in &self.global.wan_interface {
-            cidrs.extend(interface_host_cidrs(iface));
-        }
+        let mut cidrs = host_cidrs(
+            self.global
+                .lan_interface
+                .iter()
+                .chain(&self.global.wan_interface)
+                .map(String::as_str),
+        );
         cidrs.sort();
         cidrs.dedup();
         cidrs
@@ -1440,9 +1358,7 @@ impl Config {
                 "dial_mode must be ip, domain, domain+, or domain++",
             ));
         }
-        if self.global.data_dir.is_empty()
-            || !std::path::Path::new(&self.global.data_dir).is_absolute()
-        {
+        if !std::path::Path::new(&self.global.data_dir).is_absolute() {
             return Err(config_validation_error(
                 source,
                 SettingPath::new("global").field("data_dir"),
@@ -1498,7 +1414,7 @@ impl Config {
         } else {
             self.global.so_mark_from_dae
         };
-        if (host && mark == 0) || mark & (reserved | DEFAULT_TPROXY_MARK) != 0 {
+        if mark & (reserved | DEFAULT_TPROXY_MARK) != 0 {
             return Err(config_validation_error(
                 source,
                 SettingPath::new("global").field("so_mark_from_dae"),

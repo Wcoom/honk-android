@@ -31,25 +31,16 @@ impl Connector for TcpConnector {
     type Stream = TcpStream;
 
     async fn connect(&mut self) -> io::Result<TcpStream> {
-        let (fd, admission) = honk_outbound::util::open_outbound_socket(
-            Some(self.target.ip()),
-            socket2::Domain::for_address(self.target),
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )
-        .await?;
-        fd.set_nonblocking(true)?;
-        #[cfg(target_os = "linux")]
-        if !admission.uses_protector() {
-            honk_outbound::util::set_mark_best_effort(&fd, self.mark)?;
-        }
-        let stream = tokio::net::TcpSocket::from_std_stream(fd.into())
-            .connect(self.target)
-            .await?;
-        admission.epoch.check()?;
-        stream.set_nodelay(true)?;
-        Ok(stream)
+        honk_outbound::util::connect_marked_addr(self.target, Some(self.mark), IO_TIMEOUT).await
     }
+}
+
+async fn io_timeout<Output>(
+    operation: impl Future<Output = io::Result<Output>>,
+) -> io::Result<Output> {
+    tokio::time::timeout(IO_TIMEOUT, operation)
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 #[derive(Default)]
@@ -60,7 +51,7 @@ struct Batch {
 
 impl Batch {
     fn push(&mut self, bytes: Vec<u8>) {
-        if self.events == 0 && bytes.len() > BATCH_BYTES {
+        if self.events == 0 && bytes.len() > self.bytes.capacity().min(BATCH_BYTES) {
             self.bytes = bytes;
         } else {
             self.bytes.extend_from_slice(&bytes);
@@ -88,27 +79,25 @@ struct Transport<C: Connector> {
 
 impl<C: Connector> Transport<C> {
     fn failed(&mut self) {
-        self.stream.take();
         self.retry_at = Some(Instant::now() + self.backoff);
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
     }
 
-    async fn send(&mut self, batch: &mut Batch) {
-        while self.stream.is_none() {
+    async fn connected_stream(&mut self) -> C::Stream {
+        if let Some(stream) = self.stream.take() {
+            return stream;
+        }
+        loop {
             if let Some(deadline) = self.retry_at.take() {
                 tokio::time::sleep_until(deadline).await;
             }
-            match tokio::time::timeout(IO_TIMEOUT, self.connector.connect()).await {
-                Ok(Ok(stream)) => self.stream = Some(stream),
-                failure => {
+            match io_timeout(self.connector.connect()).await {
+                Ok(stream) => return stream,
+                Err(error) => {
                     self.admission
                         .counters
                         .connect_failed
                         .fetch_add(1, Ordering::Relaxed);
-                    let error = match failure {
-                        Ok(Err(error)) => error,
-                        _ => io::ErrorKind::TimedOut.into(),
-                    };
                     crate::logging::warn_on_entry!(
                         self.backoff == INITIAL_BACKOFF,
                         %error,
@@ -118,9 +107,13 @@ impl<C: Connector> Transport<C> {
                 }
             }
         }
-        let stream = self.stream.as_mut().expect("connected audit stream");
-        match tokio::time::timeout(IO_TIMEOUT, stream.write_all(&batch.bytes)).await {
-            Ok(Ok(())) => {
+    }
+
+    async fn send(&mut self, batch: &mut Batch) {
+        let mut stream = self.connected_stream().await;
+        match io_timeout(stream.write_all(&batch.bytes)).await {
+            Ok(()) => {
+                self.stream = Some(stream);
                 self.admission
                     .counters
                     .submitted
@@ -129,9 +122,8 @@ impl<C: Connector> Transport<C> {
                     tracing::info!("DNS syslog TCP delivery recovered");
                 }
                 self.backoff = INITIAL_BACKOFF;
-                self.retry_at = None;
             }
-            failure => {
+            Err(error) => {
                 self.admission
                     .counters
                     .send_failed
@@ -140,10 +132,6 @@ impl<C: Connector> Transport<C> {
                     .counters
                     .dropped
                     .fetch_add(batch.events, Ordering::Relaxed);
-                let error = match failure {
-                    Ok(Err(error)) => error,
-                    _ => io::ErrorKind::TimedOut.into(),
-                };
                 crate::logging::warn_on_entry!(
                     self.backoff == INITIAL_BACKOFF,
                     %error,
@@ -182,23 +170,23 @@ async fn run<C: Connector>(
         stream: None,
         backoff: INITIAL_BACKOFF,
         retry_at: None,
-        admission: Arc::clone(&admission),
+        admission,
     };
     let instance = uuid::Uuid::new_v4().to_string();
     let mut sequence = 0u64;
     let mut batch = Batch::default();
-    let mut deadline = None;
+    let deadline = tokio::time::sleep(FLUSH_INTERVAL);
+    tokio::pin!(deadline);
     loop {
         tokio::select! {
             biased;
             _ = &mut stopped => break,
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(|| Instant::now() + FLUSH_INTERVAL)), if deadline.is_some() => {
+            _ = &mut deadline, if batch.events != 0 => {
                 if !flush(&mut transport, &mut batch, &mut stopped).await { break; }
-                deadline = None;
             }
             entry = receiver.recv() => {
                 let Some(entry) = entry else {
-                    if batch.events != 0 { let _ = flush(&mut transport, &mut batch, &mut stopped).await; }
+                    if batch.events != 0 { flush(&mut transport, &mut batch, &mut stopped).await; }
                     break;
                 };
                 sequence += 1;
@@ -209,37 +197,40 @@ async fn run<C: Connector>(
                 let bytes = match encoded {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        admission.counters.invalid.fetch_add(1, Ordering::Relaxed);
+                        transport.admission.counters.invalid.fetch_add(1, Ordering::Relaxed);
                         tracing::debug!(%error, "DNS syslog event not encodable; dropped");
                         continue;
                     }
                 };
-                if batch.events != 0 && batch.bytes.len() + bytes.len() > BATCH_BYTES {
-                    if !flush(&mut transport, &mut batch, &mut stopped).await {
-                        admission.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
-                    deadline = None;
+                if batch.events != 0 && batch.bytes.len() + bytes.len() > BATCH_BYTES
+                    && !flush(&mut transport, &mut batch, &mut stopped).await
+                {
+                    transport.admission.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    break;
                 }
-                if batch.events == 0 { deadline = Some(Instant::now() + FLUSH_INTERVAL); }
+                if batch.events == 0 {
+                    deadline.as_mut().reset(Instant::now() + FLUSH_INTERVAL);
+                }
                 batch.push(bytes);
-                if batch.bytes.len() >= BATCH_BYTES {
-                    if !flush(&mut transport, &mut batch, &mut stopped).await { break; }
-                    deadline = None;
+                if batch.bytes.len() >= BATCH_BYTES
+                    && !flush(&mut transport, &mut batch, &mut stopped).await
+                {
+                    break;
                 }
             }
         }
     }
+    let admission = transport.admission;
     admission.stopped.store(true, Ordering::Release);
     receiver.close();
+    let mut dropped = batch.events;
+    while receiver.try_recv().is_ok() {
+        dropped += 1;
+    }
     admission
         .counters
         .dropped
-        .fetch_add(batch.events, Ordering::Relaxed);
-    while let Ok(entry) = receiver.try_recv() {
-        admission.counters.dropped.fetch_add(1, Ordering::Relaxed);
-        drop(entry);
-    }
+        .fetch_add(dropped, Ordering::Relaxed);
 }
 
 pub(crate) struct DnsAuditWorker {
@@ -297,18 +288,23 @@ impl DnsAuditWorker {
     }
 
     pub(crate) async fn shutdown(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(mut task) = self.task.take()
-            && tokio::time::timeout(Duration::from_secs(1), &mut task)
-                .await
-                .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
         self.admission.stopped.store(true, Ordering::Release);
+        drop(self.stop.take());
+        if let Some(mut task) = self.task.take() {
+            let result = match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!("DNS syslog sender shutdown timed out; aborting");
+                    task.abort();
+                    task.await
+                }
+            };
+            if let Err(error) = result
+                && !error.is_cancelled()
+            {
+                tracing::error!(%error, "DNS syslog sender task failed");
+            }
+        }
         let counters = &self.admission.counters;
         tracing::info!(
             dropped = counters.dropped.load(Ordering::Relaxed),

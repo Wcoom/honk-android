@@ -27,6 +27,7 @@ use crate::{
         rules::{RuleEvaluation, rule_id},
         vocab::{
             ConnectionMilestone, ConnectionState, DomainSource, Network, Plane, RoutingSource,
+            RuleSource,
         },
     },
     routing::{ConnectionInfo, RouteMatch, Router},
@@ -177,14 +178,22 @@ struct ConnectionFacts {
     source: SocketAddr,
     destination: SocketAddr,
     packet_facts: Option<(ProcessMeta, u8, Option<u32>)>,
-    kernel_evaluation: Option<String>,
-    kernel_route: Option<RouteObservation>,
-    evaluation: Option<String>,
     route: Option<RouteObservation>,
+    kernel_evaluation: Option<String>,
     routed_outbound: Option<String>,
     effective_outbound: Option<String>,
     dial_mode_generation: Option<u64>,
     selection: Option<SelectionGeneration>,
+}
+
+impl ConnectionFacts {
+    fn evaluation(&self) -> Option<&String> {
+        self.route
+            .as_ref()
+            .filter(|route| route.plane == Plane::Userspace)
+            .map(|route| &route.evaluation_id)
+            .or(self.kernel_evaluation.as_ref())
+    }
 }
 
 #[derive(Clone)]
@@ -222,10 +231,8 @@ impl ConnectionObservation {
                     source,
                     destination,
                     packet_facts: None,
-                    kernel_evaluation: None,
-                    kernel_route: None,
-                    evaluation: None,
                     route: None,
+                    kernel_evaluation: None,
                     routed_outbound: None,
                     effective_outbound: None,
                     dial_mode_generation: None,
@@ -472,7 +479,7 @@ impl ConnectionObservation {
                 .map(|rule| rule.expression.clone())
         });
         record.kernel_evaluation = Some(capture.evaluation_id.clone());
-        record.kernel_route = Some(RouteObservation {
+        record.route = Some(RouteObservation {
             generation: Some(capture.generation),
             rule_id: capture.rule_id.clone(),
             rule_expression,
@@ -485,8 +492,6 @@ impl ConnectionObservation {
         let mut input = capture.input;
         input.domain_fact_bitmap = Some(capture.domain_bitmap);
         input.domain_fact_state = Some(capture.fact_state);
-        record.route = record.kernel_route.clone();
-        record.evaluation = record.kernel_evaluation.clone();
         record.routed_outbound = capture
             .effective_outbound
             .or_else(|| capture.outbound.clone());
@@ -570,18 +575,10 @@ impl ConnectionObservation {
             record.flow.mark_overflow();
         }
         let mut route = decision.native_route.take();
-        if route
-            .as_ref()
-            .is_some_and(|route| route.plane == Plane::Kernel)
-        {
-            route = record.kernel_route.clone().or(route);
+        if route.as_ref().is_some_and(|r| r.plane == Plane::Kernel) {
+            route = record.route.take().or(route);
         }
         record.routed_outbound = Some(decision.outbound.clone());
-        record.evaluation = route
-            .as_ref()
-            .filter(|route| route.plane == Plane::Userspace)
-            .map(|route| route.evaluation_id.clone())
-            .or_else(|| record.kernel_evaluation.clone());
         if let Some(capture) = &mut route
             && capture.plane == Plane::Userspace
         {
@@ -610,8 +607,9 @@ impl ConnectionObservation {
             );
         }
         let performed = decision.reroute_by_sniffed_domain;
+        record.route = route;
         record.flow.step(
-            route.as_ref().and_then(|route| route.generation),
+            record.route.as_ref().and_then(|route| route.generation),
             StepData::Reroute {
                 performed,
                 reason: if record.network == Network::Udp {
@@ -622,12 +620,13 @@ impl ConnectionObservation {
                     "not_required"
                 },
                 from_evaluation_id: record.kernel_evaluation.clone(),
-                to_evaluation_id: (record.network == Network::Tcp || performed)
-                    .then(|| record.evaluation.clone())
-                    .flatten(),
+                to_evaluation_id: if record.network == Network::Tcp || performed {
+                    record.evaluation().cloned()
+                } else {
+                    None
+                },
             },
         );
-        record.route = route;
     }
 
     pub(in crate::control) fn into_routed_flow(
@@ -698,7 +697,7 @@ impl ConnectionObservation {
         domain: Option<&str>,
     ) {
         let Some(record) = self.record() else { return };
-        let Some(first) = candidates.first() else {
+        let Some((first, rest)) = candidates.split_first() else {
             record.flow.step(
                 record.dial_mode_generation,
                 StepData::DialMode {
@@ -713,7 +712,7 @@ impl ConnectionObservation {
             return;
         };
         let target = target_kind(&first.target, domain);
-        let target = if candidates
+        let target = if rest
             .iter()
             .all(|candidate| target_kind(&candidate.target, domain) == target)
         {
@@ -779,13 +778,7 @@ impl ConnectionObservation {
         );
     }
 
-    pub(super) fn captured_rule(
-        &self,
-    ) -> Option<(
-        Option<String>,
-        Option<String>,
-        crate::observe::vocab::RuleSource,
-    )> {
+    pub(super) fn captured_rule(&self) -> Option<(String, Option<String>, RuleSource)> {
         let route = self.record()?.route.as_ref()?;
         let rule_id = route
             .rule_id
@@ -796,10 +789,10 @@ impl ConnectionObservation {
             .as_deref()
             .and_then(crate::observe::flows::sanitize_display);
         let source = match route.plane {
-            Plane::Kernel => crate::observe::vocab::RuleSource::Kernel,
-            Plane::Userspace => crate::observe::vocab::RuleSource::Recomputed,
+            Plane::Kernel => RuleSource::Kernel,
+            Plane::Userspace => RuleSource::Recomputed,
         };
-        Some((Some(rule_id), rule_expression, source))
+        Some((rule_id, rule_expression, source))
     }
 
     pub(super) fn selected<'a>(&self, chain: &[String], dialed: impl Into<Dialed<'a>>) {
@@ -945,12 +938,13 @@ impl RecordedConnection {
             .as_ref()
             .expect("captured selection generation");
         let target_kind = target_kind(dialed, domain);
+        let evaluation = record.evaluation();
         let data = OutboundAttempt {
             parent_attempt_id: None,
             lookup_id: None,
             kind: "leaf",
-            evaluation_id: record.evaluation.clone(),
-            routing_source: if record.evaluation.is_some() {
+            evaluation_id: evaluation.cloned(),
+            routing_source: if evaluation.is_some() {
                 RoutingSource::Evaluation
             } else if record.routed_outbound.is_none() {
                 RoutingSource::Forced
@@ -1054,10 +1048,7 @@ pub(super) fn native_selection_chain<'a>(
     else {
         return (Vec::new(), "unknown");
     };
-    let Some(leaf) = crate::observe::flows::sanitize_display(&member_id.to_string()) else {
-        return (Vec::new(), "unknown");
-    };
-    resolved.push(leaf);
+    resolved.push(member_id.to_string());
     (resolved, "evaluation")
 }
 

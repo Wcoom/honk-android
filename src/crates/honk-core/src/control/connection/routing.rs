@@ -42,7 +42,20 @@ pub(in crate::control) struct RoutingDecision {
 
 const _: () = assert!(size_of::<RoutingDecision>() <= 96);
 
-pub(super) type PreparedRoute = (RoutingDecision, u64);
+/// A display lookup never authorizes byte accounting. A mismatch is final,
+/// even if the DNS projection changes while the connection is dialing.
+pub(super) enum RuleOrigin {
+    Routing(u64),
+    Kernel,
+    Display(Option<u32>),
+}
+
+pub(super) enum NativeRule {
+    Captured(String, Option<String>, crate::observe::vocab::RuleSource),
+    Index(u32),
+    Kernel(String),
+    Unknown,
+}
 
 pub(in crate::control) struct PacketRoutingSnapshot {
     pub(in crate::control) source: Option<honk_netstack::SourceContext>,
@@ -76,7 +89,7 @@ impl PacketRoutingSnapshot {
             admission_final: true,
             memory: None,
             decision,
-            catalog: published.catalog.clone().filter(|_| record_route),
+            catalog: published.catalog.as_ref().filter(|_| record_route).cloned(),
             published,
         }
     }
@@ -334,18 +347,18 @@ impl ControlPlaneHandle {
         }
     }
 
-    pub(super) async fn apply_domain_reality_check(
+    pub(super) async fn apply_domain_reality_check<'a>(
         &self,
         config: &Config,
         dial_mode: DialMode,
-        domain: Option<String>,
+        domain: Option<&'a str>,
         original_dst: std::net::IpAddr,
         client_addr: std::net::SocketAddr,
-    ) -> (Option<String>, bool, &'static str) {
+    ) -> (Option<&'a str>, bool, &'static str) {
         match (dial_mode, domain) {
             (DialMode::Domain, Some(domain)) => {
                 match self
-                    .verify_domain_reality(config, &domain, original_dst, client_addr)
+                    .verify_domain_reality(config, domain, original_dst, client_addr)
                     .await
                 {
                     RealityOutcome::ExactMatch => (Some(domain), true, "matched"),
@@ -374,6 +387,13 @@ impl ControlPlaneHandle {
             }
     }
 
+    pub(super) fn handoff_final_before_sniff(ho: &HandoffResult) -> bool {
+        ho.outbound == OutboundIndex::Direct as u8
+            || ho.outbound == OutboundIndex::Block as u8
+            || ho.outbound == OutboundIndex::MustRules as u8
+            || ho.must != 0
+    }
+
     /// Whether a sniffed domain is allowed to replace an eBPF handoff.
     /// Reserved handoffs and local `must` decisions remain final.
     pub(super) fn should_reroute_sniffed_domain(
@@ -384,14 +404,8 @@ impl ControlPlaneHandle {
     ) -> bool {
         Self::should_route_with_sniffed_domain(dial_mode, domain, domain_verified)
             && handoff.is_some_and(|handoff| {
-                handoff.must == 0
-                    && !matches!(
-                        handoff.outbound,
-                        x if x == OutboundIndex::Direct as u8
-                            || x == OutboundIndex::Block as u8
-                            || x == OutboundIndex::MustRules as u8
-                            || x == OutboundIndex::ControlPlaneRouting as u8
-                    )
+                handoff.outbound != OutboundIndex::ControlPlaneRouting as u8
+                    && !Self::handoff_final_before_sniff(handoff)
             })
     }
 
@@ -400,9 +414,7 @@ impl ControlPlaneHandle {
         reroute_by_sniffed_domain: bool,
     ) -> bool {
         reroute_by_sniffed_domain
-            || handoff
-                .map(|handoff| handoff.outbound == OutboundIndex::ControlPlaneRouting as u8)
-                .unwrap_or(true)
+            || handoff.is_none_or(|ho| ho.outbound == OutboundIndex::ControlPlaneRouting as u8)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -525,17 +537,29 @@ impl ControlPlaneHandle {
         {
             return Ok(());
         }
-        let mut conn_info = conn_info.clone();
-        conn_info.mac = snapshot.source_mac;
-        conn_info.process_name = snapshot.process.and_then(|process| process.name());
-        let (decision, _) = self.prepare_routing(
-            &snapshot.published,
-            dial_mode,
-            &conn_info,
-            domain_verified,
+        let with_packet_facts;
+        let input = if snapshot.process.is_some()
+            || conn_info.process_name.is_some()
+            || conn_info.mac != snapshot.source_mac
+        {
+            with_packet_facts = ConnectionInfo {
+                domain: conn_info.domain.clone(),
+                mac: snapshot.source_mac,
+                process_name: snapshot.process.and_then(|process| process.name()),
+                ..*conn_info
+            };
+            &with_packet_facts
+        } else {
+            conn_info
+        };
+        let decision = RoutingDecision::from_router(
+            &snapshot.published.router,
+            input,
             None,
-            None,
-            record_route && !snapshot.decision.trace_overflow,
+            self.native
+                .as_deref()
+                .filter(|_| record_route && !snapshot.decision.trace_overflow)
+                .map(|native| (native, snapshot.published.generation)),
         );
         {
             let fixed = snapshot.memory.as_ref().map_or(0, |m| {
@@ -575,89 +599,113 @@ impl ControlPlaneHandle {
     /// domain bitmap (matching eBPF `DOMAIN_IP_MAP`) first and falls back to the
     /// sniffed domain; returns `None` when the recomputed outbound contradicts
     /// the kernel decision so attribution never reports a mismatched rule.
-    pub(super) fn recompute_kernel_display_route(
+    fn recompute_kernel_display_route<'a>(
         &self,
-        published: &PublishedGeneration,
+        published: &'a PublishedGeneration,
         conn_info: &ConnectionInfo,
         expected_outbound: &str,
-    ) -> Option<RoutingDecision> {
+    ) -> Option<(u32, Option<crate::routing::RouteMatch<'a>>)> {
+        let router = &published.router;
         let bitmap = self.dns_controller.cached_domain_bitmap(
             conn_info.dst_ip,
-            &published.router,
+            router,
             published.generation,
         );
-        let mut decision = RoutingDecision::from_router(
-            &published.router,
-            conn_info,
-            bitmap.as_ref().map(crate::routing::DomainFacts::words),
-            None,
-        );
-        if decision.outbound != expected_outbound
-            && bitmap.is_some()
-            && conn_info.domain.is_some()
-        {
-            decision = RoutingDecision::from_router(&published.router, conn_info, None, None);
+        let lookup = |bitmap: Option<&[u32]>| {
+            let matched =
+                router.route_with_sink(conn_info, bitmap, &mut honk_matcher::eval::NoopTraceSink);
+            let action = matched.as_ref().map_or(router.fallback(), |hit| hit.action);
+            if action.outbound != expected_outbound {
+                return None;
+            }
+            let index = matched
+                .as_ref()
+                .map_or_else(|| router.route_count() as u32, |hit| hit.rule_id);
+            Some((index, matched))
+        };
+        let display = lookup(bitmap.as_ref().map(crate::routing::DomainFacts::words));
+        if display.is_none() && bitmap.is_some() && conn_info.domain.is_some() {
+            lookup(None)
+        } else {
+            display
         }
-        (decision.outbound == expected_outbound).then_some(decision)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Freeze the rule before mode overrides. Only an unresolved Native-only
+    /// handoff needs the original outbound after dialing.
+    pub(super) fn connection_rules(
+        &self,
+        route: &RoutingDecision,
+        origin: RuleOrigin,
+        observation: &super::observation::ConnectionObservation,
+    ) -> (Option<(u64, u32)>, Option<NativeRule>) {
+        let traffic = match origin {
+            RuleOrigin::Routing(generation) => route.rule_traffic(generation),
+            RuleOrigin::Kernel | RuleOrigin::Display(_) => None,
+        };
+        let native = self.connection_tracker.native_enabled().then(|| {
+            if let Some((id, expression, source)) = observation.captured_rule() {
+                return NativeRule::Captured(id, expression, source);
+            }
+            match origin {
+                RuleOrigin::Display(Some(index)) => NativeRule::Index(index),
+                RuleOrigin::Display(None) => NativeRule::Unknown,
+                RuleOrigin::Routing(_) => traffic
+                    .map_or(NativeRule::Unknown, |(_, index)| NativeRule::Index(index)),
+                RuleOrigin::Kernel if self.native.is_some() => {
+                    NativeRule::Kernel(route.outbound.clone())
+                }
+                RuleOrigin::Kernel => NativeRule::Unknown,
+            }
+        });
+        (traffic, native)
+    }
+
     pub(super) fn build_native_attribution(
         &self,
         published: &PublishedGeneration,
-        catalog: Option<&crate::observe::catalog::CatalogIdentity>,
-        observation: &super::observation::ConnectionObservation,
-        rule_traffic: Option<(u64, u32)>,
-        routed_outbound: &str,
+        rule: Option<NativeRule>,
         conn_info: &ConnectionInfo,
         selection_chain: &[String],
         target: &crate::group::OwnedTarget,
         domain_source: Option<crate::observe::vocab::DomainSource>,
     ) -> Option<Box<crate::connection_tracker::NativeAttribution>> {
-        if !self.connection_tracker.native_enabled() {
-            return None;
-        }
-        let (chain, chain_source) =
-            super::observation::native_selection_chain(selection_chain, target, catalog);
-        let (rule_id, rule_expression, rule_source) =
-            if let Some(captured) = observation.captured_rule() {
-                captured
-            } else if let Some(instance) = self
-                .native
-                .as_deref()
-                .map(crate::observe::Observation::instance_id)
-            {
-                let resolved = if let Some((generation, index)) = rule_traffic {
-                    Some((generation, index))
-                } else {
-                    self.recompute_kernel_display_route(published, conn_info, routed_outbound)
-                        .map(|decision| (published.generation, decision.matched_rule_index))
-                };
-                if let Some((generation, index)) = resolved {
-                    let matched = published
-                        .router
-                        .compiled_routes()
-                        .get(index as usize)
-                        .map(|route| (index, route));
-                    let id = crate::observe::rules::rule_id(
-                        instance,
-                        generation,
-                        matched.map(|(rule_idx, _)| rule_idx),
-                    );
-                    let expression = matched
-                        .map(|(_, route)| route.expression())
-                        .unwrap_or_else(|| "fallback".to_owned());
-                    (
-                        crate::observe::flows::sanitize_rule_id(&id),
-                        crate::observe::flows::sanitize_display(&expression),
-                        crate::observe::vocab::RuleSource::Recomputed,
-                    )
-                } else {
-                    (None, None, crate::observe::vocab::RuleSource::Unknown)
-                }
-            } else {
-                (None, None, crate::observe::vocab::RuleSource::Unknown)
-            };
+        use crate::observe::vocab::RuleSource;
+
+        let rule = rule?;
+        let (chain, chain_source) = super::observation::native_selection_chain(
+            selection_chain,
+            target,
+            published.catalog.as_deref(),
+        );
+        let recomputed = |index: u32| {
+            let native = self.native.as_deref()?;
+            let matched = published.router.compiled_routes().get(index as usize);
+            let id = crate::observe::rules::rule_id(
+                native.instance_id(),
+                published.generation,
+                matched.map(|_| index),
+            );
+            let expression =
+                matched.map_or_else(|| "fallback".to_owned(), |route| route.expression());
+            Some((
+                crate::observe::flows::sanitize_rule_id(&id)?,
+                crate::observe::flows::sanitize_display(&expression),
+                RuleSource::Recomputed,
+            ))
+        };
+        let resolved = match rule {
+            NativeRule::Captured(id, expression, source) => Some((id, expression, source)),
+            NativeRule::Index(index) => recomputed(index),
+            NativeRule::Kernel(outbound) => self
+                .recompute_kernel_display_route(published, conn_info, &outbound)
+                .and_then(|(index, _)| recomputed(index)),
+            NativeRule::Unknown => None,
+        };
+        let (rule_id, rule_expression, rule_source) = match resolved {
+            Some((id, expression, source)) => (Some(id), expression, source),
+            None => (None, None, RuleSource::Unknown),
+        };
         Some(Box::new(crate::connection_tracker::NativeAttribution {
             chain,
             chain_source,
@@ -678,70 +726,7 @@ impl ControlPlaneHandle {
         handoff: Option<&HandoffResult>,
         handoff_group: Option<&str>,
         record_route: bool,
-    ) -> PreparedRoute {
-        let reroute_by_sniffed_domain = Self::should_reroute_sniffed_domain(
-            dial_mode,
-            conn_info.domain.as_deref(),
-            domain_verified,
-            handoff,
-        );
-        let handoff_name = |index| {
-            handoff_group.map_or_else(
-                || Self::outbound_index_to_name(&published.config, index),
-                str::to_owned,
-            )
-        };
-        let kernel_route = handoff.filter(|handoff| {
-            handoff.outbound != OutboundIndex::ControlPlaneRouting as u8
-                && !reroute_by_sniffed_domain
-        });
-        if let Some(ho) = kernel_route {
-            debug!(
-                outbound = ho.outbound,
-                mark = ho.mark,
-                must = ho.must,
-                dscp = ho.dscp,
-                decision_token = ho.decision_token,
-                "eBPF routing handoff"
-            );
-            let outbound = handoff_name(ho.outbound);
-            let matched_rule = self
-                .connection_tracker
-                .needs_rule_details()
-                .then(|| self.recompute_kernel_display_route(published, conn_info, &outbound))
-                .flatten()
-                .and_then(|display| display.matched_rule);
-            let decision = RoutingDecision {
-                outbound,
-                must: ho.must != 0,
-                mark: (ho.mark != 0).then_some(ho.mark),
-                // A repeat for Clash display is not the decision that forwarded these bytes.
-                matched_rule,
-                matched_rule_index: UNATTRIBUTED_RULE,
-                native_route: RouteTraceSlot::kernel(record_route),
-                ..Default::default()
-            };
-            return (decision, 0);
-        }
-        let route_with_domain = Self::should_route_with_sniffed_domain(
-            dial_mode,
-            conn_info.domain.as_deref(),
-            domain_verified,
-        );
-        let mut routing_conn_info = conn_info.clone();
-        if !route_with_domain {
-            routing_conn_info.domain = None;
-        }
-        let rule_generation = self.native.as_ref().map_or(0, |_| published.generation);
-        let mut decision = RoutingDecision::from_router(
-            &published.router,
-            &routing_conn_info,
-            None,
-            self.native
-                .as_deref()
-                .filter(|_| record_route)
-                .map(|n| (n, rule_generation)),
-        );
+    ) -> (RoutingDecision, RuleOrigin) {
         if let Some(ho) = handoff {
             debug!(
                 outbound = ho.outbound,
@@ -752,8 +737,71 @@ impl ControlPlaneHandle {
                 "eBPF routing handoff"
             );
         }
+        let reroute_by_sniffed_domain = Self::should_reroute_sniffed_domain(
+            dial_mode,
+            conn_info.domain.as_deref(),
+            domain_verified,
+            handoff,
+        );
+        if let Some(ho) = handoff
+            && ho.outbound != OutboundIndex::ControlPlaneRouting as u8
+            && !reroute_by_sniffed_domain
+        {
+            let outbound = handoff_group.map_or_else(
+                || Self::outbound_index_to_name(&published.config, ho.outbound),
+                str::to_owned,
+            );
+            let mut decision = RoutingDecision {
+                outbound,
+                must: ho.must != 0,
+                mark: (ho.mark != 0).then_some(ho.mark),
+                native_route: RouteTraceSlot::kernel(record_route),
+                ..Default::default()
+            };
+            let origin = if self.connection_tracker.needs_rule_details() {
+                let index = self
+                    .recompute_kernel_display_route(published, conn_info, &decision.outbound)
+                    .map(|(index, matched)| {
+                        decision.matched_rule = matched
+                            .map(|hit| (hit.rule_type.to_owned(), hit.rule_payload.to_owned()));
+                        index
+                    });
+                RuleOrigin::Display(index)
+            } else {
+                RuleOrigin::Kernel
+            };
+            return (decision, origin);
+        }
+        let without_domain;
+        let input = if !reroute_by_sniffed_domain
+            && conn_info.domain.is_some()
+            && !Self::should_route_with_sniffed_domain(
+                dial_mode,
+                conn_info.domain.as_deref(),
+                domain_verified,
+            )
+        {
+            without_domain = ConnectionInfo {
+                domain: None,
+                process_name: conn_info.process_name.clone(),
+                ..*conn_info
+            };
+            &without_domain
+        } else {
+            conn_info
+        };
+        let rule_generation = self.native.as_ref().map_or(0, |_| published.generation);
+        let mut decision = RoutingDecision::from_router(
+            &published.router,
+            input,
+            None,
+            self.native
+                .as_deref()
+                .filter(|_| record_route)
+                .map(|n| (n, rule_generation)),
+        );
         decision.reroute_by_sniffed_domain = reroute_by_sniffed_domain;
-        (decision, rule_generation)
+        (decision, RuleOrigin::Routing(rule_generation))
     }
 
     /// Publish all matching domain predicates, independently of the flow's
@@ -1035,7 +1083,7 @@ mod native_tests {
                 "udp",
                 Some(&handoff),
             );
-            let (decision, _) = handle.prepare_routing(
+            let (decision, origin) = handle.prepare_routing(
                 &published,
                 DialMode::DomainPlus,
                 &info,
@@ -1051,13 +1099,13 @@ mod native_tests {
             );
             assert_eq!(decision.matched_rule_index, UNATTRIBUTED_RULE);
 
+            let (traffic, rule) = handle.connection_rules(&decision, origin, &observation);
+            assert_eq!(traffic, None);
+            assert!(matches!(rule, Some(NativeRule::Index(0))));
             let attr = handle
                 .build_native_attribution(
                     &published,
-                    Some(catalog),
-                    &observation,
-                    None,
-                    "Google",
+                    rule,
                     &info,
                     &chain,
                     &target,
@@ -1092,7 +1140,7 @@ mod native_tests {
             "udp",
             Some(&handoff),
         );
-        let (mismatch_decision, _) = handle.prepare_routing(
+        let (mismatch_decision, origin) = handle.prepare_routing(
             &published,
             DialMode::Ip,
             &unverified,
@@ -1103,13 +1151,14 @@ mod native_tests {
         );
         assert_eq!(mismatch_decision.outbound, "Google");
         assert!(mismatch_decision.matched_rule.is_none());
+        assert_eq!(mismatch_decision.matched_rule_index, UNATTRIBUTED_RULE);
+        let (traffic, rule) = handle.connection_rules(&mismatch_decision, origin, &observation);
+        assert_eq!(traffic, None);
+        assert!(matches!(rule, Some(NativeRule::Unknown)));
         let mismatch_attr = handle
             .build_native_attribution(
                 &published,
-                Some(catalog),
-                &observation,
-                None,
-                "Google",
+                rule,
                 &unverified,
                 &chain,
                 &target,
@@ -1127,8 +1176,47 @@ mod native_tests {
             mismatch_attr.rule_source,
             crate::observe::vocab::RuleSource::Unknown
         );
+
+        // Both a verified fallback and a mismatch have no Clash payload.
+        // Only the former may yield a Native fallback ID.
+        let direct = HandoffResult::from(RoutingHandoffEntry {
+            result: RoutingResult {
+                outbound: OutboundIndex::Direct as u8,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let (fallback, origin) = handle.prepare_routing(
+            &published,
+            DialMode::Ip,
+            &unverified,
+            false,
+            Some(&direct),
+            None,
+            false,
+        );
+        assert!(fallback.matched_rule.is_none());
+        assert_eq!(fallback.matched_rule_index, UNATTRIBUTED_RULE);
+        let (traffic, rule) = handle.connection_rules(&fallback, origin, &observation);
+        assert_eq!(traffic, None);
+        assert!(matches!(rule, Some(NativeRule::Index(1))));
+        let attr = handle
+            .build_native_attribution(&published, rule, &unverified, &chain, &target, None)
+            .unwrap();
+        assert_eq!(attr.rule_expression.as_deref(), Some("fallback"));
+
         handle.connection_tracker.disable_api();
+        let (traffic, rule) =
+            handle.connection_rules(&mismatch_decision, RuleOrigin::Kernel, &observation);
+        assert_eq!(traffic, None);
+        assert!(matches!(&rule, Some(NativeRule::Kernel(name)) if name == "Google"));
+        let attr = handle
+            .build_native_attribution(&published, rule, &unverified, &chain, &target, None)
+            .unwrap();
+        assert_eq!(attr.rule_source, crate::observe::vocab::RuleSource::Unknown);
         handle.connection_tracker.disable_native();
+        let (_, rule) = handle.connection_rules(&fallback, RuleOrigin::Kernel, &observation);
+        assert!(rule.is_none());
     }
 }
 

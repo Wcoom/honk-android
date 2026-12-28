@@ -2,6 +2,7 @@ use super::UpstreamPool;
 use anyhow::Context;
 use std::net::{IpAddr, SocketAddr};
 use thiserror::Error;
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::debug;
 
 #[derive(Debug, Error)]
@@ -16,6 +17,7 @@ enum AsIsExchangeError {
         #[source]
         source: std::io::Error,
     },
+    #[cfg(target_os = "linux")]
     #[error("apply asis UDP bypass mark: {source}")]
     BypassMark {
         #[source]
@@ -28,10 +30,7 @@ enum AsIsExchangeError {
     },
 }
 
-async fn new_asis_socket_with_mark(
-    destination: SocketAddr,
-    mark: impl FnOnce(&socket2::Socket) -> std::io::Result<()>,
-) -> Result<socket2::Socket, AsIsExchangeError> {
+async fn new_asis_socket(destination: SocketAddr) -> anyhow::Result<tokio::net::UdpSocket> {
     let domain = if destination.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -48,8 +47,10 @@ async fn new_asis_socket_with_mark(
     socket
         .set_nonblocking(true)
         .map_err(|source| AsIsExchangeError::Nonblocking { source })?;
+    #[cfg(target_os = "linux")]
     if !admission.uses_protector() {
-        mark(&socket).map_err(|source| AsIsExchangeError::BypassMark { source })?;
+        honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())
+            .map_err(|source| AsIsExchangeError::BypassMark { source })?;
     }
     let bind_address = SocketAddr::new(
         if destination.is_ipv4() {
@@ -62,6 +63,12 @@ async fn new_asis_socket_with_mark(
     socket
         .bind(&bind_address.into())
         .map_err(|source| AsIsExchangeError::Bind { source })?;
+    let socket = tokio::net::UdpSocket::from_std(socket.into()).context("asis UDP from_std")?;
+    socket
+        .connect(destination)
+        .await
+        .context("asis UDP connect")?;
+    admission.epoch.check()?;
     Ok(socket)
 }
 
@@ -73,39 +80,16 @@ impl UpstreamPool {
     ) -> anyhow::Result<Vec<u8>> {
         debug!(%destination, "DNS forwarder: asis UDP dial");
         crate::observe::flows::dns::transport("udp", "udp");
-        let _permit = self
-            .socket_budget
-            .acquire_until(tokio::time::Instant::now() + self.dns_dial_timeout)
-            .await?;
+        let dial_deadline = Instant::now() + self.dns_dial_timeout;
+        let _permit = self.socket_budget.acquire_until(dial_deadline).await?;
         let mut observation = honk_outbound::runtime::flow_observation::TransportAttempt::start(
             Some(destination),
             honk_outbound::runtime::flow_observation::ResolutionLocation::OriginalIp,
         );
-        let socket = async {
-            let sock2 = new_asis_socket_with_mark(destination, |socket| {
-                #[cfg(target_os = "linux")]
-                {
-                    honk_outbound::util::set_mark_best_effort(
-                        socket,
-                        honk_outbound::util::bypass_mark(),
-                    )
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = socket;
-                    Ok(())
-                }
-            })
-            .await?;
-            let socket =
-                tokio::net::UdpSocket::from_std(sock2.into()).context("asis UDP from_std")?;
-            socket
-                .connect(destination)
-                .await
-                .context("asis UDP connect")?;
-            Ok::<_, anyhow::Error>(socket)
-        }
-        .await;
+        let socket = timeout_at(dial_deadline, new_asis_socket(destination))
+            .await
+            .context("asis UDP socket setup timeout")
+            .and_then(std::convert::identity);
         if let Some(observation) = &mut observation {
             observation.finish(
                 if socket.is_ok() {
@@ -120,40 +104,45 @@ impl UpstreamPool {
         }
         let socket = socket?;
 
-        // [honk-android] Stepped UDP retransmission (400ms / 1200ms) within
-        // `self.dns_query_timeout` so a single dropped cellular DNS packet recovers
-        // in ~450ms instead of stalling for the full query timeout.
+        // Skip missed offsets to avoid catch-up sends after a mobile network stall.
         const ASIS_UDP_RETRANSMIT_OFFSETS: [std::time::Duration; 2] = [
             std::time::Duration::from_millis(400),
             std::time::Duration::from_millis(1200),
         ];
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let deadline = started + self.dns_query_timeout;
-        let mut response = vec![0u8; usize::from(u16::MAX)];
-        let mut next_retry = 0usize;
-        socket.send(raw_query).await.context("asis UDP exchange")?;
-        submitted.record();
-        loop {
-            let wait_until = ASIS_UDP_RETRANSMIT_OFFSETS
-                .get(next_retry)
-                .map(|offset| (started + *offset).min(deadline))
-                .unwrap_or(deadline);
-            match tokio::time::timeout_at(wait_until, socket.recv(&mut response)).await {
-                Ok(Ok(received)) => {
-                    response.truncate(received);
-                    return Ok(response);
+        let mut response = Vec::with_capacity(usize::from(u16::MAX));
+        timeout_at(deadline, async {
+            socket.send(raw_query).await?;
+            submitted.record();
+            for offset in ASIS_UDP_RETRANSMIT_OFFSETS {
+                let retry_at = started + offset;
+                if retry_at >= deadline {
+                    break;
                 }
-                Ok(Err(err)) => return Err(err).context("asis UDP exchange"),
-                Err(_)
-                    if tokio::time::Instant::now() < deadline
-                        && next_retry < ASIS_UDP_RETRANSMIT_OFFSETS.len() =>
-                {
-                    next_retry += 1;
-                    socket.send(raw_query).await.context("asis UDP exchange")?;
+                if retry_at <= Instant::now() {
+                    continue;
                 }
-                Err(_) => return Err(anyhow::anyhow!("asis UDP query timeout")),
+                // A reply may arrive while the retransmission waits for writability.
+                let retry = async {
+                    sleep_until(retry_at).await;
+                    if Instant::now() < deadline {
+                        socket.send(raw_query).await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                };
+                tokio::select! {
+                    biased;
+                    received = socket.recv_buf(&mut response) => return received,
+                    sent = retry => sent?,
+                }
             }
-        }
+            socket.recv_buf(&mut response).await
+        })
+        .await
+        .context("asis UDP query timeout")?
+        .context("asis UDP exchange")?;
+        Ok(response)
     }
 
     pub(super) async fn query_asis_tcp(

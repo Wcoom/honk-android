@@ -280,11 +280,6 @@ fn validate_flow_lifetime_btf(data: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn validate_loaded_maps(bpf: &Ebpf) -> anyhow::Result<()> {
-    validate_loaded_maps_with_mode(bpf, false)
-}
-
 pub(super) fn validate_loaded_maps_with_mode(bpf: &Ebpf, compat_5x: bool) -> anyhow::Result<()> {
     use aya_obj::generated::bpf_map_type::*;
     for (name, type_, key, value, count, flags) in [

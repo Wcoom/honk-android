@@ -65,30 +65,15 @@ pub(crate) fn require_off(key: &str, optional: bool) -> anyhow::Result<()> {
         .with_context(|| format!("inspect {key} in daens"))?;
     if !exists {
         if optional {
-            tracing::info!(
-                key,
-                path,
-                optional,
-                "[K5X-DIAG] sysctl require_off: optional key absent, skipping"
-            );
+            tracing::debug!(key, path, "optional sysctl key is unavailable");
             return Ok(());
         }
-        tracing::error!(
-            key,
-            path,
-            optional,
-            "[K5X-DIAG] sysctl require_off: REQUIRED key does not exist on this kernel (e.g. tcp_migrate_req added in Linux 5.14)"
-        );
+        anyhow::bail!("required sysctl key {key} does not exist at {path}");
     }
     set_sysctl_at(key, "0", &path).with_context(|| format!("disable {key} in daens"))?;
     let actual =
         std::fs::read_to_string(&path).with_context(|| format!("verify {key} in daens"))?;
-    tracing::debug!(
-        key,
-        path,
-        actual = actual.trim(),
-        "[K5X-DIAG] sysctl require_off verified"
-    );
+    tracing::debug!(key, path, actual = actual.trim(), "sysctl disabled");
     anyhow::ensure!(actual.trim() == "0", "{key} remains enabled in daens");
     Ok(())
 }

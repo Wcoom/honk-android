@@ -62,3 +62,16 @@ it('refuses apostrophes instead of silently changing group names or subscription
   expect(() => quote("o'brien")).toThrowError(new LocalError('config.unquotable'));
   expect(() => quote(url)).toThrowError(LocalError);
 });
+
+it('reads and edits unquoted multi-token group headers verbatim', () => {
+  const text = `group {\n  智能策略 / ALL {\n    filter: !name(direct, block)\n    policy: score\n  }\n}\n`;
+  const [entry] = readGroupEntries(text);
+  expect(entry).toMatchObject({
+    name: '智能策略 / ALL',
+    written: '智能策略 / ALL',
+    filters: ['!name(direct, block)'],
+    policy: 'score'
+  });
+  const edited = writeGroupEntry(text, '智能策略 / ALL', {filters: ['!name(direct, block)'], policy: 'min_moving_avg'});
+  expect(edited).toBe(`group {\n  智能策略 / ALL {\n    filter: !name(direct, block)\n    policy: min_moving_avg\n  }\n}\n`);
+});

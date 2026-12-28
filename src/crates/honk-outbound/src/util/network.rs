@@ -1,12 +1,14 @@
 //! Physical socket admission. A network transition invalidates work begun under the old policy.
 use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(any(feature = "socket-protect", target_os = "linux"))]
+use std::os::fd::AsRawFd;
 use std::{io, net::IpAddr};
 
 #[cfg(feature = "socket-protect")]
 use crate::{bootstrap::NetworkResolver, proxy::SocketPurpose};
 #[cfg(feature = "socket-protect")]
 use std::{
-    os::fd::{AsRawFd, RawFd},
+    os::fd::RawFd,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -44,6 +46,7 @@ struct Policy {
     sockets: ProtectPolicy,
     engine: Option<NetworkResolver>,
     tunnel: Option<NetworkResolver>,
+    tunnel_generation: u64,
 }
 
 #[cfg(feature = "socket-protect")]
@@ -51,15 +54,16 @@ static POLICY: parking_lot::RwLock<Policy> = parking_lot::RwLock::new(Policy {
     sockets: ProtectPolicy::Inactive,
     engine: None,
     tunnel: None,
+    tunnel_generation: 0,
 });
 #[cfg(feature = "socket-protect")]
 static DISABLE_IPV6: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "socket-protect")]
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-// Always outside POLICY: a pinned connect poll takes the ordinary policy
-// snapshot too. No guard is held while a host callback is awaited.
+// Always outside POLICY. A probe can pin a whole poll, including the short
+// socket syscall guard. Never hold either guard across an async wait.
 #[cfg(feature = "socket-protect")]
-static TRANSITION: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+static TRANSITION: parking_lot::RecursiveRwLock<()> = parking_lot::RecursiveRwLock::new(());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetworkEpoch(#[cfg(feature = "socket-protect")] u64);
@@ -107,7 +111,7 @@ pub fn advance_network_epoch() -> NetworkEpoch {
 }
 
 #[cfg(feature = "socket-protect")]
-fn advance_locked(_transition: parking_lot::RwLockWriteGuard<'_, ()>) -> NetworkEpoch {
+fn advance_locked(_transition: parking_lot::RecursiveRwLockWriteGuard<'_, ()>) -> NetworkEpoch {
     let previous = EPOCH
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
         .expect("network epoch exhausted");
@@ -117,6 +121,44 @@ fn advance_locked(_transition: parking_lot::RwLockWriteGuard<'_, ()>) -> Network
 #[cfg(feature = "socket-protect")]
 pub fn set_protect_policy(policy: ProtectPolicy) -> NetworkEpoch {
     policy.install(None, false)
+}
+
+/// Owned RAII lease for an installed socket protection policy. Dropping or
+/// withdrawing restores `ProtectPolicy::Inactive` only if no newer installation
+/// superseded it.
+#[cfg(feature = "socket-protect")]
+#[derive(Debug)]
+pub struct ProtectLease {
+    generation: u64,
+}
+
+#[cfg(feature = "socket-protect")]
+impl Drop for ProtectLease {
+    fn drop(&mut self) {
+        if self.generation == 0 {
+            return;
+        }
+        let transition = TRANSITION.write();
+        let mut state = POLICY.write();
+        if state.tunnel_generation != self.generation {
+            return;
+        }
+        DISABLE_IPV6.store(false, Ordering::Release);
+        let old = std::mem::take(&mut state.sockets);
+        let previous = state.tunnel.take();
+        // Only installation issues a new generation. Each lease has one owner.
+        advance_locked(transition);
+        drop(state);
+        drop((old, previous));
+    }
+}
+
+#[cfg(feature = "socket-protect")]
+impl ProtectLease {
+    /// End the lease now, with the same generation check as implicit drop.
+    pub fn withdraw(self) {
+        drop(self);
+    }
 }
 
 #[cfg(feature = "socket-protect")]
@@ -131,19 +173,43 @@ impl ProtectPolicy {
         drop(old);
     }
 
-    /// Switch socket and resolver authority together. Inactive restores the
-    /// engine default even when a packet worker exits without an explicit stop.
-    pub fn install(self, resolver: Option<NetworkResolver>, disable_ipv6: bool) -> NetworkEpoch {
+    fn install_inner(
+        self,
+        resolver: Option<NetworkResolver>,
+        disable_ipv6: bool,
+    ) -> (NetworkEpoch, u64) {
         let transition = TRANSITION.write();
         let mut state = POLICY.write();
         let active = matches!(self, Self::Active(_));
         DISABLE_IPV6.store(active && disable_ipv6, Ordering::Release);
         let old = std::mem::replace(&mut state.sockets, self);
         let previous = std::mem::replace(&mut state.tunnel, if active { resolver } else { None });
+        state.tunnel_generation = state
+            .tunnel_generation
+            .checked_add(1)
+            .expect("tunnel generation exhausted");
+        let generation = if active { state.tunnel_generation } else { 0 };
         let epoch = advance_locked(transition);
         drop(state);
         drop((old, previous));
-        epoch
+        (epoch, generation)
+    }
+
+    /// Switch socket and resolver authority together. Inactive restores the
+    /// engine default even when a packet worker exits without an explicit stop.
+    pub fn install(self, resolver: Option<NetworkResolver>, disable_ipv6: bool) -> NetworkEpoch {
+        self.install_inner(resolver, disable_ipv6).0
+    }
+
+    /// Install socket and resolver authority together and return a generation-bound
+    /// RAII lease that withdraws protection on drop unless superseded.
+    pub fn install_lease(
+        self,
+        resolver: Option<NetworkResolver>,
+        disable_ipv6: bool,
+    ) -> (NetworkEpoch, ProtectLease) {
+        let (epoch, generation) = self.install_inner(resolver, disable_ipv6);
+        (epoch, ProtectLease { generation })
     }
 
     pub(crate) fn resolver() -> Option<(NetworkResolver, NetworkEpoch)> {
@@ -229,9 +295,20 @@ pub async fn open_outbound_socket(
     kind: Type,
     protocol: Option<Protocol>,
 ) -> io::Result<(Socket, SocketAdmission)> {
+    open_socket(peer, domain, kind, protocol, None).await
+}
+
+pub(super) async fn open_socket(
+    peer: Option<IpAddr>,
+    domain: Domain,
+    kind: Type,
+    protocol: Option<Protocol>,
+    _mark: Option<u32>,
+) -> io::Result<(Socket, SocketAdmission)> {
     #[cfg(feature = "socket-protect")]
-    {
-        let (policy, epoch) = {
+    let (socket, admission) = {
+        let loopback = peer.is_some_and(|ip| ip.to_canonical().is_loopback());
+        let (protector, protected, epoch) = {
             let state = POLICY.read();
             if domain == Domain::IPV6 && DISABLE_IPV6.load(Ordering::Relaxed) {
                 return Err(ipv6_disabled_error(io::Error::new(
@@ -239,54 +316,49 @@ pub async fn open_outbound_socket(
                     "IPv6 outbound sockets disabled for this tunnel",
                 )));
             }
-            (state.sockets.clone(), current_network_epoch())
+            let (protector, protected) = match &state.sockets {
+                ProtectPolicy::Inactive => (None, false),
+                ProtectPolicy::Active(_) if loopback => (None, true),
+                ProtectPolicy::Active(p) => (Some(Arc::clone(p)), true),
+            };
+            (protector, protected, current_network_epoch())
         };
         let purpose = SocketPurpose::current();
-        let loopback = peer.is_some_and(|ip| ip.to_canonical().is_loopback());
-        let protected = matches!(policy, ProtectPolicy::Active(_));
-        let socket = match policy {
-            ProtectPolicy::Inactive if purpose == SocketPurpose::AppDirect && !loopback => {
+        let socket = match protector {
+            None if purpose == SocketPurpose::AppDirect && !loopback => {
                 return Err(protection_error(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "AppDirect requires an active network",
                 )));
             }
-            ProtectPolicy::Inactive => Socket::new(domain, kind, protocol)?,
-            ProtectPolicy::Active(protector) => tokio::task::spawn_blocking(move || {
+            Some(protector) => tokio::task::spawn_blocking(move || {
                 epoch.check()?;
                 let socket = Socket::new(domain, kind, protocol)?;
-                if !loopback {
-                    protector
-                        .protect_for(socket.as_raw_fd(), purpose)
-                        .map_err(protection_error)?;
-                }
+                protector
+                    .protect_for(socket.as_raw_fd(), purpose)
+                    .map_err(protection_error)?;
                 Ok::<_, io::Error>(socket)
             })
             .await
             .map_err(|error| protection_error(io::Error::other(error)))??,
+            None => Socket::new(domain, kind, protocol)?,
         };
         epoch.check()?;
-        #[cfg(target_os = "linux")]
-        if crate::util::is_tgid_bypass_only() {
-            use std::os::fd::AsRawFd as _;
-            crate::util::tag_socket_tgid(socket.as_raw_fd())?;
-        }
-        Ok((socket, SocketAdmission { epoch, protected }))
-    }
+        (socket, SocketAdmission { epoch, protected })
+    };
     #[cfg(not(feature = "socket-protect"))]
-    {
+    let (socket, admission) = {
         let _ = peer;
-        let socket = Socket::new(domain, kind, protocol)?;
-        #[cfg(target_os = "linux")]
-        if crate::util::is_tgid_bypass_only() {
-            use std::os::fd::AsRawFd as _;
-            crate::util::tag_socket_tgid(socket.as_raw_fd())?;
-        }
-        Ok((
-            socket,
-            SocketAdmission {
-                epoch: current_network_epoch(),
-            },
-        ))
+        let admission = SocketAdmission {
+            epoch: current_network_epoch(),
+        };
+        (Socket::new(domain, kind, protocol)?, admission)
+    };
+
+    #[cfg(target_os = "linux")]
+    match _mark.filter(|_| !admission.uses_protector()) {
+        Some(mark) => super::set_mark_best_effort(&socket, mark)?,
+        None => super::tag_socket_tgid(socket.as_raw_fd())?,
     }
+    Ok((socket, admission))
 }

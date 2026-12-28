@@ -74,13 +74,15 @@ pub(super) async fn accept_tcp_with_admission(
 
 #[cfg(target_os = "linux")]
 const TCP_ADMISSION_SCALE_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
 const TCP_ADMISSION_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[cfg(target_os = "linux")]
-fn open_fd_count() -> Option<usize> {
-    // ponytail: procfs scan runs on spawn_blocking and is skipped when idle.
-    let count = std::fs::read_dir("/proc/self/fd").ok()?.count();
-    Some(count.saturating_sub(1))
+fn open_fd_count() -> io::Result<usize> {
+    // Exclude the descriptor opened by read_dir itself.
+    let count = std::fs::read_dir("/proc/self/fd")?
+        .try_fold(0usize, |count, entry| entry.map(|_| count + 1))?;
+    Ok(count.saturating_sub(1))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -132,23 +134,28 @@ pub(super) async fn run_tcp_admission_scaler(
         if initial {
             initial = false;
         } else {
-            let active_permits = target.saturating_sub(semaphore.available_permits());
-            let delay = if active_permits >= active_threshold || semaphore.available_permits() == 0
-            {
+            let available = semaphore.available_permits();
+            let delay = if available == 0 || target.saturating_sub(available) >= active_threshold {
                 TCP_ADMISSION_SCALE_INTERVAL
             } else {
                 TCP_ADMISSION_IDLE_INTERVAL
             };
             tokio::time::sleep(delay).await;
+            // Keep recalibrating elastic limits after a burst, even at zero active flows.
             let active_permits = target.saturating_sub(semaphore.available_permits());
-            // When completely idle after initial calibration, skip scanning /proc/self/fd to save stime.
-            if active_permits == 0 {
+            if active_permits == 0 && target == budget.active_tcp_flows {
                 continue;
             }
         }
-        if let Ok(Some(open_fds)) = tokio::task::spawn_blocking(open_fd_count).await {
-            resize_tcp_admission(&semaphore, &mut target, budget, &stats, open_fds);
-            target_cell.store(target, std::sync::atomic::Ordering::Release);
+        match tokio::task::spawn_blocking(open_fd_count).await {
+            Ok(Ok(open_fds)) => {
+                resize_tcp_admission(&semaphore, &mut target, budget, &stats, open_fds);
+                target_cell.store(target, std::sync::atomic::Ordering::Release);
+            }
+            Ok(Err(error)) => {
+                crate::logging::warn_throttled!(%error, "TCP admission FD scan failed");
+            }
+            Err(error) => warn!(%error, "TCP admission FD scan task failed"),
         }
     }
 }
@@ -384,8 +391,7 @@ impl ControlPlane {
                 };
                 let authorized = if outcome.accepted() {
                     info!(?outcome, "SIGHUP reload request {request_id} applied");
-                    let config = self.published.load().config.clone();
-                    subscription_authorizations.committed(&config.subscriptions)
+                    subscription_authorizations.committed(&self.published.load().config.subscriptions)
                 } else {
                     info!("SIGHUP reload request {request_id} rejected");
                     Vec::new()
@@ -440,7 +446,7 @@ impl ControlPlane {
                         (ReloadOutcome::Rejected, Some(error.diagnostic.code))
                     }
                 };
-                let config = self.published.load().config.clone();
+                let config = &self.published.load().config;
                 let _ = result.send(crate::subscription::SubscriptionMergeReply {
                     outcome,
                     node_count: config
@@ -474,14 +480,24 @@ impl ControlPlane {
                     None
                 };
                 let _reload = self.reload_lock.lock().await;
+                // A reload or a new lookup may have raced ECS discovery.
                 self.dns_controller.resources().pool.invalidate();
+                #[cfg(not(feature = "socket-protect"))]
                 self.connection_pool.clear();
                 #[cfg(feature = "socket-protect")]
-                {
+                let refreshed_generation = {
                     let live = self.published.load();
-                    if let Err(error) = live
+                    match live
                         .runtime_registry
                         .invalidate_network_state(|runtime_registry| {
+                            // The network epoch has advanced. Old dials can no longer
+                            // refill the pool between this clear and publication.
+                            self.connection_pool.clear();
+                            runtime_registry.activate_background_dial_admission();
+                            live.group_manager.bind_transport_quality(
+                                &runtime_registry,
+                                Some(self.stats.transport_quality_work()),
+                            );
                             self.published.publish(PublishedGeneration {
                                 runtime_registry,
                                 ..(*live).clone()
@@ -489,9 +505,14 @@ impl ControlPlane {
                         })
                         .await
                     {
-                        warn!(%error, "network-triggered outbound session invalidation failed");
+                        Ok(()) => Some(live.generation),
+                        Err(error) => {
+                            self.connection_pool.clear();
+                            warn!(%error, "network-triggered outbound session invalidation failed");
+                            None
+                        }
                     }
-                }
+                };
                 let applied = match new_config {
                     _ if !Arc::ptr_eq(&snapshot.config, &self.published.load().config) => false,
                     Some(new_config) => {
@@ -514,7 +535,25 @@ impl ControlPlane {
                             }
                         }
                     }
-                    None => resources.pool.invalidate_for_network_change().await.is_ok(),
+                    None => match resources.pool.invalidate_for_network_change().await {
+                        Ok(()) => true,
+                        Err(error) => {
+                            warn!(%error, "network-triggered DNS pool invalidation failed");
+                            false
+                        }
+                    },
+                };
+                #[cfg(feature = "socket-protect")]
+                let applied = {
+                    // A committed ECS reload has already replaced both warm tasks.
+                    let live = self.published.load();
+                    if self.autonomous_plane && refreshed_generation == Some(live.generation) {
+                        self.stop_udp_warm_coordinator().await;
+                        self.stop_selector_warm_coordinator().await;
+                        self.start_udp_warm_coordinator(Arc::clone(&live.runtime_registry)).await;
+                        self.start_selector_warm_coordinator(Arc::clone(&live.runtime_registry)).await;
+                    }
+                    applied && refreshed_generation.is_some()
                 };
                 #[cfg(feature = "legacy-tc")]
                 if applied {

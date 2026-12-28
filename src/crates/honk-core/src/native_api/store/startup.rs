@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, ensure};
 use honk_config::Config;
-use honk_config::diagnostic::DetailedDiagnostic;
-use honk_config::error::DetailedConfigError;
+use honk_config::diagnostic::{DetailedDiagnostic, DiagnosticSources, SettingPath, SourceRef};
+use honk_config::error::{DetailedConfigError, ErrorCategory};
 use honk_config::parser::source_edit::strip_listener_secrets;
 use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
 
@@ -20,12 +20,23 @@ pub(crate) fn load_operator_config_captured(
     path: &Path,
     diagnostics: &mut Vec<DetailedDiagnostic>,
 ) -> Result<(Config, Option<SourceUpdate>), DetailedConfigError> {
+    let load_uncaptured = |diagnostics: &mut Vec<_>| {
+        let path = path.to_str().ok_or_else(|| {
+            DetailedConfigError::new(
+                ErrorCategory::Validation,
+                "invalid-config-path",
+                DiagnosticSources::new(Some(path.to_path_buf())).root(),
+                SettingPath::new("config"),
+                "configuration path is not valid UTF-8",
+            )
+        })?;
+        crate::load_operator_config(path, diagnostics)
+    };
     if !path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("dae"))
     {
-        return crate::load_operator_config(path.to_str().unwrap_or(""), diagnostics)
-            .map(|config| (config, None));
+        return load_uncaptured(diagnostics).map(|config| (config, None));
     }
     let start = diagnostics.len();
     let loaded = match Config::from_dae_file_with_sources(
@@ -37,7 +48,7 @@ pub(crate) fn load_operator_config_captured(
         Ok(loaded) => loaded,
         Err(captured_error) => {
             diagnostics.truncate(start);
-            let config = crate::load_operator_config(path.to_str().unwrap_or(""), diagnostics)?;
+            let config = load_uncaptured(diagnostics)?;
             if config.experimental.native_api.config_write {
                 return Err(captured_error);
             }
@@ -78,10 +89,11 @@ impl DaemonSource {
             // An existing revision can start without a file at -c.
             let entry =
                 std::fs::canonicalize(&cli.config).or_else(|_| std::path::absolute(&cli.config))?;
-            let startup =
+            let mut startup =
                 DatabaseStartup::open_with_admission(&entry, &cli.data_dir, diagnostics, claim)?;
+            // The daemon takes the config. Recording needs only the captured sources and store.
             (
-                startup.config.clone(),
+                std::mem::take(&mut startup.config),
                 Some(startup.sources.clone()),
                 Some(startup),
             )
@@ -115,7 +127,6 @@ pub(crate) enum EmbeddedStartup {
 }
 
 struct Import {
-    stripped: Vec<SourceSnapshot>,
     forbidden: ListenerSecrets,
     secrets: StoredSecrets,
 }
@@ -137,7 +148,7 @@ pub(crate) fn import_tree(
     originals: &[SourceSnapshot],
 ) -> Result<(LoadedConfig, ListenerSecrets), ImportError> {
     let forbidden = ListenerSecrets::new(originals, "");
-    let mut overlay = HashMap::new();
+    let mut overlay = HashMap::with_capacity(originals.len());
     for source in originals {
         let stripped = strip_listener_secrets(&source.content)
             .ok()
@@ -211,7 +222,7 @@ impl DatabaseStartup {
         diagnostics: &mut Vec<DetailedDiagnostic>,
         mut claim: impl FnMut(&Config) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
-        let exists = db_exists(data_dir);
+        let exists = db_exists(data_dir)?;
         let needs_import = if exists && crate::PACKET_ONLY {
             if let Some(loaded) = super::db::read_active(data_dir).map_err(store_error)? {
                 crate::validate_packet_build(&loaded.config, &loaded.sources[0].source)?;
@@ -243,7 +254,7 @@ impl DatabaseStartup {
                 diagnostics,
             )?;
             same_data_dir(&config, data_dir, AdmissionProfile::Daemon)?;
-            apply_daemon_data_dir(&mut config, data_dir);
+            apply_daemon_data_dir(&mut config, data_dir, &loaded.sources[0].source)?;
             return Ok(Self {
                 store,
                 config,
@@ -264,9 +275,8 @@ impl DatabaseStartup {
         Ok(Self {
             store,
             config: fresh.config,
-            sources: SourceUpdate::new(fresh.stripped.clone(), Vec::new(), None),
+            sources: SourceUpdate::new(fresh.stripped, Vec::new(), None),
             import: Some(Import {
-                stripped: fresh.stripped,
                 forbidden: fresh.forbidden,
                 secrets: fresh.secrets,
             }),
@@ -404,7 +414,7 @@ impl DatabaseStartup {
     /// Call with the instance lock held: records the imported tree as revision 1,
     /// or refuses when another instance moved `head` after it was loaded.
     pub(crate) fn record(&mut self) -> anyhow::Result<()> {
-        let Some(import) = self.import.take() else {
+        let Some(import) = &self.import else {
             let current = self.store.head().map_err(store_error)?;
             ensure!(
                 current == self.head,
@@ -414,14 +424,17 @@ impl DatabaseStartup {
             );
             return Ok(());
         };
-        self.store
+        let head = self
+            .store
             .initialize(
-                &import.stripped,
+                &self.sources.sources,
                 &import.forbidden,
                 &import.secrets,
                 "startup",
             )
             .map_err(store_error)?;
+        self.head = Some(head);
+        self.import = None;
         Ok(())
     }
 }
@@ -460,13 +473,14 @@ impl FreshImport {
             )
         })?;
         let originals = sources.ok_or_else(|| anyhow!("--store db imports a dae source tree"))?;
-        let native = &config.experimental.native_api;
-        ensure!(
-            (profile.in_process() || native.enabled) && profile.can_write(native),
-            "--store db needs experimental.native_api with enabled, config_write and authorization"
-        );
         if profile.in_process() {
             no_clash_api(&config)?;
+        } else {
+            let native = &config.experimental.native_api;
+            ensure!(
+                native.enabled && profile.can_write(native),
+                "--store db needs experimental.native_api with enabled, config_write and authorization"
+            );
         }
         same_data_dir(&config, data_dir, profile)?;
         let (loaded, forbidden) =
@@ -483,7 +497,7 @@ impl FreshImport {
             })?;
         // 先比较原始配置，再为 BoxProxy 补齐运行目录，不能掩盖显式目录差异。
         if !profile.in_process() {
-            apply_daemon_data_dir(&mut config, data_dir);
+            apply_daemon_data_dir(&mut config, data_dir, &originals[0].source)?;
         }
         #[cfg(all(feature = "embedded", packet_datapath))]
         let config = if profile.in_process() {
@@ -491,9 +505,10 @@ impl FreshImport {
         } else {
             config
         };
+        // import_tree restored the original secrets for its equality check.
         let secrets = StoredSecrets {
-            native_api: config.experimental.native_api.secret.clone(),
-            clash_api: config.experimental.clash_api.secret.clone(),
+            native_api: loaded.config.experimental.native_api.secret,
+            clash_api: loaded.config.experimental.clash_api.secret,
         };
         Ok(Self {
             config,
@@ -505,14 +520,32 @@ impl FreshImport {
 }
 
 /// A symlink in its place counts, so that `StateDb::open` reports the refusal.
-fn db_exists(data_dir: &Path) -> bool {
-    std::fs::symlink_metadata(data_dir.join(STATE_DIR).join(DB_FILE)).is_ok()
+fn db_exists(data_dir: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(data_dir.join(STATE_DIR).join(DB_FILE)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
-pub(super) fn apply_daemon_data_dir(config: &mut Config, data_dir: &Path) {
+pub(super) fn apply_daemon_data_dir(
+    config: &mut Config,
+    data_dir: &Path,
+    source: &SourceRef,
+) -> Result<(), DetailedConfigError> {
     if config.global.data_dir == honk_config::paths::DEFAULT_DATA_DIR {
-        config.global.data_dir = data_dir.display().to_string();
+        let dir = data_dir.to_str().ok_or_else(|| {
+            DetailedConfigError::new(
+                ErrorCategory::Validation,
+                "invalid-config-value",
+                source.clone(),
+                SettingPath::new("global").field("data_dir"),
+                "--data-dir must be valid UTF-8 for database mode",
+            )
+        })?;
+        dir.clone_into(&mut config.global.data_dir);
     }
+    Ok(())
 }
 
 fn same_data_dir(

@@ -14,11 +14,11 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::time::Instant;
 
+#[cfg(target_arch = "aarch64")]
+use aya::programs::KProbe;
 use aya::programs::{
     CgroupSock, CgroupSockAddr, FEntry, FExit, SchedClassifier, SkLookup, SockOps,
 };
-#[cfg(target_arch = "aarch64")]
-use aya::programs::KProbe;
 use aya::{EbpfLoader, VerifierLogLevel};
 use aya_obj::generated::{
     BPF_ALU64, BPF_CALL, BPF_EXIT, BPF_F_LOCK, BPF_F_MMAPABLE, BPF_F_NO_PREALLOC, BPF_JMP, BPF_K,
@@ -180,8 +180,10 @@ pub(crate) fn probe_should_use_compat_5x() -> (bool, String) {
 
     let mut missing: Vec<&'static str> = Vec::new();
 
-    // 1. Kernel BTF (/sys/kernel/btf/vmlinux or HONK_VMLINUX_BTF)
-    if btf::load_kernel().is_err() {
+    // 1. Kernel BTF (/sys/kernel/btf/vmlinux or HONK_VMLINUX_BTF). Only
+    // inspect the fixed header here. The full blob is loaded once by
+    // `RealEbpfBackend::load` after object selection.
+    if !btf::kernel_btf_header_is_valid() {
         missing.push("kernel_btf");
     }
 
@@ -210,24 +212,17 @@ pub(crate) fn probe_should_use_compat_5x() -> (bool, String) {
     }
 
     // 4. SO_NETNS_COOKIE (5.14+)
-    let so_netns_cookie_ok = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::DGRAM,
-        None,
-    )
-    .ok()
-    .and_then(|s| honk_xsk::rtnl::netns_cookie(s.as_fd()).ok())
-    .is_some();
+    let so_netns_cookie_ok =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
+            .ok()
+            .and_then(|s| honk_xsk::rtnl::netns_cookie(s.as_fd()).ok())
+            .is_some();
     if !so_netns_cookie_ok {
         missing.push("SO_NETNS_COOKIE");
     }
 
     // 5. SOCK_OPS::bpf_get_netns_cookie (5.15+)
-    if !helper_supported_quiet(
-        bpf_prog_type::BPF_PROG_TYPE_SOCK_OPS,
-        Some(bpf_attach_type::BPF_CGROUP_SOCK_OPS),
-        bpf_func_id::BPF_FUNC_get_netns_cookie,
-    ) {
+    if !sockops_netns_cookie_supported() {
         missing.push("SOCK_OPS:bpf_get_netns_cookie");
     }
 
@@ -243,39 +238,29 @@ pub(crate) fn probe_should_use_compat_5x() -> (bool, String) {
                 .to_string(),
         )
     } else {
-        (true, format!("missing modern capabilities: {}", missing.join(", ")))
+        (
+            true,
+            format!("missing modern capabilities: {}", missing.join(", ")),
+        )
     }
 }
 
-fn helper_supported_quiet(
-    prog_type: bpf_prog_type,
-    expected_attach_type: Option<bpf_attach_type>,
-    helper_id: bpf_func_id,
-) -> bool {
-    let insns = [call_helper(helper_id), exit_insn()];
+fn sockops_netns_cookie_supported() -> bool {
+    // R1 already holds the sock_ops context. Discard the cookie so the
+    // program returns a value allowed by the SOCK_OPS verifier.
+    let insns = [
+        call_helper(bpf_func_id::BPF_FUNC_get_netns_cookie),
+        mov64_imm(0, 1),
+        exit_insn(),
+    ];
     let license = b"GPL\0";
-    let mut log = vec![0u8; 2048];
     let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
-    attr.__bindgen_anon_3.prog_type = prog_type as u32;
-    if let Some(eat) = expected_attach_type {
-        attr.__bindgen_anon_3.expected_attach_type = eat as u32;
-    }
+    attr.__bindgen_anon_3.prog_type = bpf_prog_type::BPF_PROG_TYPE_SOCK_OPS as u32;
+    attr.__bindgen_anon_3.expected_attach_type = bpf_attach_type::BPF_CGROUP_SOCK_OPS as u32;
     attr.__bindgen_anon_3.insn_cnt = insns.len() as u32;
     attr.__bindgen_anon_3.insns = insns.as_ptr() as u64;
     attr.__bindgen_anon_3.license = license.as_ptr() as u64;
-    attr.__bindgen_anon_3.log_level = 1;
-    attr.__bindgen_anon_3.log_size = log.len() as u32;
-    attr.__bindgen_anon_3.log_buf = log.as_mut_ptr() as u64;
-    match raw_bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr) {
-        Ok(_) => true,
-        Err(_) => {
-            let text = cstr_from_buf(&log);
-            !(text.is_empty()
-                || text.contains("invalid func ")
-                || text.contains("unknown func ")
-                || text.contains("program of this type cannot use helper "))
-        }
-    }
+    raw_bpf_fd(bpf_cmd::BPF_PROG_LOAD, &mut attr).is_ok()
 }
 
 fn synthetic_freplace_supported_quiet() -> bool {
@@ -470,7 +455,9 @@ fn section_a_system_and_limits() {
             };
             let rc = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &unlimited) };
             if rc == 0 {
-                info!("[K5X-DIAG] raised RLIMIT_MEMLOCK to RLIM_INFINITY (important for Linux < 5.11)");
+                info!(
+                    "[K5X-DIAG] raised RLIMIT_MEMLOCK to RLIM_INFINITY (important for Linux < 5.11)"
+                );
             } else {
                 warn!(
                     error = %io::Error::last_os_error(),
@@ -553,7 +540,9 @@ fn read_kernel_config_text() -> Option<(String, String)> {
 fn section_b_kernel_config() {
     info!("[K5X-DIAG] --- Section B: Kernel Kconfig (BPF / TC / Netfilter / Cgroup / Tracing) ---");
     let Some((source, text)) = read_kernel_config_text() else {
-        warn!("[K5X-DIAG] kernel config unavailable (/proc/config.gz and /boot/config-* unreadable)");
+        warn!(
+            "[K5X-DIAG] kernel config unavailable (/proc/config.gz and /boot/config-* unreadable)"
+        );
         return;
     };
     const INTERESTING_CONFIGS: &[&str] = &[
@@ -611,7 +600,10 @@ fn section_b_kernel_config() {
     for line in text.lines() {
         let trimmed = line.trim();
         for &key in INTERESTING_CONFIGS {
-            if let Some(val) = trimmed.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')) {
+            if let Some(val) = trimmed
+                .strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
                 found.insert(key, val.to_owned());
             } else if trimmed.starts_with("# ")
                 && trimmed.ends_with(" is not set")
@@ -684,7 +676,11 @@ fn section_c_mounts_btf_and_cgroup(pin_root: &Path) -> Option<(Vec<u8>, aya::Btf
     // Kernel BTF inspection
     for path in ["/sys/kernel/btf/vmlinux", "/usr/lib/debug/boot/vmlinux"] {
         match std::fs::metadata(path) {
-            Ok(meta) => info!(path, size = meta.len(), "[K5X-DIAG] kernel BTF file present"),
+            Ok(meta) => info!(
+                path,
+                size = meta.len(),
+                "[K5X-DIAG] kernel BTF file present"
+            ),
             Err(err) => info!(path, error = %err, "[K5X-DIAG] kernel BTF file absent/unreadable"),
         }
     }
@@ -763,15 +759,33 @@ fn section_c_mounts_btf_and_cgroup(pin_root: &Path) -> Option<(Vec<u8>, aya::Btf
             match std::fs::File::open(&cg_path) {
                 Ok(cg_file) => {
                     let hooks: &[(&str, bpf_attach_type)] = &[
-                        ("CGROUP_INET_SOCK_CREATE", bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE),
+                        (
+                            "CGROUP_INET_SOCK_CREATE",
+                            bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE,
+                        ),
                         ("CGROUP_SOCK_OPS", bpf_attach_type::BPF_CGROUP_SOCK_OPS),
-                        ("CGROUP_INET4_CONNECT", bpf_attach_type::BPF_CGROUP_INET4_CONNECT),
-                        ("CGROUP_INET6_CONNECT", bpf_attach_type::BPF_CGROUP_INET6_CONNECT),
-                        ("CGROUP_UDP4_SENDMSG", bpf_attach_type::BPF_CGROUP_UDP4_SENDMSG),
-                        ("CGROUP_UDP6_SENDMSG", bpf_attach_type::BPF_CGROUP_UDP6_SENDMSG),
+                        (
+                            "CGROUP_INET4_CONNECT",
+                            bpf_attach_type::BPF_CGROUP_INET4_CONNECT,
+                        ),
+                        (
+                            "CGROUP_INET6_CONNECT",
+                            bpf_attach_type::BPF_CGROUP_INET6_CONNECT,
+                        ),
+                        (
+                            "CGROUP_UDP4_SENDMSG",
+                            bpf_attach_type::BPF_CGROUP_UDP4_SENDMSG,
+                        ),
+                        (
+                            "CGROUP_UDP6_SENDMSG",
+                            bpf_attach_type::BPF_CGROUP_UDP6_SENDMSG,
+                        ),
                         ("CGROUP_INET4_BIND", bpf_attach_type::BPF_CGROUP_INET4_BIND),
                         ("CGROUP_INET6_BIND", bpf_attach_type::BPF_CGROUP_INET6_BIND),
-                        ("CGROUP_INET_SOCK_RELEASE", bpf_attach_type::BPF_CGROUP_INET_SOCK_RELEASE),
+                        (
+                            "CGROUP_INET_SOCK_RELEASE",
+                            bpf_attach_type::BPF_CGROUP_INET_SOCK_RELEASE,
+                        ),
                     ];
                     for &(label, atype) in hooks {
                         let mut ids = [0u32; 32];
@@ -782,7 +796,8 @@ fn section_c_mounts_btf_and_cgroup(pin_root: &Path) -> Option<(Vec<u8>, aya::Btf
                         attr.query.prog_ids = ids.as_mut_ptr() as u64;
                         match raw_bpf_unit(bpf_cmd::BPF_PROG_QUERY, &mut attr) {
                             Ok(_) => {
-                                let cnt = (unsafe { attr.query.__bindgen_anon_2.prog_cnt } as usize)
+                                let cnt = (unsafe { attr.query.__bindgen_anon_2.prog_cnt }
+                                    as usize)
                                     .min(ids.len());
                                 let flags = unsafe { attr.query.attach_flags };
                                 let mut details = Vec::with_capacity(cnt);
@@ -917,8 +932,13 @@ fn section_d_network_and_sockets() {
             // SO_MARK
             let mark = honk_outbound::util::bypass_mark();
             match honk_outbound::util::set_mark_verified(&sock, mark) {
-                Ok(()) => info!(mark = format_args!("{mark:#x}"), "[K5X-DIAG] SO_MARK: SUPPORTED"),
-                Err(err) => warn!(mark = format_args!("{mark:#x}"), error = %err, "[K5X-DIAG] SO_MARK: FAILED"),
+                Ok(()) => info!(
+                    mark = format_args!("{mark:#x}"),
+                    "[K5X-DIAG] SO_MARK: SUPPORTED"
+                ),
+                Err(err) => {
+                    warn!(mark = format_args!("{mark:#x}"), error = %err, "[K5X-DIAG] SO_MARK: FAILED")
+                }
             }
             // IP_TRANSPARENT
             match sock.set_ip_transparent_v4(true) {
@@ -949,7 +969,10 @@ fn section_d_network_and_sockets() {
     // Probe network interfaces & default route
     match crate::ebpf::interface::dump_links() {
         Ok(links) => {
-            info!(count = links.len(), "[K5X-DIAG] RTNL link topology snapshot");
+            info!(
+                count = links.len(),
+                "[K5X-DIAG] RTNL link topology snapshot"
+            );
             for link in &links {
                 let framing = crate::ebpf::interface::Framing::of(link.arphrd, link.flags);
                 info!(
@@ -1422,7 +1445,9 @@ fn probe_synthetic_freplace() {
 }
 
 fn section_e_bpf_syscall_matrix() {
-    info!("[K5X-DIAG] --- Section E: Direct SYS_bpf Capability Matrix (Maps, BTF, Progs, Links, Helpers) ---");
+    info!(
+        "[K5X-DIAG] --- Section E: Direct SYS_bpf Capability Matrix (Maps, BTF, Progs, Links, Helpers) ---"
+    );
 
     // 1. Minimal BTF probes
     let spin_btf_fd = match load_raw_btf_logged(&minimal_btf_with_spin_lock()) {
@@ -1450,7 +1475,18 @@ fn section_e_bpf_syscall_matrix() {
     probe_synthetic_freplace();
 
     // 2. Map types & flags
-    let _ = probe_map_create("ARRAY", bpf_map_type::BPF_MAP_TYPE_ARRAY, 4, 8, 1, 0, None, 0, 0, None);
+    let _ = probe_map_create(
+        "ARRAY",
+        bpf_map_type::BPF_MAP_TYPE_ARRAY,
+        4,
+        8,
+        1,
+        0,
+        None,
+        0,
+        0,
+        None,
+    );
     let _ = probe_map_create(
         "ARRAY_MMAPABLE(5.5+)",
         bpf_map_type::BPF_MAP_TYPE_ARRAY,
@@ -1487,7 +1523,18 @@ fn section_e_bpf_syscall_matrix() {
         0,
         None,
     );
-    let _ = probe_map_create("LRU_HASH", bpf_map_type::BPF_MAP_TYPE_LRU_HASH, 4, 8, 16, 0, None, 0, 0, None);
+    let _ = probe_map_create(
+        "LRU_HASH",
+        bpf_map_type::BPF_MAP_TYPE_LRU_HASH,
+        4,
+        8,
+        16,
+        0,
+        None,
+        0,
+        0,
+        None,
+    );
     let _ = probe_map_create(
         "LRU_PERCPU_HASH",
         bpf_map_type::BPF_MAP_TYPE_LRU_PERCPU_HASH,
@@ -1512,7 +1559,18 @@ fn section_e_bpf_syscall_matrix() {
         0,
         None,
     );
-    let _ = probe_map_create("SOCKMAP", bpf_map_type::BPF_MAP_TYPE_SOCKMAP, 4, 4, 4, 0, None, 0, 0, None);
+    let _ = probe_map_create(
+        "SOCKMAP",
+        bpf_map_type::BPF_MAP_TYPE_SOCKMAP,
+        4,
+        4,
+        4,
+        0,
+        None,
+        0,
+        0,
+        None,
+    );
     let _ = probe_map_create(
         "RINGBUF(5.8+)",
         bpf_map_type::BPF_MAP_TYPE_RINGBUF,
@@ -1819,40 +1877,208 @@ fn section_e_bpf_syscall_matrix() {
     .join();
 
     // 6. Critical BPF Helper-per-Program-Type matrix
-    let helper_matrix: &[(&str, bpf_prog_type, Option<bpf_attach_type>, &str, bpf_func_id)] = &[
+    let helper_matrix: &[(
+        &str,
+        bpf_prog_type,
+        Option<bpf_attach_type>,
+        &str,
+        bpf_func_id,
+    )] = &[
         // SCHED_CLS (TC)
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_sk_storage_get(5.11+)", bpf_func_id::BPF_FUNC_sk_storage_get),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_sk_assign(5.6+)", bpf_func_id::BPF_FUNC_sk_assign),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_skc_lookup_tcp(5.2+)", bpf_func_id::BPF_FUNC_skc_lookup_tcp),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_sk_lookup_udp(4.20+)", bpf_func_id::BPF_FUNC_sk_lookup_udp),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_sk_fullsock(5.1+)", bpf_func_id::BPF_FUNC_sk_fullsock),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_redirect_peer(5.10+)", bpf_func_id::BPF_FUNC_redirect_peer),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_redirect_neigh(5.10+)", bpf_func_id::BPF_FUNC_redirect_neigh),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_ringbuf_reserve(5.8+)", bpf_func_id::BPF_FUNC_ringbuf_reserve),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_spin_lock(5.1+)", bpf_func_id::BPF_FUNC_spin_lock),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_fib_lookup(4.18+)", bpf_func_id::BPF_FUNC_fib_lookup),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_skb_change_head", bpf_func_id::BPF_FUNC_skb_change_head),
-        ("SCHED_CLS", bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS, None, "bpf_skb_load_bytes_relative", bpf_func_id::BPF_FUNC_skb_load_bytes_relative),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_sk_storage_get(5.11+)",
+            bpf_func_id::BPF_FUNC_sk_storage_get,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_sk_assign(5.6+)",
+            bpf_func_id::BPF_FUNC_sk_assign,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_skc_lookup_tcp(5.2+)",
+            bpf_func_id::BPF_FUNC_skc_lookup_tcp,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_sk_lookup_udp(4.20+)",
+            bpf_func_id::BPF_FUNC_sk_lookup_udp,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_sk_fullsock(5.1+)",
+            bpf_func_id::BPF_FUNC_sk_fullsock,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_redirect_peer(5.10+)",
+            bpf_func_id::BPF_FUNC_redirect_peer,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_redirect_neigh(5.10+)",
+            bpf_func_id::BPF_FUNC_redirect_neigh,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_ringbuf_reserve(5.8+)",
+            bpf_func_id::BPF_FUNC_ringbuf_reserve,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_spin_lock(5.1+)",
+            bpf_func_id::BPF_FUNC_spin_lock,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_fib_lookup(4.18+)",
+            bpf_func_id::BPF_FUNC_fib_lookup,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_skb_change_head",
+            bpf_func_id::BPF_FUNC_skb_change_head,
+        ),
+        (
+            "SCHED_CLS",
+            bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS,
+            None,
+            "bpf_skb_load_bytes_relative",
+            bpf_func_id::BPF_FUNC_skb_load_bytes_relative,
+        ),
         // CGROUP_SOCK (sock_create)
-        ("CGROUP_SOCK", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK, Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE), "bpf_sk_storage_get(5.2+)", bpf_func_id::BPF_FUNC_sk_storage_get),
-        ("CGROUP_SOCK", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK, Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE), "bpf_get_current_comm", bpf_func_id::BPF_FUNC_get_current_comm),
-        ("CGROUP_SOCK", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK, Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE), "bpf_get_current_task", bpf_func_id::BPF_FUNC_get_current_task),
-        ("CGROUP_SOCK", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK, Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE), "bpf_probe_read_kernel(5.5+)", bpf_func_id::BPF_FUNC_probe_read_kernel),
-        ("CGROUP_SOCK", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK, Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE), "bpf_probe_read_user_str(5.5+)", bpf_func_id::BPF_FUNC_probe_read_user_str),
-        ("CGROUP_SOCK", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK, Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE), "bpf_loop(5.17+)", bpf_func_id::BPF_FUNC_loop),
+        (
+            "CGROUP_SOCK",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK,
+            Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE),
+            "bpf_sk_storage_get(5.2+)",
+            bpf_func_id::BPF_FUNC_sk_storage_get,
+        ),
+        (
+            "CGROUP_SOCK",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK,
+            Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE),
+            "bpf_get_current_comm",
+            bpf_func_id::BPF_FUNC_get_current_comm,
+        ),
+        (
+            "CGROUP_SOCK",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK,
+            Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE),
+            "bpf_get_current_task",
+            bpf_func_id::BPF_FUNC_get_current_task,
+        ),
+        (
+            "CGROUP_SOCK",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK,
+            Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE),
+            "bpf_probe_read_kernel(5.5+)",
+            bpf_func_id::BPF_FUNC_probe_read_kernel,
+        ),
+        (
+            "CGROUP_SOCK",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK,
+            Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE),
+            "bpf_probe_read_user_str(5.5+)",
+            bpf_func_id::BPF_FUNC_probe_read_user_str,
+        ),
+        (
+            "CGROUP_SOCK",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK,
+            Some(bpf_attach_type::BPF_CGROUP_INET_SOCK_CREATE),
+            "bpf_loop(5.17+)",
+            bpf_func_id::BPF_FUNC_loop,
+        ),
         // CGROUP_SOCK_ADDR (connect4)
-        ("CGROUP_SOCK_ADDR", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK_ADDR, Some(bpf_attach_type::BPF_CGROUP_INET4_CONNECT), "bpf_sk_storage_get(5.2+)", bpf_func_id::BPF_FUNC_sk_storage_get),
-        ("CGROUP_SOCK_ADDR", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK_ADDR, Some(bpf_attach_type::BPF_CGROUP_INET4_CONNECT), "bpf_get_current_pid_tgid(5.7+)", bpf_func_id::BPF_FUNC_get_current_pid_tgid),
-        ("CGROUP_SOCK_ADDR", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK_ADDR, Some(bpf_attach_type::BPF_CGROUP_INET4_CONNECT), "bpf_get_current_comm(5.7+)", bpf_func_id::BPF_FUNC_get_current_comm),
-        ("CGROUP_SOCK_ADDR", bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK_ADDR, Some(bpf_attach_type::BPF_CGROUP_INET4_CONNECT), "bpf_loop(5.17+)", bpf_func_id::BPF_FUNC_loop),
+        (
+            "CGROUP_SOCK_ADDR",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
+            Some(bpf_attach_type::BPF_CGROUP_INET4_CONNECT),
+            "bpf_sk_storage_get(5.2+)",
+            bpf_func_id::BPF_FUNC_sk_storage_get,
+        ),
+        (
+            "CGROUP_SOCK_ADDR",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
+            Some(bpf_attach_type::BPF_CGROUP_INET4_CONNECT),
+            "bpf_get_current_pid_tgid(5.7+)",
+            bpf_func_id::BPF_FUNC_get_current_pid_tgid,
+        ),
+        (
+            "CGROUP_SOCK_ADDR",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
+            Some(bpf_attach_type::BPF_CGROUP_INET4_CONNECT),
+            "bpf_get_current_comm(5.7+)",
+            bpf_func_id::BPF_FUNC_get_current_comm,
+        ),
+        (
+            "CGROUP_SOCK_ADDR",
+            bpf_prog_type::BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
+            Some(bpf_attach_type::BPF_CGROUP_INET4_CONNECT),
+            "bpf_loop(5.17+)",
+            bpf_func_id::BPF_FUNC_loop,
+        ),
         // SOCK_OPS
-        ("SOCK_OPS", bpf_prog_type::BPF_PROG_TYPE_SOCK_OPS, Some(bpf_attach_type::BPF_CGROUP_SOCK_OPS), "bpf_get_netns_cookie(5.15+)", bpf_func_id::BPF_FUNC_get_netns_cookie),
-        ("SOCK_OPS", bpf_prog_type::BPF_PROG_TYPE_SOCK_OPS, Some(bpf_attach_type::BPF_CGROUP_SOCK_OPS), "bpf_sk_storage_get(5.2+)", bpf_func_id::BPF_FUNC_sk_storage_get),
-        ("SOCK_OPS", bpf_prog_type::BPF_PROG_TYPE_SOCK_OPS, Some(bpf_attach_type::BPF_CGROUP_SOCK_OPS), "bpf_spin_lock(5.1+)", bpf_func_id::BPF_FUNC_spin_lock),
+        (
+            "SOCK_OPS",
+            bpf_prog_type::BPF_PROG_TYPE_SOCK_OPS,
+            Some(bpf_attach_type::BPF_CGROUP_SOCK_OPS),
+            "bpf_get_netns_cookie(5.15+)",
+            bpf_func_id::BPF_FUNC_get_netns_cookie,
+        ),
+        (
+            "SOCK_OPS",
+            bpf_prog_type::BPF_PROG_TYPE_SOCK_OPS,
+            Some(bpf_attach_type::BPF_CGROUP_SOCK_OPS),
+            "bpf_sk_storage_get(5.2+)",
+            bpf_func_id::BPF_FUNC_sk_storage_get,
+        ),
+        (
+            "SOCK_OPS",
+            bpf_prog_type::BPF_PROG_TYPE_SOCK_OPS,
+            Some(bpf_attach_type::BPF_CGROUP_SOCK_OPS),
+            "bpf_spin_lock(5.1+)",
+            bpf_func_id::BPF_FUNC_spin_lock,
+        ),
         // SK_LOOKUP
-        ("SK_LOOKUP", bpf_prog_type::BPF_PROG_TYPE_SK_LOOKUP, Some(bpf_attach_type::BPF_SK_LOOKUP), "bpf_sk_assign(5.9+)", bpf_func_id::BPF_FUNC_sk_assign),
+        (
+            "SK_LOOKUP",
+            bpf_prog_type::BPF_PROG_TYPE_SK_LOOKUP,
+            Some(bpf_attach_type::BPF_SK_LOOKUP),
+            "bpf_sk_assign(5.9+)",
+            bpf_func_id::BPF_FUNC_sk_assign,
+        ),
         // KPROBE
-        ("KPROBE", bpf_prog_type::BPF_PROG_TYPE_KPROBE, None, "bpf_probe_read_kernel(5.5+)", bpf_func_id::BPF_FUNC_probe_read_kernel),
+        (
+            "KPROBE",
+            bpf_prog_type::BPF_PROG_TYPE_KPROBE,
+            None,
+            "bpf_probe_read_kernel(5.5+)",
+            bpf_func_id::BPF_FUNC_probe_read_kernel,
+        ),
     ];
     for &(prog_label, prog_type, eat, helper_label, helper_id) in helper_matrix {
         probe_helper_for_prog(prog_label, prog_type, eat, helper_label, helper_id);
@@ -1894,15 +2120,17 @@ fn probe_real_freplace_on_classifier(classifier: &SchedClassifier, tc_name: &str
         }
     };
     let Some(btf_id) = info.btf_id() else {
-        warn!(tc_name, "[K5X-DIAG] freplace probe: TC program has no kernel btf_id");
+        warn!(
+            tc_name,
+            "[K5X-DIAG] freplace probe: TC program has no kernel btf_id"
+        );
         return;
     };
     let targets = match routing::prepare_targets(classifier) {
         Ok(t) => {
             info!(
                 tc_name,
-                btf_id,
-                "[K5X-DIAG] freplace probe: routing::prepare_targets() OK"
+                btf_id, "[K5X-DIAG] freplace probe: routing::prepare_targets() OK"
             );
             t
         }
@@ -2106,18 +2334,17 @@ fn diagnose_failed_ebpf_loader(obj: &[u8]) {
 }
 
 fn section_f_honk_ebpf_object_audit(obj: &[u8], kernel_btf: Option<&(Vec<u8>, aya::Btf)>) {
-    info!("[K5X-DIAG] --- Section F: Embedded honk-ebpf Full Object, Map & Per-Program Verifier Audit ---");
+    info!(
+        "[K5X-DIAG] --- Section F: Embedded honk-ebpf Full Object, Map & Per-Program Verifier Audit ---"
+    );
 
     // 1. Parse ELF inventory
     match aya_obj::Object::parse(obj) {
         Ok(parsed) => {
-            let btf_info = parsed
-                .btf
-                .as_ref()
-                .map(|b| {
-                    let bytes = b.to_bytes();
-                    (bytes.len(), btf_kind_histogram(&bytes))
-                });
+            let btf_info = parsed.btf.as_ref().map(|b| {
+                let bytes = b.to_bytes();
+                (bytes.len(), btf_kind_histogram(&bytes))
+            });
             let prog_names: Vec<&str> = parsed.programs.keys().map(String::as_str).collect();
             let map_names: Vec<String> = parsed
                 .maps
@@ -2218,23 +2445,34 @@ fn section_f_honk_ebpf_object_audit(obj: &[u8], kernel_btf: Option<&(Vec<u8>, ay
         .ok()
         .flatten()
         .is_some();
-    info!(is_compat, "[K5X-DIAG] Section F per-program verifier audit starting");
+    info!(
+        is_compat,
+        "[K5X-DIAG] Section F per-program verifier audit starting"
+    );
     let mut freplace_tested = false;
 
     // 3a. CgroupSock programs
     let cg_sock_names: &[&str] = if is_compat {
         &["tproxy_wan_cg_sock_create_comm"]
     } else {
-        &["tproxy_wan_cg_sock_create", "tproxy_wan_cg_sock_create_comm"]
+        &[
+            "tproxy_wan_cg_sock_create",
+            "tproxy_wan_cg_sock_create_comm",
+        ]
     };
     for name in cg_sock_names {
         let t0 = Instant::now();
-        match bpf.program_mut(name).map(TryInto::<&mut CgroupSock>::try_into) {
+        match bpf
+            .program_mut(name)
+            .map(TryInto::<&mut CgroupSock>::try_into)
+        {
             Some(Ok(p)) => match p.load() {
                 Ok(()) => log_loaded_prog_ok("CGROUP_SOCK", name, p.info().ok(), t0),
                 Err(err) => log_loaded_prog_err("CGROUP_SOCK", name, &err, t0),
             },
-            other => warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type"),
+            other => {
+                warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type")
+            }
         }
     }
 
@@ -2268,7 +2506,9 @@ fn section_f_honk_ebpf_object_audit(obj: &[u8], kernel_btf: Option<&(Vec<u8>, ay
                 Ok(()) => log_loaded_prog_ok("CGROUP_SOCK_ADDR", name, p.info().ok(), t0),
                 Err(err) => log_loaded_prog_err("CGROUP_SOCK_ADDR", name, &err, t0),
             },
-            other => warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type"),
+            other => {
+                warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type")
+            }
         }
     }
 
@@ -2281,7 +2521,9 @@ fn section_f_honk_ebpf_object_audit(obj: &[u8], kernel_btf: Option<&(Vec<u8>, ay
                 Ok(()) => log_loaded_prog_ok("SOCK_OPS", name, p.info().ok(), t0),
                 Err(err) => log_loaded_prog_err("SOCK_OPS", name, &err, t0),
             },
-            other => warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type"),
+            other => {
+                warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type")
+            }
         }
     }
 
@@ -2289,12 +2531,17 @@ fn section_f_honk_ebpf_object_audit(obj: &[u8], kernel_btf: Option<&(Vec<u8>, ay
     if !is_compat {
         let name = "tproxy_sk_lookup";
         let t0 = Instant::now();
-        match bpf.program_mut(name).map(TryInto::<&mut SkLookup>::try_into) {
+        match bpf
+            .program_mut(name)
+            .map(TryInto::<&mut SkLookup>::try_into)
+        {
             Some(Ok(p)) => match p.load() {
                 Ok(()) => log_loaded_prog_ok("SK_LOOKUP", name, p.info().ok(), t0),
                 Err(err) => log_loaded_prog_err("SK_LOOKUP", name, &err, t0),
             },
-            other => warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type"),
+            other => {
+                warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type")
+            }
         }
     }
 
@@ -2326,7 +2573,9 @@ fn section_f_honk_ebpf_object_audit(obj: &[u8], kernel_btf: Option<&(Vec<u8>, ay
                 }
                 Err(err) => log_loaded_prog_err("SCHED_CLS", name, &err, t0),
             },
-            other => warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type"),
+            other => {
+                warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong type")
+            }
         }
     }
 
@@ -2342,7 +2591,9 @@ fn section_f_honk_ebpf_object_audit(obj: &[u8], kernel_btf: Option<&(Vec<u8>, ay
                     Ok(()) => log_loaded_prog_ok("SCHED_CLS_COMPAT_STAGE", name, p.info().ok(), t0),
                     Err(err) => log_loaded_prog_err("SCHED_CLS_COMPAT_STAGE", name, &err, t0),
                 },
-                other => warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong compat stage"),
+                other => {
+                    warn!(name, result = ?other.map(|r| r.is_ok()), "[K5X-DIAG] missing/wrong compat stage")
+                }
             }
         }
         probe_compat_socket_identity_tgid_update(&bpf);
@@ -2465,10 +2716,7 @@ fn probe_compat_socket_identity_tgid_update(bpf: &aya::Ebpf) {
     }
 }
 
-fn probe_compat_tailcall_routing_jit(
-    bpf: &aya::Ebpf,
-    offsets: super::layout::CompatPacketOffsets,
-) {
+fn probe_compat_tailcall_routing_jit(bpf: &aya::Ebpf, offsets: super::layout::CompatPacketOffsets) {
     let Some(pkt_map) = bpf.map("PKT_SCRATCH_KEY") else {
         warn!("[K5X-DIAG] compat-5x JIT probe: PKT_SCRATCH_KEY missing");
         return;
@@ -2616,7 +2864,10 @@ mod tests {
     fn minimal_btf_builders_parse_cleanly() {
         let spin = minimal_btf_with_spin_lock();
         let parsed = btf::Btf::parse(&spin).expect("spin_lock BTF must parse");
-        assert_eq!(parsed.sized_member_offset("bpf_spin_lock", "val", 4), Some(0));
+        assert_eq!(
+            parsed.sized_member_offset("bpf_spin_lock", "val", 4),
+            Some(0)
+        );
         assert_eq!(parsed.sized_member_offset("locked_val", "data", 4), Some(4));
 
         let desc = minimal_btf_with_u32_and_struct();

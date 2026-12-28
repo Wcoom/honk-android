@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::ffi::c_long;
 use std::io;
-use std::mem::size_of;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 
@@ -20,11 +19,11 @@ use anyhow::Context as _;
 use aya::Ebpf;
 use aya::programs::{ProgramError, SchedClassifier};
 use aya_obj::generated::{
-    BPF_F_AFTER, BPF_F_REPLACE, bpf_attach_type, bpf_attr, bpf_cmd, bpf_link_info, bpf_prog_info,
+    BPF_F_AFTER, BPF_F_REPLACE, bpf_attach_type, bpf_attr, bpf_cmd, bpf_prog_info,
 };
 
 use super::routing::Target;
-use crate::ebpf::common::syscall::bpf_syscall;
+use crate::ebpf::common::syscall::{bpf_syscall, raw_link_info};
 use crate::ebpf::interface::{
     ApplyReport, Binding, BindingCommit, BindingHandle, BindingSnapshot, Direction, InterfacePlan,
     NetlinkTcGuard, TcProgram, Topology,
@@ -47,11 +46,6 @@ pub struct PreparedTcProgram {
 }
 
 impl PreparedTcProgram {
-    #[allow(dead_code)]
-    pub(super) fn load(bpf: &mut Ebpf, program: TcProgram) -> anyhow::Result<Self> {
-        Self::load_with_mode(bpf, program, false)
-    }
-
     pub(super) fn load_with_mode(
         bpf: &mut Ebpf,
         program: TcProgram,
@@ -64,14 +58,16 @@ impl PreparedTcProgram {
                 .program(program.name())
                 .expect("loaded TC program")
                 .try_into()?;
-            Some(super::routing::prepare_targets(classifier).map_err(|error| {
-                tracing::error!(
-                    program = program.name(),
-                    error = %format_args!("{error:#}"),
-                    "[K5X-DIAG] prepare_targets failed for TC program"
-                );
-                error
-            })?)
+            Some(
+                super::routing::prepare_targets(classifier).map_err(|error| {
+                    tracing::error!(
+                        program = program.name(),
+                        error = %format_args!("{error:#}"),
+                        "prepare_targets failed for TC program"
+                    );
+                    error
+                })?,
+            )
         } else {
             None
         };
@@ -80,7 +76,7 @@ impl PreparedTcProgram {
             routes = program.routes(),
             compat_5x,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "[K5X-DIAG] PreparedTcProgram::load succeeded"
+            "PreparedTcProgram::load succeeded"
         );
         Ok(Self {
             program,
@@ -97,13 +93,6 @@ pub(crate) struct InterfaceBindings {
 }
 
 impl InterfaceBindings {
-    /// Load `programs` and keep a dup of each program FD, so `apply` itself
-    /// never runs the verifier. A variant needed later is added by [`Self::add`].
-    #[allow(dead_code)]
-    pub(super) fn preload(bpf: &mut Ebpf, programs: &[TcProgram]) -> anyhow::Result<Self> {
-        Self::preload_with_mode(bpf, programs, false)
-    }
-
     pub(super) fn preload_with_mode(
         bpf: &mut Ebpf,
         programs: &[TcProgram],
@@ -333,7 +322,7 @@ pub(crate) fn apply(
                                 ifindex = binding.ifindex.get(),
                                 direction = ?binding.direction,
                                 link_id,
-                                "[K5X-DIAG] newly attached TC binding failed post-attach confirm (topology_changed or missing on chain)"
+                                "newly attached TC binding failed post-attach confirm (topology_changed or missing on chain)"
                             );
                             report.topology_changed = true;
                         }
@@ -345,7 +334,7 @@ pub(crate) fn apply(
                                 direction = ?binding.direction,
                                 link_id,
                                 error = %format_args!("{error:#}"),
-                                "[K5X-DIAG] newly attached TC binding confirm error"
+                                "newly attached TC binding confirm error"
                             );
                             report.failed.push((binding, error));
                         }
@@ -411,18 +400,18 @@ pub(super) fn load(bpf: &mut Ebpf, program: TcProgram) -> anyhow::Result<OwnedFd
                 xlated_bytes = info.as_ref().map(|i| i.size_translated()),
                 jited_bytes = info.as_ref().map(|i| i.size_jitted()),
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "[K5X-DIAG] loaded TC SchedClassifier program"
+                "loaded TC SchedClassifier program"
             );
         }
         Err(ProgramError::AlreadyLoaded) => {
-            tracing::debug!(program = name, "[K5X-DIAG] TC program already loaded");
+            tracing::debug!(program = name, "TC program already loaded");
         }
         Err(error) => {
             tracing::error!(
                 program = name,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 error = %error,
-                "[K5X-DIAG] failed to load TC SchedClassifier program"
+                "failed to load TC SchedClassifier program"
             );
             if let ProgramError::LoadError {
                 io_error,
@@ -433,7 +422,7 @@ pub(super) fn load(bpf: &mut Ebpf, program: TcProgram) -> anyhow::Result<OwnedFd
                     program = name,
                     raw_os_error = ?io_error.raw_os_error(),
                     io_error = %io_error,
-                    "[K5X-DIAG] TC LoadError syscall detail"
+                    "TC LoadError syscall detail"
                 );
                 super::kernel_diag::log_verifier_chunks("TC-LOAD", name, &verifier_log.to_string());
             }
@@ -537,7 +526,7 @@ fn create(
                 direction = ?binding.direction,
                 link_id = info.id,
                 prog_id = info.program_id,
-                "[K5X-DIAG] attached TC program via TCX link"
+                "attached TC program via TCX link"
             );
             Ok((info.id, BindingHandle::Tcx(fd)))
         }
@@ -549,7 +538,7 @@ fn create(
                 direction = ?binding.direction,
                 raw_os_error = ?err.raw_os_error(),
                 error = %err,
-                "[K5X-DIAG] TCX unsupported; falling back to Netlink clsact BPF filter"
+                "TCX unsupported; falling back to Netlink clsact BPF filter"
             );
             let prog_id = prog_id_from_fd(program.as_raw_fd()).unwrap_or(0);
             let mut nl = crate::netlink::NlSock::new().context("open netlink for clsact attach")?;
@@ -582,7 +571,7 @@ fn create(
                 handle = format_args!("{handle:#x}"),
                 link_id,
                 prog_id,
-                "[K5X-DIAG] attached TC program via Netlink clsact cls_bpf"
+                "attached TC program via Netlink clsact cls_bpf"
             );
             let guard = std::sync::Arc::new(NetlinkTcGuard {
                 ifindex: binding.ifindex.get(),
@@ -601,7 +590,7 @@ fn create(
                 direction = ?binding.direction,
                 raw_os_error = ?err.raw_os_error(),
                 error = %err,
-                "[K5X-DIAG] TCX link_create failed with unexpected error"
+                "TCX link_create failed with unexpected error"
             );
             Err(anyhow::Error::new(err).context(format!(
                 "attach {} to {} (ifindex {}, {:?})",
@@ -626,8 +615,8 @@ fn update(
         .get(&to.key())
         .ok_or_else(|| anyhow::anyhow!("owned link is missing from the snapshot"))?;
     match link {
-        BindingHandle::Tcx(fd) => {
-            link_update(fd.as_raw_fd(), new.as_raw_fd(), old.as_raw_fd()).with_context(|| {
+        BindingHandle::Tcx(fd) => link_update(fd.as_raw_fd(), new.as_raw_fd(), old.as_raw_fd())
+            .with_context(|| {
                 format!(
                     "replace {} with {} on {} (ifindex {}, {:?})",
                     from.name(),
@@ -636,11 +625,11 @@ fn update(
                     to.ifindex,
                     to.direction
                 )
-            })
-        }
+            }),
         BindingHandle::Netlink(guard) => {
             let new_prog_id = prog_id_from_fd(new.as_raw_fd()).unwrap_or(0);
-            let mut nl = crate::netlink::NlSock::new().context("open netlink for clsact replace")?;
+            let mut nl =
+                crate::netlink::NlSock::new().context("open netlink for clsact replace")?;
             nl.tc_attach_bpf(
                 guard.ifindex,
                 guard.direction == Direction::Egress,
@@ -672,12 +661,13 @@ fn update(
 fn chain_has(binding: &Binding, link_id: u32, handle: &BindingHandle) -> anyhow::Result<bool> {
     match handle {
         BindingHandle::Tcx(_) => {
-            let chain = query_chain(binding.ifindex.get(), binding.direction).with_context(|| {
-                format!(
-                    "verify {} (ifindex {}, {:?}): query TCX chain",
-                    binding.interface, binding.ifindex, binding.direction
-                )
-            })?;
+            let chain =
+                query_chain(binding.ifindex.get(), binding.direction).with_context(|| {
+                    format!(
+                        "verify {} (ifindex {}, {:?}): query TCX chain",
+                        binding.interface, binding.ifindex, binding.direction
+                    )
+                })?;
             Ok(chain.contains_link(link_id))
         }
         BindingHandle::Netlink(guard) => {
@@ -779,12 +769,7 @@ fn link_update(link: RawFd, new: RawFd, old: RawFd) -> io::Result<()> {
 }
 
 pub(super) fn link_info(link: RawFd) -> io::Result<LinkInfo> {
-    let mut info: bpf_link_info = unsafe { core::mem::zeroed() };
-    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
-    attr.info.bpf_fd = link as u32;
-    attr.info.info_len = size_of::<bpf_link_info>() as u32;
-    attr.info.info = (&mut info as *mut bpf_link_info) as u64;
-    unsafe { bpf_syscall(bpf_cmd::BPF_OBJ_GET_INFO_BY_FD as c_long, &mut attr) }.map_err(errno)?;
+    let info = raw_link_info(link)?;
     let tcx = unsafe { info.__bindgen_anon_1.tcx };
     Ok(LinkInfo {
         id: info.id,

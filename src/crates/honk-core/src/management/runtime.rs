@@ -6,7 +6,8 @@ use std::sync::atomic::Ordering;
 
 impl Degradations {
     pub(crate) fn snapshot(&self) -> Vec<Degradation> {
-        self.entries.lock().iter().flatten().cloned().collect()
+        let entries = self.entries.lock().clone();
+        entries.into_iter().flatten().collect()
     }
 
     /// Runs `notify` after every change; it must not call back into the registry.

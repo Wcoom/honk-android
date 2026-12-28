@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use thiserror::Error;
 
-use super::query::{IngressProfile, QueryContext, TxId, parse_name_into};
+use super::query::{IngressProfile, QueryContext, parse_name_into};
 
 pub mod presentation;
 
@@ -36,7 +36,7 @@ pub(super) fn checked_response_rcode(
     let mut invalid = false;
     visit_message(request, wire, |record| {
         let fields = record.fields;
-        if read_u16(wire, fields) != Ok(41) {
+        if wire[fields..fields + 2] != 41u16.to_be_bytes() {
             return;
         }
         if !record.is_opt || seen_opt {
@@ -147,48 +147,37 @@ impl ResponseTemplate {
         if caller.canonical_wire() != self.request_identity.as_ref() {
             return Err(ResponseError::RequestIdentityMismatch);
         }
-        match caller.ingress() {
-            IngressProfile::Udp { advertised_size } => {
-                self.render_udp(caller.txid(), usize::from(advertised_size))
-            }
-            IngressProfile::Tcp | IngressProfile::Api | IngressProfile::Internal => {
-                let mut response = self.wire.to_vec();
-                set_txid(&mut response, caller.txid())?;
-                Ok(response)
-            }
-        }
+        let mut response = if let IngressProfile::Udp { advertised_size } = caller.ingress()
+            && self.wire.len() > usize::from(advertised_size)
+        {
+            self.render_truncated(usize::from(advertised_size))?
+        } else {
+            self.wire.to_vec()
+        };
+        response[..2].copy_from_slice(&caller.txid().get().to_be_bytes());
+        Ok(response)
     }
 
-    fn render_udp(&self, txid: TxId, limit: usize) -> Result<Vec<u8>, ResponseError> {
-        if self.wire.len() <= limit {
-            let mut response = self.wire.to_vec();
-            set_txid(&mut response, txid)?;
-            return Ok(response);
-        }
-        let prefix = self
-            .wire
-            .get(..self.question_end)
-            .ok_or(ResponseError::MalformedRecord)?;
+    fn render_truncated(&self, limit: usize) -> Result<Vec<u8>, ResponseError> {
+        // The template owns the immutable wire whose offsets were validated at construction.
+        let prefix = &self.wire[..self.question_end];
         if prefix.len() > limit {
             return Err(ResponseError::IncompatibleProfile);
         }
         let opt = self.records.iter().find(|r| r.is_opt);
         let opt_len = opt.map_or(0, |r| 1 + (r.wire.end - r.fields));
-        let mut reserved = opt.filter(|_| prefix.len().saturating_add(opt_len) <= limit);
+        let mut reserved = opt.filter(|_| prefix.len() + opt_len <= limit);
         let mut response = Vec::with_capacity(limit);
         response.extend_from_slice(prefix);
         let mut counts = [0u16; 3];
         for record in &self.records {
-            let record_wire = self
-                .wire
-                .get(record.wire.clone())
-                .ok_or(ResponseError::MalformedRecord)?;
+            let record_wire = &self.wire[record.wire.clone()];
             let available = if reserved.is_some() && !record.is_opt {
                 limit - opt_len
             } else {
                 limit
             };
-            if response.len().saturating_add(record_wire.len()) > available {
+            if response.len() + record_wire.len() > available {
                 break;
             }
             response.extend_from_slice(record_wire);
@@ -200,20 +189,18 @@ impl ResponseTemplate {
                 Section::Authority => 1,
                 Section::Additional => 2,
             };
-            counts[index] = counts[index].saturating_add(1);
+            counts[index] += 1;
         }
         if let Some(opt) = reserved {
             // A compressed root may point into the omitted suffix. Emit its literal root at the tail.
             response.push(0);
             response.extend_from_slice(&self.wire[opt.fields..opt.wire.end]);
-            counts[2] = counts[2].saturating_add(1);
+            counts[2] += 1;
         }
-        set_txid(&mut response, txid)?;
-        let flags = read_u16(&response, 2)? | TC;
-        write_u16(&mut response, 2, flags)?;
-        write_u16(&mut response, 6, counts[0])?;
-        write_u16(&mut response, 8, counts[1])?;
-        write_u16(&mut response, 10, counts[2])?;
+        response[2] |= TC.to_be_bytes()[0];
+        for (field, count) in response[6..HEADER_LEN].chunks_exact_mut(2).zip(counts) {
+            field.copy_from_slice(&count.to_be_bytes());
+        }
         Ok(response)
     }
 }
@@ -256,11 +243,14 @@ fn visit_message(
         return Err(ResponseError::IncompatibleProfile);
     }
     let qdcount = read_u16(response, 4)?;
-    if request.is_some_and(|request| usize::from(qdcount) != request.questions().len()) {
+    let mut expected = request.map(QueryContext::questions);
+    if expected
+        .as_ref()
+        .is_some_and(|questions| usize::from(qdcount) != questions.len())
+    {
         return Err(ResponseError::QuestionMismatch);
     }
     let mut cursor = HEADER_LEN;
-    let mut expected = request.map(QueryContext::questions);
     for _ in 0..qdcount {
         let mut name = [0; 255];
         let (length, name_end) = parse_name_into(response, cursor, &mut name)
@@ -316,23 +306,11 @@ fn record_layout(response: &[u8], start: usize) -> Result<(usize, usize, bool), 
     Ok((end, name_end, name[..length] == [0]))
 }
 
-fn set_txid(response: &mut [u8], txid: TxId) -> Result<(), ResponseError> {
-    write_u16(response, 0, txid.get())
-}
-
 fn read_u16(response: &[u8], offset: usize) -> Result<u16, ResponseError> {
     let bytes = response
         .get(offset..offset + 2)
         .ok_or(ResponseError::MalformedRecord)?;
     Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-}
-
-fn write_u16(response: &mut [u8], offset: usize, value: u16) -> Result<(), ResponseError> {
-    response
-        .get_mut(offset..offset + 2)
-        .ok_or(ResponseError::MalformedRecord)?
-        .copy_from_slice(&value.to_be_bytes());
-    Ok(())
 }
 
 pub fn dns_error_flags(query: &[u8], rcode: u8) -> u16 {
@@ -372,9 +350,14 @@ pub fn make_address_response(
     addresses: &[IpAddr],
     ttl: u32,
 ) -> Vec<u8> {
-    let (mut response, name_pointer) =
-        response_prefix(raw_query, query, 0, addresses.len().saturating_mul(28));
     let qtype = query.qtype().map(|value| value.get()).unwrap_or_default();
+    let record_len = match qtype {
+        1 => 16,
+        28 => 28,
+        _ => 0,
+    };
+    let capacity = addresses.len().min(usize::from(u16::MAX)) * record_len;
+    let (mut response, name_pointer) = response_prefix(raw_query, query, 0, capacity);
     let mut answer_count = 0u16;
     for address in addresses {
         if answer_count == u16::MAX {

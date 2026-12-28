@@ -47,7 +47,7 @@ async fn sample_loop(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
                     idle_streak = idle_streak.saturating_add(1);
                 }
                 let step = if !cfg!(test) && idle_streak >= 5 { 5 } else { 1 };
-                next_tick = tokio::time::Instant::from_std(now) + Duration::from_secs(step);
+                next_tick = tokio::time::Instant::now() + Duration::from_secs(step);
                 reconcile_kernel_trace(&state, &mut trace_failing).await;
                 if let Some(usage) = &state.usage
                     && let Err(error) = usage.sample(totals, state.stats.connection_totals(), chrono::Utc::now().timestamp(), now).await
@@ -155,9 +155,9 @@ impl NativeServer {
     }
 
     pub async fn shutdown(self) {
-        let _ = self.stop.send(true);
-        if self.supervisor.await.is_err() {
-            tracing::error!(message = "native HTTP supervisor failed");
+        self.stop.send_replace(true);
+        if let Err(error) = self.supervisor.await {
+            tracing::error!(%error, "native HTTP supervisor failed");
         }
     }
 }
@@ -370,12 +370,15 @@ where
         .max_buf_size(32768);
     let connection = builder.serve_connection(TokioIo::new(io), service);
     tokio::pin!(connection);
-    tokio::select! {
-        result = &mut connection => { let _ = result; }
+    let result = tokio::select! {
+        result = &mut connection => result,
         _ = stop.changed() => {
             connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            connection.await
         }
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, "native HTTP connection ended with an error");
     }
 }
 
@@ -475,26 +478,26 @@ async fn supervise(
         auth.close();
     }
     observation.exit_ip.shutdown().await;
-    let _ = probes_stop.send(true);
-    if probes_running {
-        let _ = probes.await;
+    probes_stop.send_replace(true);
+    if probes_running && let Err(error) = probes.await {
+        tracing::error!(%error, "native probe supervisor failed during shutdown");
     }
     observation.settings.shutdown(&observation);
     observation.logs.shutdown();
     observation.events.shutdown();
-    let _ = sampler_stop.send(true);
-    if sampler_running {
-        let _ = sampler.await;
+    sampler_stop.send_replace(true);
+    if sampler_running && let Err(error) = sampler.await {
+        tracing::error!(%error, "native HTTP sampler failed during shutdown");
     }
     if let Err(error) = state.flush_usage().await {
         tracing::warn!(%error, "final traffic usage flush failed");
     }
     reconcile_kernel_trace(&state, &mut false).await;
-    let _ = schedule_stop.send(true);
-    if schedule_running {
-        let _ = schedule.await;
+    schedule_stop.send_replace(true);
+    if schedule_running && let Err(error) = schedule.await {
+        tracing::error!(%error, "native geodata schedule failed during shutdown");
     }
-    let _ = connections_stop.send(true);
+    connections_stop.send_replace(true);
     if tokio::time::timeout(Duration::from_secs(5), async {
         while children.join_next().await.is_some() {}
     })
