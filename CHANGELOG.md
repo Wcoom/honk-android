@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (2026-12-29)
+## v1.0.22 (2026-12-29)
 
 ### 上游同步、Android 动态链接与多核调度
 
@@ -10,7 +10,7 @@
 
 ### 构建与验证
 
-- **Android 产物** `src/target/aarch64-linux-android/release/honk-core`，49,959,480 B（约 48 MiB），SHA-256 为 `6fe50330bf33acbb2ee2234a21b269726f44af3bee94c2f6b56150d008014a5e`。
+- **Android 产物** `honk-android-arm64`（约 48 MiB，具体字节数与 SHA-256 见 Release `SHA256SUMS.txt`）。
   - `ELF 64-bit LSB pie executable, ARM aarch64, dynamically linked, interpreter /system/bin/linker64, for Android 30, built by NDK r29`。所有 `LOAD` 段均按 16 KB（`0x4000`）对齐，`DT_NEEDED` 仅含 `libdl.so`、`libm.so`、`libc.so`。API 30 强符号缺失 0，宿主机路径泄漏 0。
 - **eBPF** `ci/ebpf-objects.sh verify legacy-tc` 通过。`stackmap.py` 估算现代与 `compat-5x` 两套 TC 入口的调用链最大栈深为 416 B，低于 512 B 上限。
 - **非沙箱宿主机单测** 以下各组均为 0 失败。

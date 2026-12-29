@@ -159,7 +159,7 @@
   - `skill/honk-android/scripts/deploy_honk_android.sh` 移除对已有 `honk/` 目录树的 `chown -R`，仅初始化缺失目录并设置本次推送文件的属主，保留已有状态库与地理数据目录权限。
 - **补丁验证** `patches/honk-android.patch` 基于 `3c38c326`，涉及 148 个文件，共 35,878 行。双向 `git apply --check` 与 CI 反向校验通过。构建与实机结果见 [v1.0.21 发布记录](./CHANGELOG.md#v1021-2026-12-28)。
 
-## 13. 上游同步、Google Bionic 动态链接与 Tokio 多核调度
+## 13. v1.0.22 上游同步、Google Bionic 动态链接与 Tokio 多核调度
 
 ### 上游同步
 
@@ -187,4 +187,4 @@
 ### 验证结果
 
 - **补丁** `patches/honk-android.patch` 基于 `69b7d088`，涉及 **273 个文件，共 43,849 行**。干净上游目录的正向 `git apply --check` 和仓库根目录的 `git apply --directory=src -R --check patches/honk-android.patch` 均通过。
-- **构建与真机** eBPF 对象校验通过，TC 调用链最大栈深估算为 416 B（上限 512 B）。非沙箱宿主机单测零失败。OnePlus 13（Android 17，API 37）上观测到 8 个 `tokio-rt-worker` 跨 CPU 0–7 运行，切网后自动重挂。国内直连和海外代理两组并发 HTTPS 请求均为 16/16 成功。完整数据见 [2026-12-29 未发布记录](./CHANGELOG.md#unreleased-2026-12-29)。
+- **构建与真机** eBPF 对象校验通过，TC 调用链最大栈深估算为 416 B（上限 512 B）。非沙箱宿主机单测零失败。OnePlus 13（Android 17，API 37）上观测到 8 个 `tokio-rt-worker` 跨 CPU 0–7 运行，切网后自动重挂。国内直连和海外代理两组并发 HTTPS 请求均为 16/16 成功。完整数据见 [v1.0.22 发布记录](./CHANGELOG.md#v1022-2026-12-29)。

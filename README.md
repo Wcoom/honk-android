@@ -17,7 +17,7 @@
 | **官方原版 BoxProxy 原生支持** | 已正式**取消自维护的 Rust 重构版 BoxProxy / `boxctl`（同步解决 `#6`、`#7`）**，全面回归官方原版 **BoxProxy（`com.boxproxy.box`，`>= 26.12.14.dfd5404` / `v386`，官方链接：<https://t.me/zero_o0/341>）**；官方客户端内置的 `boxctl` 与核心更新器已原生支持 `honk` 核心、`ebpf` 模式、Doona 面板及 `Wcoom/honk-android` 在线更新 |
 | **双面板无缝协同** | BoxProxy 原生「面板」使用本机 Clash API（`127.0.0.1:9090`），首页「WebUI」打开内嵌 Doona（`http://127.0.0.1:9527/ui/`）。Doona 基于 `Zakkaus/doona` 的 `a421682f`（`0.1.0-rc.10`），标准版与 Lite 版均保留 Android 核心在线更新入口。 |
 | **双端核心在线更新** | 内核 Native API `/api/v1/x-honk/core/update`（Doona **设置 → 核心更新**）与官方 BoxProxy **工具 → 更新核心** 均原生对接 `Wcoom/honk-android` GitHub Releases，支持 SHA-256 与 ELF64 校验后原子替换并分离自重启 |
-| **上游核心同步** | `daeuniverse/honk` 主线同步至 `69b7d088`，修复热重载后探活结果停止更新、跨订阅重复节点导致地理数据更新失败等问题，优化 UDP 批量接收、WireGuard 和 TUN 多流下载。详见 [未发布记录](./CHANGELOG.md#unreleased-2026-12-29)。 |
+| **上游核心同步** | `daeuniverse/honk` 主线同步至 `69b7d088`，修复热重载后探活结果停止更新、跨订阅重复节点导致地理数据更新失败等问题，优化 UDP 批量接收、WireGuard 和 TUN 多流下载。详见 [v1.0.22 发布记录](./CHANGELOG.md#v1022-2026-12-29)。 |
 | **USB 共享网络免劫持** | 内核 `wan_egress_l3` 自动放行 `rndis0`/`ncm0`/`usb0` 转发包，默认配置放行 `dnsmasq`，开启 USB 热点不劫持宿主电脑流量 |
 
 ---
@@ -32,8 +32,6 @@
 - **AI 助手全自动部署 Skill**：请将 **[`skill/honk-android/SKILL.md`](./skill/honk-android/SKILL.md)** 提供给 Antigravity / Claude Code / Cursor / Codex / Gemini CLI，即可自动完成环境体检、配置迁移、推送安装与全链路验证。
 
 ### Release 资产说明
-
-下表对应当前主线的构建配置。已发布版本的构建信息见[更新日志](./CHANGELOG.md)。
 
 | 文件 | 说明 |
 | --- | --- |
