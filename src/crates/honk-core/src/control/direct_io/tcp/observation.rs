@@ -305,7 +305,7 @@ mod tests {
     use honk_netstack::MemoryBudget;
     use std::task::{Wake, Waker};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     impl DirectObserver {
         pub(in crate::control) fn register_reader(&self, waker: &Waker) {
             self.shared.reader.as_ref().unwrap().register(waker);

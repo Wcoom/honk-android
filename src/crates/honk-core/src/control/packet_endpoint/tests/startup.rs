@@ -86,7 +86,7 @@ async fn join_packet(
     result.unwrap();
 }
 
-#[cfg(all(feature = "clash-api", target_os = "linux"))]
+#[cfg(all(feature = "clash-api", any(target_os = "linux", target_os = "android")))]
 pub(in crate::control) mod fatal;
 
 async fn xdp_plane(mode: &str, selection: &str) -> (ControlPlane, tokio::net::TcpListener) {
@@ -568,7 +568,7 @@ async fn xdp_reload_drains_queued_initializers_across_its_epoch_without_losing_o
                         routing: None,
                         bytes: FundedDatagram::copy_from(payload, &budget).unwrap(),
                         source_work: scope.hold_udp_source(staged_source).unwrap(),
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         query: scope.hold_gateway_dns(staged_source, destination).unwrap(),
                         auxiliary: None,
                     }))
@@ -829,7 +829,7 @@ async fn driven_task_admission_failure_keeps_unspawned_owner_until_output_return
     .expect("unfunded scope startup must keep and finish real ownership");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn unadmitted_owner_panics_are_retained_past_the_realm_limit() {
     use std::task::{Context, Wake, Waker};
@@ -1087,7 +1087,7 @@ async fn configured_packet_reload_authorizes_subscription_workers() {
     .expect("configured packet commands must retain subscription authorization");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_dual_capture_cold_start_fits_with_retained_producer_charge() {
     use crate::control::netstack::{CAPTURE_MEMORY, capture_scope_with_output};
@@ -1165,7 +1165,7 @@ async fn tun_dual_capture_cold_start_fits_with_retained_producer_charge() {
     .expect("real dual capture scopes and the shared supervisor must fit and join");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
     use crate::control::netstack::{CAPTURE_MEMORY, DirectRelayFence, capture_realm};
@@ -1234,7 +1234,7 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
     .expect("two original scope owners and their funded supervisor must join");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_driven_startup_enforces_configured_multiqueue_plain_realm() {
     use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
@@ -1430,7 +1430,10 @@ async fn tun_dns_bind_requires_preparation_before_startup() {
     );
 }
 
-#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "packet-ebpf"
+))]
 async fn configured_dns_startup(tun: bool) {
     let reservation = super::super::super::dns_listener::BoundDnsListener::bind(
         &honk_config::dns::DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap(),
@@ -1491,7 +1494,10 @@ async fn configured_dns_startup(tun: bool) {
     result.unwrap();
 }
 
-#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "packet-ebpf"
+))]
 #[test]
 #[ignore = "requires the disposable kernel VM gate and SO_MARK privileges"]
 fn tun_dns_bind_starts_with_prepared_addresses_and_marks_both_transports() {

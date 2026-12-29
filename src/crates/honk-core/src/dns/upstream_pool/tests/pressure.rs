@@ -243,7 +243,7 @@ async fn borrowed_udp_completion_releases_blocked_query() {
 
 // On one thread, a_task counts the pool references before the receive task
 // resumes from its yield, so the receive task holds the last reference.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn receive_task_last_arc_releases_blocked_creator() {
     stall_guard(async {

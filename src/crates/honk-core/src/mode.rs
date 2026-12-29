@@ -946,7 +946,7 @@ mod tests {
             backend.mode_flags().unwrap_err().kind(),
             ErrorKind::Unsupported
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_eq!(
             backend
                 .install_gateway(None)

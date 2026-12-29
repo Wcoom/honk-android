@@ -6,17 +6,17 @@ pub(super) struct WorkerRemote<'a> {
     pub(super) accounting: &'a mut Option<RemoteAccounting>,
     pub(super) copy_credit: MemoryReservation,
     pub(super) meter: Option<&'a CoreFlowMeter>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) direct_fallback: Option<DirectFallback<'a>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) struct DirectFallback<'a> {
     stats: &'a crate::stats::StatsManager,
     bound: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl<'a> DirectFallback<'a> {
     pub(super) fn new(stats: &'a crate::stats::StatsManager) -> Self {
         Self {
@@ -26,7 +26,7 @@ impl<'a> DirectFallback<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for DirectFallback<'_> {
     fn drop(&mut self) {
         self.stats.record_direct_attach_fallback(self.bound);
@@ -110,7 +110,7 @@ impl TcpFlow {
             }
             result = packet.stream.attach_remote_with(Some(counters)) => result,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(mut fallback) = remote.direct_fallback {
             fallback.bound = attached.is_ok();
         }

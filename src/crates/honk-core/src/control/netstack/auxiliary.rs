@@ -5,9 +5,9 @@ const WORK_CLOSED: usize = 1 << (usize::BITS - 1);
 
 pub(super) struct Auxiliary {
     pub(super) root: Arc<MemoryBudget>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     prepared_mtu: u32,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     congestion_control: CongestionControl,
     // Even stamps admit work. Closing sets the low bit; reopening always uses a new pair.
     stamp: AtomicU64,
@@ -122,16 +122,16 @@ impl PacketScope {
         Ok(Some(work))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn auxiliary_budget(&self) -> Option<&Arc<MemoryBudget>> {
         self.is_auxiliary().then_some(&self.0.budget)
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const BASE_GRANT: usize = 4 << 20;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn config(
     mtu: u32,
     cc: CongestionControl,
@@ -158,7 +158,7 @@ pub(super) fn config(
     Ok(cfg)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn auxiliary_scope(
     mtu: u32,
     cc: CongestionControl,
@@ -217,7 +217,7 @@ impl PacketDriver {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl PacketDriver {
     /// Terminal protocol return can precede the final application completion or waiter drop.
     pub(crate) async fn wait_auxiliary_work(&mut self) -> io::Result<()> {
@@ -299,7 +299,10 @@ impl PacketDriver {
     }
 
     fn release_host_lookup(&self) {
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        ))]
         {
             let mut inner = self.scope.0.protocol().expect("auxiliary protocol");
             if inner.custody.finished {
@@ -369,7 +372,7 @@ impl PacketDriver {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Inner {
     pub(super) fn binding_drained(&self) -> bool {
         self.protocol.slot_index.is_empty()

@@ -132,7 +132,7 @@ pub(super) async fn put(
     Ok(document(state, flags, Some(published)).await)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[tokio::test]
 async fn packet_endpoints_publish_to_a_preexisting_native_state() {
     use crate::control::{

@@ -1,19 +1,19 @@
 //! One-shot X0 Endpoint consumer. The supervisor must stop the upstream before releasing
 //! its duplicate native-link fd. Socket close is not a UMEM/DMA release acknowledgement.
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn main() {
     eprintln!("xsk_endpoint requires Linux");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     tokio::task::LocalSet::new().run_until(linux::main()).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use anyhow::{Context as _, bail, ensure};
     use honk_core::{

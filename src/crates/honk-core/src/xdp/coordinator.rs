@@ -1131,6 +1131,7 @@ async fn run_capture(
         Some(plane)
     } else if failure.is_none() {
         tracing::info!(interfaces = coordinator.devices.len(), "XDP datapath ready");
+        #[cfg(target_os = "linux")]
         if let Err(error) =
             libsystemd::daemon::notify(false, &[libsystemd::daemon::NotifyState::Ready])
         {

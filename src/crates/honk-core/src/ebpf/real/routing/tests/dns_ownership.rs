@@ -67,8 +67,7 @@ impl TproxyListeners {
         } else {
             socket.set_ip_transparent_v4(true).unwrap();
         }
-        nix::sys::socket::setsockopt(socket, nix::sys::socket::sockopt::Mark, &DAE_BYPASS_MARK)
-            .unwrap();
+        socket.set_mark(DAE_BYPASS_MARK).unwrap();
     }
 
     fn tcp(ipv6: bool) -> TcpListener {
@@ -114,7 +113,7 @@ impl TproxyListeners {
                 libc::setsockopt(
                     socket.as_raw_fd(),
                     libc::SOL_SOCKET,
-                    libc::SO_RCVMARK,
+                    linux_raw_sys::net::SO_RCVMARK as i32,
                     (&enabled as *const libc::c_int).cast(),
                     mem::size_of_val(&enabled) as libc::socklen_t,
                 )

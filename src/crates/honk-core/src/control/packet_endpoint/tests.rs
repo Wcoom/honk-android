@@ -3,15 +3,18 @@ use super::*;
 use honk_netstack::{Config as StackConfig, ExcludeSet, Mode, wire};
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod realm;
 mod source;
 pub(in crate::control) mod startup;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(in crate::control) mod tcp_budget;
 pub(in crate::control) mod udp;
 
-#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "packet-ebpf"
+))]
 impl PacketEndpoints {
     pub(crate) fn reap_completed_udp_tasks(&self) {
         self.shared.udp_pool.reap_tasks();
@@ -23,7 +26,7 @@ impl PacketEndpoints {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn udp_client_on(realm: &PacketRealm, ip: std::net::IpAddr, worker: usize) -> SocketAddr {
     (41000..=u16::MAX)
         .map(|port| SocketAddr::new(ip, port))
@@ -461,7 +464,7 @@ async fn dropped_join_waiter_keeps_supervisor_until_exported_output_returns() {
     .expect("cancelled join waiter must not cancel owned cleanup");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn xdp_and_packet_udp_admit_their_funded_endpoint_limits() {
     let (mut plane, _health) = local_plane().await;

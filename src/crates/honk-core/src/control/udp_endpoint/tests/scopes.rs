@@ -4,7 +4,7 @@ fn slow_permit() -> OwnedSemaphorePermit {
     Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn first_send_channel_exit_is_an_error_but_only_auxiliary_pause_returns_false() {
     for pause in [true, false] {

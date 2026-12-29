@@ -471,7 +471,7 @@ async fn plain_tun_auto_defaults_epoll_and_explicit_io_uring_opts_in() {
     let tun_json = serde_json::to_value(queue.stats.tun_json().unwrap()).unwrap();
     let reported = tun_json["queues"][0]["udp_io_backend"].as_str().unwrap();
 
-    if case == "io_uring" {
+    if cfg!(target_os = "linux") && case == "io_uring" {
         match queue.scope.bound_native_udp_buffers().unwrap() {
             Ok(_) => {
                 assert_eq!(reported, "io_uring");

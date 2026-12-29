@@ -8,17 +8,17 @@ pub(in crate::control) struct DirectReplySink {
     scope: PacketScope,
     client: SocketAddr,
     credit: Option<usize>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     physical: local::PhysicalReceipts,
 }
 #[derive(Default)]
 pub(in crate::control) struct ReplyProgress {
     pub consumed: usize,
     pub accepted: usize,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub bytes: usize,
     // A split proxy run follows its own last receipt, not an older run's error.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub last_failed: bool,
     pub error: Option<io::Error>,
 }
@@ -28,9 +28,9 @@ impl ReplyProgress {
         Self {
             consumed: sent.accepted,
             accepted: sent.accepted,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             bytes: sent.bytes,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             last_failed: false,
             error,
         }
@@ -49,17 +49,17 @@ impl DirectReplySink {
             scope,
             client,
             credit: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             physical: local::PhysicalReceipts::new(_index),
         })
     }
 
     pub(in crate::control) fn pending(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             self.physical.pending()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             false
         }
@@ -94,7 +94,7 @@ impl DirectReplySink {
                 }
                 return ReplyProgress::published(sent, result.err());
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             return self
                 .physical
                 .submit(shared, &self.sender, self.client, packets, cx);
@@ -122,7 +122,7 @@ impl DirectReplySink {
         _cx: &mut Context<'_>,
         _lengths: &mut [usize; BATCH],
     ) -> ReplyProgress {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.physical.pending() {
             let mut sizes = _lengths.iter_mut();
             return self.physical.collect_with(
@@ -142,29 +142,29 @@ impl Drop for DirectReplySink {
                 index: Some(index),
             })
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(shared) = self.scope.0.local.get() {
             self.physical.cancel_and_collect(shared, |_| {}, None);
         }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(in crate::control) const PROXY_REPLY_PIPELINE: usize =
     3 * honk_outbound::proxy::MAX_NATIVE_DATAGRAMS;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(in crate::control) trait ReplyDelivery: Send + Sync {
     fn published(&self, count: usize, bytes: usize);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(in crate::control) struct PhysicalReplyPipeline {
     receipts: local::PhysicalReceipts<PROXY_REPLY_PIPELINE>,
     scope: PacketScope,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl PhysicalReplyPipeline {
     pub(in crate::control) fn new(scope: PacketScope) -> Self {
         Self {
@@ -214,7 +214,7 @@ impl PhysicalReplyPipeline {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for PhysicalReplyPipeline {
     fn drop(&mut self) {
         if self.pending() {

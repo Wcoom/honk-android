@@ -13,7 +13,7 @@ mod vision;
 #[cfg(test)]
 mod progress_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 pub(crate) mod remote_memory_tests;
 
 use self::drain::{CopyProgress, drain_idle};

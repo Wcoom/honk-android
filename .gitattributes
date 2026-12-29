@@ -21,3 +21,5 @@ LICENSE text eol=lf
 toolchain/aarch64-linux-musl-* text eol=lf
 toolchain/zig-link text eol=lf
 toolchain/rustc-remap-wrapper text eol=lf
+toolchain/aarch64-linux-android-* text eol=lf
+toolchain/android-arm64.cmake text eol=lf

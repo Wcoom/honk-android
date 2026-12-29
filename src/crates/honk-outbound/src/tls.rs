@@ -383,6 +383,9 @@ pub(crate) fn root_store() -> Result<boring::x509::store::X509Store, ErrorStack>
 
 fn build_root_store() -> Result<boring::x509::store::X509Store, ErrorStack> {
     let mut builder = X509StoreBuilder::new()?;
+    // set_cert_store replaces the connector's default store, including its CA directory.
+    #[cfg(target_os = "android")]
+    builder.set_default_paths()?;
     for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
         if let Ok(cert) = X509::from_der(der.as_ref()) {
             builder.add_cert(cert)?;

@@ -45,7 +45,7 @@ pub mod native_api;
 #[cfg(all(test, not(feature = "native-api")))]
 #[path = "native_api/flows.rs"]
 mod native_flow_projection;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod netlink;
 pub(crate) mod observe;
 pub mod pool;
@@ -58,7 +58,7 @@ pub mod subscription;
 mod sysctl;
 #[cfg(packet_datapath)]
 pub(crate) mod tun;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod xdp;
 
 #[cfg(test)]
@@ -97,7 +97,10 @@ pub(crate) mod test_support {
     #[global_allocator]
     static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        feature = "packet-ebpf"
+    ))]
     pub(crate) mod netns;
 
     pub(crate) mod routed_udp;
@@ -574,7 +577,7 @@ fn instance_lock_path() -> PathBuf {
 
 /// [honk-android] 当进程处于根 cgroup（Android 常见）时，自动开启 memory 子树控制并迁入独立叶子 cgroup，
 /// 避免与其余系统/代理进程混用根 cgroup 导致 Native API 内存遥测全部缺失。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn ensure_dedicated_cgroup() {
     match ensure_dedicated_cgroup_in(std::path::Path::new("/proc/self"), std::process::id()) {
         Ok(Some(path)) => tracing::debug!(cgroup = %path.display(), "migrated honk to dedicated cgroup"),
@@ -583,10 +586,10 @@ fn ensure_dedicated_cgroup() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn ensure_dedicated_cgroup() {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn unescape_proc_mount_path(value: &str) -> Option<PathBuf> {
     let mut bytes = Vec::with_capacity(value.len());
     let mut iter = value.as_bytes().iter().copied();
@@ -608,7 +611,7 @@ fn unescape_proc_mount_path(value: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn find_root_mount_in_mountinfo(
     mountinfo: &str,
     fstype: &str,
@@ -637,7 +640,7 @@ fn find_root_mount_in_mountinfo(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn prepare_leaf_cgroup(dir: &Path, pid: u32) -> std::io::Result<bool> {
     match std::fs::create_dir(dir) {
         Ok(()) => return Ok(true),
@@ -654,7 +657,7 @@ fn prepare_leaf_cgroup(dir: &Path, pid: u32) -> std::io::Result<bool> {
     Ok(procs.split_whitespace().all(|member| member == pid_text))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn prune_empty_honk_sibling_cgroups(root: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -676,7 +679,7 @@ fn prune_empty_honk_sibling_cgroups(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn assign_leaf_cgroup(mount: &Path, pid: u32) -> anyhow::Result<PathBuf> {
     if let Err(error) = prune_empty_honk_sibling_cgroups(mount) {
         tracing::debug!(%error, "could not prune unused honk cgroups");
@@ -694,7 +697,7 @@ fn assign_leaf_cgroup(mount: &Path, pid: u32) -> anyhow::Result<PathBuf> {
     Ok(target)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn ensure_dedicated_cgroup_in(proc_self: &Path, pid: u32) -> anyhow::Result<Option<PathBuf>> {
     let membership = std::fs::read_to_string(proc_self.join("cgroup"))?;
     let v2_member = membership.lines().find_map(|line| line.strip_prefix("0::"));
@@ -1023,11 +1026,11 @@ pub(crate) enum DatapathProfile {
 }
 
 pub(crate) enum DatapathProfileError {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     Xdp(anyhow::Error),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     Tun(anyhow::Error),
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     TunRequiresLinux,
     #[cfg(all(feature = "embedded", packet_datapath))]
     Embedded(DetailedConfigError),
@@ -1052,12 +1055,12 @@ impl DatapathProfile {
             return crate::tun::admission::validate_embedded_tun_config(config, &_source())
                 .map_err(DatapathProfileError::Embedded);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             crate::xdp::validate_config(config).map_err(DatapathProfileError::Xdp)?;
             crate::tun::validate_config(config).map_err(DatapathProfileError::Tun)?;
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if matches!(
             config.datapath,
             Some(honk_config::datapath::DatapathConfig::Tun(_))
@@ -1103,6 +1106,17 @@ fn validate_packet_build(
 }
 
 impl Cli {
+    /// Validate the operator file for `-t` without starting a runtime or opening daemon state.
+    pub fn check_config(&self) -> anyhow::Result<()> {
+        self.validate_object_option()?;
+        load_operator_config(config_path_str(&self.config)?, &mut Vec::new())?;
+        println!(
+            "configuration file {} test is successful",
+            self.config.display()
+        );
+        Ok(())
+    }
+
     fn validate_object_option(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !PACKET_ONLY || self.bpf_object.is_none(),
@@ -1275,15 +1289,15 @@ fn validate_runtime_backend(config: &Config, cli: &Cli) -> anyhow::Result<()> {
         None | Some(DatapathConfig::Tc(_)) => {}
         Some(DatapathConfig::Xdp(_)) => {
             anyhow::ensure!(!cli.mock_ebpf, "XDP cannot be selected with --mock-ebpf");
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             anyhow::bail!("XDP requires Linux");
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             xdp::validate_config(config)?;
         }
         Some(DatapathConfig::Tun(_)) => {
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             anyhow::bail!("TUN requires Linux");
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 tun::validate_runtime(config, cli.mock_ebpf)?;
             }
@@ -1403,14 +1417,12 @@ fn maybe_upgrade_android_store(cli: &mut Cli) {
 }
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    if cli.test_config {
+        return cli.check_config();
+    }
     cli.validate_object_option()?;
     let mut diagnostics = Vec::new();
-    if cli.test_config {
-        load_operator_config(config_path_str(&cli.config)?, &mut diagnostics)?;
-        println!("configuration file {} test is successful", cli.config.display());
-        return Ok(());
-    }
-    let has_var_lib = Path::new("/var/lib").is_dir();
+    let has_var_lib = !cfg!(target_os = "android") && Path::new("/var/lib").is_dir();
     #[cfg(feature = "native-api")]
     let cli = {
         let mut cli = cli;
@@ -1652,7 +1664,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Some((bytes, source)) => resource_budget = resource_budget.with_memory(bytes, source),
         None => warn!("Effective memory unavailable; using default memory budgets"),
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let process_polling = if xdp_mode {
         Some(control::ProcessPollBudget::initialize_process(
             cli.busy_poll_calibration_experiment,
@@ -1784,7 +1796,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         control::PlaneHost::Daemon,
     )
     .await?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(publisher) = process_polling {
         control_plane =
             control_plane.with_process_polling(control::PollBudgetBinding::Publisher(publisher))?;
@@ -2066,9 +2078,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             let result = control_plane.run().await;
             (Some(control_plane), result)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         (true, true) => xdp::run(control_plane, packet_admission, pname_support).await,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         (true, false) => {
             tun::run(
                 control_plane,
@@ -2078,7 +2090,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             )
             .await
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         (true, _) => unreachable!("packet device admission requires Linux"),
     };
     finish_daemon_run(
@@ -2577,7 +2589,7 @@ mod startup_lifecycle_tests {
         assert!(error.to_string().contains("UTF-8"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn dedicated_cgroup_migrates_from_root_cgroup2_and_avoids_occupied_primary() {
         let dir = tempfile::tempdir().unwrap();
@@ -2636,7 +2648,7 @@ mod startup_lifecycle_tests {
         assert_eq!(super::ensure_dedicated_cgroup_in(&proc_self, 4242).unwrap(), None);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn dedicated_cgroup_falls_back_to_v1_memory_mount_when_v2_lacks_memory() {
         let dir = tempfile::tempdir().unwrap();

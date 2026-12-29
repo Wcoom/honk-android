@@ -366,7 +366,7 @@ pub(crate) fn setup_daens_namespace_with_tproxy(
 /// Path of the daens network-namespace bind-mount, kept for external
 /// tooling compatibility (`ip netns exec`, debug shells). The engine
 /// itself never depends on it — the namespace is FD-owned (below).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const DAENS_NS_PATH: &str = "/var/run/netns/daens";
 
 /// Runtime truth for "daens is set up", set by [`setup_daens_namespace_with_tproxy`]
@@ -374,7 +374,7 @@ pub(crate) const DAENS_NS_PATH: &str = "/var/run/netns/daens";
 /// `DAENS_NS_PATH` existing — a leftover or failed compat mount says
 /// nothing about the datapath (a first clean deploy once bound every
 /// TPROXY listener into the host namespace because of that confusion).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) static DAENS_READY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -743,7 +743,7 @@ fn run_iptables_rule(bin: &str, args: &[&str]) -> anyhow::Result<()> {
 /// process-wide mutex serializes the switches; it is not strictly required
 /// for correctness (each switch is per-thread) but keeps enter/leave pairs
 /// easy to reason about and the logs ordered.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn with_daens_netns<R>(
     op: &str,
     f: impl FnOnce() -> anyhow::Result<R>,

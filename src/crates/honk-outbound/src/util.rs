@@ -5,7 +5,7 @@ mod network;
 pub(crate) mod protect_tests;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod receive_limits;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod receive_window;
 pub use network::{
     NetworkEpoch, SocketAdmission, current_network_epoch, has_socket_protection_error,
@@ -19,7 +19,7 @@ pub(crate) use network::{ProtectionError, ipv6_disabled_error};
 
 use std::io;
 use std::net::SocketAddr;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -79,32 +79,32 @@ pub fn bypass_mark() -> u32 {
         .map_or(honk_ebpf_common::DAE_BYPASS_MARK, |&(mark, _)| mark)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 static SOCKET_IDENTITY: parking_lot::RwLock<Option<OwnedFd>> = parking_lot::RwLock::new(None);
 
 /// Enable TGID-only control-plane bypass for `compat-5x` (Linux 5.4 / 5.10+):
 /// every outbound / listener socket is tagged directly in the kernel
 /// `SOCKET_IDENTITY` (`BPF_MAP_TYPE_SK_STORAGE`) map with this process's TGID,
 /// and `SO_MARK` bypass is skipped.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn enable_tgid_socket_bypass(socket_identity_map_fd: OwnedFd) {
     *SOCKET_IDENTITY.write() = Some(socket_identity_map_fd);
 }
 
 /// Disable TGID-only socket bypass and release the retained `SOCKET_IDENTITY` map FD.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn disable_tgid_socket_bypass() {
     *SOCKET_IDENTITY.write() = None;
 }
 
 /// Whether TGID-only control-plane bypass is active (`SO_MARK / sk_mark` bypass disabled).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[inline]
 pub fn is_tgid_bypass_only() -> bool {
     SOCKET_IDENTITY.read().is_some()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn self_comm_bytes() -> [u8; honk_ebpf_common::TASK_COMM_LEN] {
     static COMM: OnceLock<[u8; honk_ebpf_common::TASK_COMM_LEN]> = OnceLock::new();
     *COMM.get_or_init(|| {
@@ -127,12 +127,12 @@ fn self_comm_bytes() -> [u8; honk_ebpf_common::TASK_COMM_LEN] {
 /// Tag `sock_fd` in `SOCKET_IDENTITY` (`BPF_MAP_TYPE_SK_STORAGE`) with this
 /// process's TGID (`std::process::id()`) so TC eBPF hooks bypass it in O(1)
 /// without relying on `SO_MARK / sk_mark` or Linux 5.7+ cgroup helpers.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn tag_socket_tgid(sock_fd: RawFd) -> io::Result<()> {
     tag_socket_if_enabled(sock_fd).map(|_| ())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn tag_socket_if_enabled(sock_fd: RawFd) -> io::Result<bool> {
     #[repr(C)]
     struct BpfMapUpdateAttr {
@@ -181,7 +181,7 @@ fn tag_socket_if_enabled(sock_fd: RawFd) -> io::Result<bool> {
 /// When TGID-only bypass mode is active (`compat-5x`), tags the socket's
 /// `SOCKET_IDENTITY` with our TGID and skips setting `SO_MARK` for the control-plane
 /// bypass mark (explicit rule direct marks with `CLASSIFIED_MARK` still pass through).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn set_mark_best_effort(socket: &socket2::Socket, mark: u32) -> io::Result<()> {
     if tag_socket_if_enabled(socket.as_raw_fd())? && mark == bypass_mark() {
         return Ok(());
@@ -194,7 +194,7 @@ pub fn set_mark_best_effort(socket: &socket2::Socket, mark: u32) -> io::Result<(
 
 /// Apply the best-effort `SO_MARK` error contract to an already attempted
 /// mark operation. This is also the deterministic injection seam for callers.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn set_mark_result_best_effort(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(e)
@@ -212,7 +212,7 @@ pub fn set_mark_result_best_effort(result: io::Result<()>) -> io::Result<()> {
 }
 
 /// Set and read back the complete `SO_MARK`; every error or mismatch is fatal.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn set_mark_verified(socket: &socket2::Socket, mark: u32) -> io::Result<()> {
     socket.set_mark(mark)?;
     let actual = socket.mark()?;
@@ -237,11 +237,11 @@ pub fn bind_tcp_listener(
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     socket.set_reuse_address(true)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(mark) = egress_mark {
         set_mark_verified(&socket, mark)?;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     if egress_mark.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -416,7 +416,7 @@ async fn connect_marked_addr_inner(
 ) -> io::Result<TcpStream> {
     let (socket, admission) = new_tcp_socket(&addr, mark).await?;
     let connect_error = |error| tcp_connect_error(peer, addr, error);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let prepared = receive_window::prepare(&socket, addr.ip());
     // Pin just the nonblocking syscall, never the readiness wait.
     let stream = match admission.epoch.with_current(|| socket.connect(&addr.into()))? {
@@ -441,7 +441,7 @@ async fn connect_marked_addr_inner(
         }
         Err(e) => Err(connect_error(e)),
     }?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     receive_window::tune(&stream, prepared);
     admission.epoch.check()?;
     Ok(stream)
@@ -650,7 +650,7 @@ pub async fn udp_marked_bind(bind_addr: SocketAddr) -> io::Result<tokio::net::Ud
     tokio::net::UdpSocket::from_std(marked_udp_socket(bind_addr).await?)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
 

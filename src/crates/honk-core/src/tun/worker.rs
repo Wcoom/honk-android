@@ -1,18 +1,18 @@
 //! One native issuer per queue owns its Stack, Direct sockets and ring through teardown.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use super::{multiqueue::Handoffs, pump::RX_BYTES};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::control::netstack::DirectRelayFence;
 use crate::control::{
     netstack::{PacketDriver, TunOutput},
     packet_endpoint::PacketEndpoints,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::stats::{TunDiagnostics, read::TunQueue};
 use anyhow::{Context as _, ensure};
 use honk_datapath::buffer::TxClass;
 use honk_io::epoll::{Poller, TOKEN_WAKE, earliest};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_netstack::{RxMeta, Transmit, TxCsum};
 use std::{
@@ -22,15 +22,15 @@ use std::{
     task::{Context, Waker},
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::{
     sync::{Arc, atomic::AtomicU8},
     thread::JoinHandle,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::sync::{Notify, oneshot};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const TUN_WORKER_STACK: usize = 512 << 10;
 pub(crate) const TUN: u64 = 1 << 62;
 pub(crate) const READ: u32 = (libc::EPOLLIN | libc::EPOLLET) as u32;
@@ -40,7 +40,7 @@ const ACTIVE: u8 = 1;
 const DRAINING: u8 = 2;
 const JOINED: u8 = 3;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct Gate {
     admission: Arc<AtomicBool>,
     phase: AtomicU8,
@@ -52,7 +52,7 @@ struct Gate {
     _memory: MemoryReservation,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Gate {
     fn close(&self, phase: u8) {
         self.admission.store(false, Ordering::Release);
@@ -67,7 +67,7 @@ impl Gate {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) struct TunWorkers<D> {
     // Closing a middle queue renumbers the remaining Linux queues. Keep every
     // file through route withdrawal, worker joins and final Direct retirement.
@@ -76,7 +76,7 @@ pub(crate) struct TunWorkers<D> {
     threads: Vec<JoinHandle<anyhow::Result<()>>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl<D> Drop for TunWorkers<D> {
     fn drop(&mut self) {
         if !self.threads.is_empty() {
@@ -86,7 +86,7 @@ impl<D> Drop for TunWorkers<D> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl<D: AsFd + AsRawFd + Send + Sync + 'static> TunWorkers<D> {
     pub(crate) fn new(
         devices: Vec<Arc<D>>,
@@ -148,7 +148,10 @@ impl<D: AsFd + AsRawFd + Send + Sync + 'static> TunWorkers<D> {
                 )
             })?);
         }
+        #[cfg(target_os = "linux")]
         let ring = drivers[0].tun_ring_budget(count);
+        #[cfg(target_os = "android")]
+        let ring = Default::default();
         let mut backend = None;
         for (index, mut driver) in drivers.into_iter().enumerate() {
             let (tx, ready) = oneshot::channel();
@@ -364,7 +367,7 @@ pub(crate) fn run_bare_tun(
             )?;
             Ok(more)
         },
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         None,
     )
 }
@@ -373,7 +376,10 @@ fn run_queue<const VNET: bool>(
     queue: QueueRun<'_, impl AsFd + AsRawFd>,
     mut phase: impl FnMut(&mut Context<'_>) -> anyhow::Result<u8>,
     mut receive: impl FnMut(&mut PacketDriver, Instant) -> anyhow::Result<bool>,
-    #[cfg(target_os = "linux")] mut native: Option<(&Gate, &mut TunQueue)>,
+    #[cfg(any(target_os = "linux", target_os = "android"))] mut native: Option<(
+        &Gate,
+        &mut TunQueue,
+    )>,
 ) -> anyhow::Result<()> {
     let QueueRun {
         device,
@@ -391,7 +397,7 @@ fn run_queue<const VNET: bool>(
     let mut turns = 0;
     let mut output = Output::default();
     let mut registered = true;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut sampled = Instant::now();
     let open = || admission.load(Ordering::Acquire) && !endpoints.is_closing();
     loop {
@@ -416,7 +422,7 @@ fn run_queue<const VNET: bool>(
         }
         let draining = phase == DRAINING || (VNET && endpoints.is_closing());
         if draining && registered {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if phase != DRAINING && let Some((gate, _)) = &native {
                 gate.close(DRAINING);
             }
@@ -458,7 +464,7 @@ fn run_queue<const VNET: bool>(
             )?;
         }
         let now = Instant::now();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if VNET
             && now.duration_since(sampled) >= Duration::from_secs(1)
             && let Some((gate, sample)) = &mut native
@@ -489,6 +495,7 @@ pub(crate) const BATCH: usize = 32;
 pub(super) const VNET_BYTES: usize = 10;
 pub(super) const TUN_IOVECS: usize = 20;
 pub(super) const TURN_BYTES: usize = 1 << 20;
+const VNET_BULK_TURN_BYTES: usize = 512_000;
 pub(super) const TURN_TIME: Duration = Duration::from_millis(1);
 pub(super) const ENOBUFS_STREAK_LIMIT: u8 = 4;
 pub(super) const PRESSURE_RETRY_DELAY: Duration = Duration::from_millis(1);
@@ -512,7 +519,7 @@ pub(crate) enum PumpError {
 
 pub(crate) struct ReceiveBuffer {
     pub(super) bytes: Box<[u8]>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     uso: bool,
     pub(super) malformed: u64,
 }
@@ -520,7 +527,7 @@ impl ReceiveBuffer {
     pub(crate) fn new(size: usize, _uso: bool) -> Self {
         Self {
             bytes: vec![0; size].into_boxed_slice(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             uso: _uso,
             malformed: 0,
         }
@@ -536,11 +543,11 @@ impl ReceiveBuffer {
         );
         let record = &self.bytes[..length];
         Ok(if VNET {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 super::pump::decode_record_with_uso(record, self.uso)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             unreachable!()
         } else {
             exact_record(record).then_some((record, RxMeta::VERIFY))
@@ -607,7 +614,7 @@ pub(super) fn admit_result<T>(
         Err(error) => Err(error).context("TUN Endpoint admission"),
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn turn_limit(attempts: usize, bytes: usize, started: Instant, maximum: usize) -> bool {
     let mut sample = started;
     turn_limit_at(attempts, bytes, started, maximum, &mut sample, Instant::now)
@@ -668,6 +675,11 @@ pub(crate) fn write_output_turn<const VNET: bool>(
         let group = (first + offset) % groups;
         let mut driver = drivers[group / 2].tun_writer();
         let class = [TxClass::Control, TxClass::Bulk][group % 2];
+        let byte_limit = if VNET && class == TxClass::Bulk {
+            VNET_BULK_TURN_BYTES
+        } else {
+            TURN_BYTES
+        };
         for _ in 0..BATCH {
             if !open()
                 || turn_limit_at(
@@ -680,6 +692,10 @@ pub(crate) fn write_output_turn<const VNET: bool>(
                 )
             {
                 return Ok(true);
+            }
+            if bytes >= byte_limit {
+                more = true;
+                continue 'groups;
             }
             // Bound failed syscalls and maintenance even on turns with no accepted bytes.
             attempts += 1;
@@ -779,15 +795,15 @@ pub(crate) fn write_packet_iov<const VNET: bool>(
         buffers[used] = io_vector(part);
         used += 1;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let vnet;
     if VNET {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             vnet = super::pump::scatter_vnet_header(header, len, transmit)?;
             buffers[0] = io_vector(&vnet);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         unreachable!();
     } else if transmit.csum != TxCsum::Full
         || transmit.gso.is_some()
@@ -829,6 +845,6 @@ pub(super) fn require_complete_write(count: usize, length: usize) -> io::Result<
     ))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[path = "tests/native.rs"]
 mod tests;

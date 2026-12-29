@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased (2026-12-29)
+
+### 上游同步、Android 动态链接与多核调度
+
+- 同步 [daeuniverse/honk `3c38c326..69b7d088`](https://github.com/daeuniverse/honk/compare/3c38c326...69b7d088) 的 15 笔提交。修复热重载后探活结果停止更新（`#677`）、跨订阅重复节点导致地理数据更新失败（`#678`）、Hysteria2 跳端口节点 ID 变化（`#682`）和 TUN 停机与故障日志问题（`#689`）。UDP 复用接收缓冲区和描述符，WireGuard 批量收发并按需唤醒。Netstack 减少冗余 TCP 窗口更新，BBR 区分随机丢包与拥塞。独立 TUN 的 TSO 队列在多个 Direct TCP 下载间分摊预算，连接槽位复用后仍能回收已中止的旧流。
+- Android 11–18 的 ARM64 构建从静态 musl + `jemalloc` 切换到 Google Bionic 动态链接（`aarch64-linux-android`，API 30，NDK r29），使用系统分配器，静态链接 C++ 运行库。适配 Bionic ABI、守护进程 Direct UDP 旁路和 BoringSSL 系统 CA 路径。
+- 取消 Android `tokio-rt-worker` 的 4 线程上限，默认使用系统可用并行度。调整 Tokio 的 I/O 轮询批量和阻塞线程空闲保留时间。帮助、版本、配置校验和 Clash 子命令均在创建多线程池前处理。无缓存和订阅落盘需求时跳过定时维护，减少 DNS UDP 请求结束时的锁争用。
+
+### 构建与验证
+
+- **Android 产物** `src/target/aarch64-linux-android/release/honk-core`，49,959,480 B（约 48 MiB），SHA-256 为 `6fe50330bf33acbb2ee2234a21b269726f44af3bee94c2f6b56150d008014a5e`。
+  - `ELF 64-bit LSB pie executable, ARM aarch64, dynamically linked, interpreter /system/bin/linker64, for Android 30, built by NDK r29`。所有 `LOAD` 段均按 16 KB（`0x4000`）对齐，`DT_NEEDED` 仅含 `libdl.so`、`libm.so`、`libc.so`。API 30 强符号缺失 0，宿主机路径泄漏 0。
+- **eBPF** `ci/ebpf-objects.sh verify legacy-tc` 通过。`stackmap.py` 估算现代与 `compat-5x` 两套 TC 入口的调用链最大栈深为 416 B，低于 512 B 上限。
+- **非沙箱宿主机单测** 以下各组均为 0 失败。
+  - `honk-ebpf-common`（26）、`honk-config`（767）、`honk-dns`（95）、`honk-io`（54）、`honk-netstack`（616）和 `honk-outbound`。
+  - `honk-core --bin`（5）、`honk-core --lib` 默认特性核心模块（208）及完整特性模块（1,239）。
+- **OnePlus 13 实测** Android 17（API 37），Linux `7.3.11-bushi.love`，8 核。
+  - `--version` 与 `-t` 校验通过，`boxctl` 正常启动核心。`/proc/$PID/maps` 显示已映射 `/apex/com.android.runtime/bin/linker64` 和 Bionic 的 `libc.so`、`libdl.so`、`libm.so`。8 个 `tokio-rt-worker` 跨 CPU 0–7 并发运行。
+  - 自动识别系统时区 `+08:00`，蜂窝接口从 `rmnet_data1` 切换至 `rmnet_data5` 后自动重挂。Clash API（`9090`）和 Doona（`9527`）正常。国内直连 HTTPS 并发请求 16/16 返回 `200`，海外代理 HTTPS 并发请求 16/16 返回 `204`。`honk.log` 中 `ERROR` 为 0，部署后 `dmesg` 中 BPF 校验错误为 0。
+- **补丁** `patches/honk-android.patch` 基于 `69b7d088`，涉及 273 个文件，共 43,849 行。上游正向与 CI 反向 `git apply --check` 均通过。
+
 ## v1.0.21 (2026-12-28)
 
 ### 同步上游、优化 eBPF 数据面并修复实机探测

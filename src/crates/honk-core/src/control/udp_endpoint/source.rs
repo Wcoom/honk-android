@@ -256,7 +256,7 @@ impl SourceOwner {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(super) fn delivering_foreign_reply(
         &self,
         scope: ScopeId,

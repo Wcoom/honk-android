@@ -3,7 +3,15 @@
 //! One owner drives each `Port`. CQ returns retained output ownership, not peer delivery.
 //! UMEM mappings and their budget charges deliberately survive close and Drop until process
 //! exit: socket close does not acknowledge deferred kernel/NIC pool release.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+// Bionic omits AF_XDP. Keep the existing Linux PortBudget::from_offsets input type.
+#[cfg(target_os = "linux")]
+pub use libc::{xdp_mmap_offsets as XdpMmapOffsets, xdp_ring_offset as XdpRingOffset};
+#[cfg(target_os = "android")]
+pub use linux_raw_sys::xdp::{
+    xdp_mmap_offsets as XdpMmapOffsets, xdp_ring_offset as XdpRingOffset,
+};
 
 mod bpf;
 mod capture;

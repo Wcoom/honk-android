@@ -882,7 +882,7 @@ fn section_d_network_and_sockets() {
                 libc::getsockopt(
                     sock.as_raw_fd(),
                     libc::SOL_SOCKET,
-                    libc::SO_COOKIE,
+                    linux_raw_sys::net::SO_COOKIE as i32,
                     (&mut cookie as *mut u64).cast(),
                     &mut len,
                 )
@@ -916,7 +916,7 @@ fn section_d_network_and_sockets() {
                 libc::setsockopt(
                     sock.as_raw_fd(),
                     libc::SOL_SOCKET,
-                    libc::SO_RCVMARK,
+                    linux_raw_sys::net::SO_RCVMARK as i32,
                     (&on as *const libc::c_int).cast(),
                     size_of::<libc::c_int>() as libc::socklen_t,
                 )

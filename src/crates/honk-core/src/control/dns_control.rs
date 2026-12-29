@@ -274,13 +274,13 @@ impl DnsController {
         facts: crate::dns::projection::PacketDomainBitmap,
         owner: &super::netstack::PacketScope,
     ) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if facts.has_fill()
             && let Ok(work) = owner.auxiliary_work()
         {
             self.routing_projection.hot_fill_packet_domain(facts, work);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = (facts, owner);
     }
 

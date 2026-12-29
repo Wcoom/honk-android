@@ -7,7 +7,7 @@ use honk_netstack::SourceContext;
 
 use super::*;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) mod gateway;
 
 /// Copied, authenticated capture facts; expiry is consumed at scope admission.
@@ -78,7 +78,7 @@ enum SourceStorage {
 
 pub(super) struct Sources {
     storage: SourceStorage,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     gateway: gateway::Queries,
 }
 
@@ -90,7 +90,7 @@ impl Sources {
     pub(super) fn new(count: usize) -> Self {
         Self {
             storage: SourceStorage::Plain((0..count).map(|_| None).collect()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             gateway: Default::default(),
         }
     }
@@ -245,7 +245,7 @@ impl Sources {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if !self.gateway.slots.is_empty() {
             return false;
         }
@@ -486,7 +486,7 @@ impl PacketScope {
     pub(in crate::control) fn hold_udp_source(&self, client: SocketAddr) -> io::Result<SourceWork> {
         let mut state = self.0.inner.lock();
         let work = SourceWork::plain(self, &mut state, client)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let work = match state.active().and_then(|s| {
             s.physical
                 .tables
@@ -552,7 +552,13 @@ impl ProcessMeta {
         }
     }
 
-    #[cfg(any(test, all(target_os = "linux", feature = "packet-ebpf")))]
+    #[cfg(any(
+        test,
+        all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        )
+    ))]
     pub(super) fn from_gateway(
         meta: honk_ebpf_common::xdp_gateway::HostFlowMeta,
     ) -> io::Result<Self> {
@@ -597,12 +603,21 @@ impl ProcessMeta {
 #[derive(Clone, Debug)]
 enum SourceOrigin {
     Plain,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     Physical(crate::xdp::worker::PeerHold),
-    #[cfg(any(test, all(target_os = "linux", feature = "packet-ebpf")))]
+    #[cfg(any(
+        test,
+        all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        )
+    ))]
     Gateway {
         process: ProcessMeta,
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        ))]
         slot: Option<u16>,
     },
 }
@@ -622,7 +637,10 @@ impl SourceWork {
         assert!(matches!(self.origin, SourceOrigin::Plain) && self.context.is_none());
         self.origin = SourceOrigin::Gateway {
             process,
-            #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                feature = "packet-ebpf"
+            ))]
             slot: None,
         };
         self
@@ -633,7 +651,13 @@ impl SourceWork {
     }
 
     fn gateway_process(&self) -> Option<&ProcessMeta> {
-        #[cfg(any(test, all(target_os = "linux", feature = "packet-ebpf")))]
+        #[cfg(any(
+            test,
+            all(
+                any(target_os = "linux", target_os = "android"),
+                feature = "packet-ebpf"
+            )
+        ))]
         if let SourceOrigin::Gateway { process, .. } = &self.origin {
             return Some(process);
         }
@@ -645,7 +669,10 @@ impl SourceWork {
         if !self.has_gateway_process() {
             return self;
         }
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        ))]
         if let Some(index) = self.host_udp_slot() {
             self.scope
                 .0
@@ -709,14 +736,14 @@ impl SourceWork {
     }
     pub(in crate::control) fn source_mac(&self) -> Option<[u8; 6]> {
         match &self.origin {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             SourceOrigin::Physical(peer) => Some(peer.original_path().mac),
             _ => None,
         }
     }
     pub(in crate::control) fn plain_client(&self) -> Option<SocketAddr> {
         let port = self.plain_port?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(peer) = self.peer() {
             return Some(SocketAddr::new(peer.address(), port));
         }
@@ -765,7 +792,10 @@ impl SourceWork {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "packet-ebpf"
+))]
 impl SourceWork {
     fn host_udp_slot(&self) -> Option<u16> {
         match &self.origin {
@@ -816,7 +846,7 @@ impl SourceWork {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl SourceWork {
     pub(in crate::control) fn with_peer(mut self, peer: crate::xdp::worker::PeerHold) -> Self {
         // A peer observation never supersedes previously admitted process or return authority.
@@ -854,7 +884,7 @@ impl SourceWork {
         {
             return false;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if matches!(self.origin, SourceOrigin::Physical(_)) {
             return self.scope.0.local.get().is_some();
         }
@@ -874,7 +904,7 @@ impl SourceWork {
         if !self.direct_udp_owner(client) {
             return None;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self
             .peer()
             .is_some_and(|peer| peer.current_reply_path(self.scope(), client.ip()).is_none())
@@ -885,10 +915,10 @@ impl SourceWork {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 thread_local! { static SOURCE_WORK_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 impl SourceWork {
     pub(in crate::control) fn clone_count() -> usize {
         SOURCE_WORK_CLONES.get()
@@ -897,10 +927,13 @@ impl SourceWork {
 
 impl Clone for SourceWork {
     fn clone(&self) -> Self {
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
         SOURCE_WORK_CLONES.set(SOURCE_WORK_CLONES.get() + 1);
         let mut inner = self.scope.0.inner.lock();
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        ))]
         if let Some(index) = self.host_udp_slot() {
             inner
                 .active_mut()
@@ -933,7 +966,10 @@ impl Drop for SourceWork {
     fn drop(&mut self) {
         let device = {
             let mut inner = self.scope.0.inner.lock();
-            #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                feature = "packet-ebpf"
+            ))]
             if let Some(index) = self.host_udp_slot() {
                 inner
                     .active_mut()
@@ -1117,7 +1153,7 @@ impl ScopeState {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod mac_tests {
     use super::*;
     use crate::xdp::routing_input::test_peer;

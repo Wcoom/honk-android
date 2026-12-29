@@ -120,12 +120,12 @@ impl PacketScope {
         self.0.device.udp_queue.lock().upgrade()
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn direct_relay_published(&self) -> bool {
         self.0.device.direct_relay_runtime.get().is_some()
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn publish_direct_relay_runtime(
         &self,
         runtime: tokio::runtime::Handle,
@@ -228,7 +228,7 @@ impl Inner {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     fn prepare_pins(&mut self) -> io::Result<()> {
         if self.tun_payload.is_none() {
             let len = self.frame_size;
@@ -265,7 +265,7 @@ impl PacketDriver {
         more
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn prepare_tun_output(&mut self) -> io::Result<()> {
         if !self.serial_tun {
             self.scope.0.protocol().ok_or_else(closed)?.prepare_pins()?;
@@ -314,7 +314,7 @@ impl Inner {
         }
         // A concurrent stream must be able to acquire the scope during writev.
         let staged = !serial && self.shared_apps != 0;
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(any(test, target_os = "linux", target_os = "android"))]
         if staged && class == TxClass::Bulk && self.tun_payload.is_none() {
             self.prepare_pins()?;
         }

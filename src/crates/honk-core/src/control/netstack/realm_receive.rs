@@ -40,7 +40,13 @@ impl PacketScope {
 }
 
 impl Inner {
-    #[cfg(any(test, all(target_os = "linux", feature = "packet-ebpf")))]
+    #[cfg(any(
+        test,
+        all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        )
+    ))]
     pub(super) fn bind_host_process(
         &mut self,
         rx: Rx,
@@ -231,7 +237,7 @@ impl Inner {
         #[cfg(packet_datapath)]
         if self.local_owner {
             self.protocol.local_pending.push(id);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             self.pin_local_tcp(source.src.ip());
             if let Some(tcp) = &self.custody.local_tcp {
                 *tcp.lock().entry((source.src, source.dst)).or_default() += 1;

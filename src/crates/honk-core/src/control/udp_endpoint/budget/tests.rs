@@ -1,6 +1,5 @@
 use super::*;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
-use std::hash::{BuildHasherDefault, DefaultHasher};
 
 #[test]
 fn static_price_is_the_exact_root_debit_and_zero_is_not_admission() {
@@ -35,7 +34,10 @@ fn static_price_is_the_exact_root_debit_and_zero_is_not_admission() {
     assert!(PoolMemory::static_bytes_for(usize::MAX).is_none());
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    target_pointer_width = "64"
+))]
 #[test]
 fn large_capture_udp_is_price_limited_and_starts_without_map_entries() {
     if crate::test_support::run_exact_in_child(
@@ -78,6 +80,8 @@ fn large_capture_udp_is_price_limited_and_starts_without_map_entries() {
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[test]
 fn shard_peak_covers_replacements_and_unconsumed_vacancies() {
+    use std::hash::{BuildHasherDefault, DefaultHasher};
+
     if crate::test_support::run_exact_in_child(
         "HONK_SHARD_PEAK_CHILD",
         "control::udp_endpoint::budget::tests::shard_peak_covers_replacements_and_unconsumed_vacancies",

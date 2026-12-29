@@ -118,7 +118,7 @@ async fn blocking_protect_releases_workers_and_rejects_a_late_fd() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn purpose_reaches_only_the_admitted_socket_and_app_refusal_is_final() {
     use crate::proxy::{PacketOutbound, SocketPurpose, TcpOutbound, direct::DirectHandler};
@@ -231,6 +231,15 @@ async fn purpose_reaches_only_the_admitted_socket_and_app_refusal_is_final() {
     assert!(has_socket_protection_error(
         &AppDirect.scope(udp()).await.err().unwrap()
     ));
+    assert!(has_socket_protection_error(
+        &AppDirect.scope(prepare()).await.err().unwrap()
+    ));
+    // A daemon can bind without a protector. Unprivileged hosts may deny SO_MARK.
+    let candidate = prepare().await.unwrap().unwrap();
+    let actual = socket2::SockRef::from(candidate.socket()).mark().unwrap();
+    assert_eq!(candidate.verified_for(&generation), actual == bypass_mark());
+    advance_network_epoch();
+    assert!(!candidate.verified_for(&generation));
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use super::physical::DirectFallback;
 use super::physical::{RemoteAccounting, WorkerRemote, wait_for_worker_close};
 use super::*;
@@ -43,13 +43,15 @@ impl<'a> WorkerTcp<'a> {
         &'b mut self,
         copy_credit: MemoryReservation,
         meter: Option<&'b crate::observe::meter::CoreFlowMeter>,
-        #[cfg(target_os = "linux")] direct_fallback: Option<DirectFallback<'b>>,
+        #[cfg(any(target_os = "linux", target_os = "android"))] direct_fallback: Option<
+            DirectFallback<'b>,
+        >,
     ) -> WorkerRemote<'b> {
         WorkerRemote {
             accounting: &mut self.remote,
             copy_credit,
             meter,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             direct_fallback,
         }
     }
@@ -239,7 +241,7 @@ impl WorkerDirect {
                 Some(DirectOutcome::Cancelled) => break RelayCompletion::Closed,
                 Some(DirectOutcome::Fallback(socket)) if !update.attached => {
                     if closing {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         self.stats.record_direct_attach_fallback(false);
                         break RelayCompletion::Closed;
                     }
@@ -366,7 +368,7 @@ impl WorkerDirect {
         socket: std::net::TcpStream,
         close: Option<&'a Arc<CloseSignal>>,
     ) -> io::Result<impl Future<Output = RelayCompletion> + Send + 'a> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let direct_fallback = DirectFallback::new(&self.stats);
         let copy_credit = local
             .reserve(crate::control::netstack::remote::LOOKAHEAD_MEMORY)
@@ -385,7 +387,7 @@ impl WorkerDirect {
                 accounting: &mut accounting,
                 copy_credit,
                 meter,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 direct_fallback: Some(direct_fallback),
             };
             let relay =
@@ -523,7 +525,7 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn tracker_claim_between_close_poll_and_tun_eof_keeps_permit() {
         use crate::control::direct_io::tcp::tests::{

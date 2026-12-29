@@ -1063,12 +1063,15 @@ fn restart_self(exe_path: &Path) -> anyhow::Result<()> {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            #[cfg(target_os = "linux")]
+            // linux/close_range.h. Bionic exposes the syscall but not the flag in libc.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if libc::syscall(
                 libc::SYS_close_range,
                 3usize,
                 libc::c_uint::MAX as usize,
-                libc::CLOSE_RANGE_CLOEXEC,
+                CLOSE_RANGE_CLOEXEC,
             ) == 0 {
                 return Ok(());
             }

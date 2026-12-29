@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use honk_datapath::ScopeId;
 use honk_datapath::buffer::{FrameConfig, FrameLease, FrameLedger, TxClass};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use honk_netstack::wire::icmp::Quote;
 use honk_netstack::{
     AcceptOpts, Config, CongestionControl, DropReason, FlowId, MemoryBudget, MemoryReservation,
@@ -33,7 +33,7 @@ use tokio::sync::Notify;
 
 use super::sockets;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod burst;
 #[cfg(packet_datapath)]
 mod device;
@@ -43,11 +43,11 @@ use device::CAPTURE_CONTROL_FRAMES;
 pub use device::capture_scope_with_output;
 #[cfg(packet_datapath)]
 pub(in crate::control) mod direct_reply;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod fragment_peer;
 #[cfg(packet_datapath)]
 pub(crate) mod local;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod physical;
 mod realm;
 mod realm_receive;
@@ -55,14 +55,14 @@ mod slot_index;
 use slot_index::SlotIndex;
 #[cfg(packet_datapath)]
 pub(in crate::control) mod remote;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use self::{
     auxiliary::auxiliary_scope,
     physical::{CAPTURE_WIDE_BULK_FRAMES, PhysicalPacket, RealmRxBatch, SCOPE_BULK_TIERS},
     realm::{capture_realm_for_workers, capture_tun_realm},
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn congestion_control(
     cc: honk_config::datapath::TcpCongestionControl,
 ) -> CongestionControl {
@@ -73,20 +73,23 @@ pub(crate) fn congestion_control(
 }
 #[cfg(packet_datapath)]
 pub(in crate::control) use self::remote::{RemoteCounters, RemoteProgress};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(in crate::control) use self::source::gateway::GatewayDnsQuery;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use self::{
     fragment_peer::FragmentPeer,
     physical::{PeerCapacity, PeerTables, PhysicalState, Reassembled, output_obligation},
 };
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 pub(crate) use realm::capture_realm;
 use realm::{HalfOpenHold, RealmResources};
 pub(crate) use realm::{PacketRealm, PacketRealmPlan, TcpClaim};
 
 mod auxiliary;
-#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "packet-ebpf"
+))]
 mod host;
 use auxiliary::Auxiliary;
 pub(crate) use auxiliary::AuxiliaryWork;
@@ -117,7 +120,7 @@ const BATCH: usize = 64;
 // Budget refunds in another scope have no protocol event in this Stack.
 const READINESS_FALLBACK: std::time::Duration = std::time::Duration::from_millis(100);
 
-#[cfg(all(target_os = "linux", test))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), test))]
 pub(crate) fn capture_scope(
     mtu: u32,
     realms: usize,
@@ -228,7 +231,7 @@ impl DirectRelayFence {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) async fn join_closed(&self) {
         loop {
             let notified = self.changed.notified();
@@ -239,7 +242,7 @@ impl DirectRelayFence {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) async fn close_and_join(&self) {
         self.close();
         self.join_closed().await;
@@ -317,7 +320,7 @@ struct FlowSlot {
     close_pending: bool,
     retiring: bool,
     outputs: usize,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     peer_cell: Option<usize>,
     rx: Option<Waker>,
     tx: Option<Waker>,
@@ -344,7 +347,7 @@ impl FlowSlot {
             close_pending: false,
             retiring: false,
             outputs: 0,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             peer_cell: None,
             rx: None,
             tx: None,
@@ -490,9 +493,12 @@ struct Inner {
     custody: Custody,
     #[cfg(packet_datapath)]
     tun_payload: Option<Box<honk_netstack::TcpPayload>>,
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        feature = "packet-ebpf"
+    ))]
     host_process: Option<host::HostProcessBinding>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     local_peers: Option<local::LocalPeers>,
     local_owner: bool,
     output_waker: Option<Waker>,
@@ -514,7 +520,7 @@ impl std::ops::DerefMut for Inner {
 }
 
 struct ProtocolCore {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     physical: PhysicalState,
     #[cfg(packet_datapath)]
     local_pending: Vec<FlowId>,
@@ -566,7 +572,7 @@ struct ScopeFrameLayout {
     control_frame_size: usize,
     max_slots: usize,
     aliases: usize,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     peer_capacity: PeerCapacity,
     metadata_bytes: usize,
     storage_bytes: usize,
@@ -588,7 +594,7 @@ impl ScopeFrameLayout {
             .max_slots
             .checked_add(frames)
             .ok_or_else(|| invalid("flow retention capacity overflow"))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let peer_capacity = PeerCapacity::new(aliases, frames, _worker, _workers, _capture)?;
         let config = FrameConfig {
             base_address: 0,
@@ -615,7 +621,7 @@ impl ScopeFrameLayout {
         let metadata_bytes = aliases
             .checked_mul(size_of::<Option<FlowSlot>>())
             .and_then(|n| n.checked_add(SlotIndex::bytes(limits.max_slots, aliases)?));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let metadata_bytes =
             metadata_bytes.and_then(|n| n.checked_add(peer_capacity.bytes(frames)?));
         let metadata_bytes = metadata_bytes
@@ -630,7 +636,7 @@ impl ScopeFrameLayout {
             control_frame_size,
             max_slots: limits.max_slots,
             aliases,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             peer_capacity,
             metadata_bytes,
             storage_bytes,
@@ -655,7 +661,7 @@ impl ScopeFrameLayout {
                 }))
                 .collect(),
             output_peers: (0..frame_count).map(|_| None).collect(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             physical: PeerTables::new(self),
             source_work: Sources::new(self.aliases),
             queue: (0..frame_count).map(|_| None).collect(),
@@ -668,7 +674,7 @@ impl ScopeFrameLayout {
 struct ScopeFrames {
     frames: Box<[Option<Box<[u8]>>]>,
     output_peers: Box<[Option<IpAddr>]>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     physical: PeerTables,
     source_work: Sources,
     queue: Box<[Option<Queued>]>,
@@ -676,7 +682,7 @@ struct ScopeFrames {
     slot_index: SlotIndex,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl ScopeFrames {
     fn exchange(mut self, inner: &mut Inner) -> Self {
         // Keep the original frame bytes. The closed capture gate guarantees there is no lease.
@@ -855,7 +861,7 @@ impl PacketScope {
             return Err(invalid("output capacity is below logical MTU"));
         }
         let layout = ScopeFrameLayout::new(limits, frame_size, worker, workers, capture)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let fragment_slots = if capture && worker == 0 { 80 } else { 0 };
         let metadata_bytes = size_of::<Shared>()
             .checked_add(2 * size_of::<usize>())
@@ -867,7 +873,7 @@ impl PacketScope {
                         .checked_mul(size_of::<Option<(FlowId, HalfOpenHold)>>())?,
                 )
             });
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let metadata_bytes = metadata_bytes
             .and_then(|n| n.checked_add(fragment_slots * size_of::<Option<FragmentPeer>>()));
         let metadata_bytes = metadata_bytes
@@ -937,7 +943,7 @@ impl PacketScope {
                     finished: false,
                 },
                 protocol: ProtocolCore {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     physical: PhysicalState::new(frames.physical, fragment_slots),
                     #[cfg(packet_datapath)]
                     local_pending: Vec::new(),
@@ -977,9 +983,12 @@ impl PacketScope {
                 },
                 #[cfg(packet_datapath)]
                 tun_payload: None,
-                #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    feature = "packet-ebpf"
+                ))]
                 host_process: None,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 local_peers: None,
                 local_owner: false,
                 output_waker: None,
@@ -1100,7 +1109,10 @@ impl PacketScope {
                 if inner.custody.source_work.is_host() {
                     return Rx::Dropped(DropReason::NotForUs);
                 }
-                #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    feature = "packet-ebpf"
+                ))]
                 if inner.host_process.is_some() {
                     return self
                         .receive_process(inner, packet, RxMeta::VERIFY, now, |_| true)
@@ -1148,7 +1160,10 @@ impl PacketScope {
                     return (Rx::Dropped(DropReason::NotForUs), Default::default());
                 }
                 let pending = check_output && inner.pending_source_output(packet_source(packet));
-                #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    feature = "packet-ebpf"
+                ))]
                 if inner.host_process.is_some() {
                     return self.receive_process(inner, packet, meta, now, |source| {
                         on_source(source, pending)
@@ -1167,7 +1182,7 @@ impl PacketScope {
     }
 
     pub(crate) fn retains_source(&self, address: IpAddr) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(local) = self.0.local.get()
             && local.retains_source(address)
         {
@@ -1178,12 +1193,12 @@ impl PacketScope {
             return true;
         }
         let Some(inner) = state.active() else {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             return state
                 .resources
                 .as_ref()
                 .is_some_and(|r| r.retains_tcp_source_on(self.worker(), address));
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             return false;
         };
         inner.protocol.retains_source(address)
@@ -1241,7 +1256,10 @@ impl PacketScope {
             .unwrap_or((Rx::Dropped(DropReason::Stale), Default::default()))
     }
 
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        feature = "packet-ebpf"
+    ))]
     fn receive_process(
         &self,
         inner: &mut Inner,
@@ -1304,7 +1322,10 @@ impl PacketScope {
                     return None;
                 }
                 let process = pending.as_ref().and_then(|slot| slot.process);
-                #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    feature = "packet-ebpf"
+                ))]
                 if inner.host_process.is_some() && process.is_none() {
                     stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
                     return None;
@@ -2017,7 +2038,7 @@ impl Inner {
                 .expect("queued frame owns storage");
             self.exported_cpu[usize::from(queued.class == TxClass::Bulk)] += 1;
             *output = Some(OutputLease {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 local_peer: scope
                     .0
                     .local
@@ -2025,7 +2046,7 @@ impl Inner {
                     .and_then(|_| self.physical.tables.holds.get_mut(index)?.take()),
                 tx: queued.tx,
                 owner: OutputOwner {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     local_peer: None,
                     scope: scope.clone(),
                     queued: Some(queued.into()),
@@ -2113,7 +2134,7 @@ impl Inner {
     fn install(
         &mut self,
         lease: FrameLease,
-        #[cfg(target_os = "linux")] obligation: Option<Quote>,
+        #[cfg(any(target_os = "linux", target_os = "android"))] obligation: Option<Quote>,
         tx: Transmit,
         class: TxClass,
         target: OutputTarget,
@@ -2122,7 +2143,7 @@ impl Inner {
         let index = self.index(lease);
         let queued = self.submit_output(lease, tx, class, target.slot)?;
         self.output_peers[index] = Some(target.address);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.retain_output(index, target, obligation, _fragment);
         Ok(queued)
     }
@@ -2141,7 +2162,7 @@ impl Inner {
         let target = self
             .output_target(tx.flow, bytes)
             .expect("stack output has IP addresses");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let obligation = if target.slot.is_none() {
             output_obligation(bytes, fragment)
         } else {
@@ -2150,7 +2171,7 @@ impl Inner {
         let queued = self
             .install(
                 lease,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 obligation,
                 tx,
                 class,
@@ -2159,15 +2180,15 @@ impl Inner {
             )
             .expect("reserved complete output frame");
         self.push(queued);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if target.slot.is_none() {
             self.refresh_local_pending();
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     fn note_empty_output_class(&mut self, class: TxClass) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.refresh_local_pending();
         // The CPU prefix and this protocol class were both checked by the same owner.
         // Only advance() can service a newly pending close.
@@ -2182,7 +2203,7 @@ impl Inner {
     fn release(&mut self, queued: QueuedOwner) {
         let index = self.index(queued.lease);
         let _destination = self.output_peers[index].take();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             self.unpin_gateway_output(index, queued.flow, _destination);
             if let Some(peer) = self.physical.tables.holds.get_mut(index) {
@@ -2248,7 +2269,7 @@ impl Inner {
                 .ledger
                 .cancel_tx(lease)
                 .expect("unused output reservation");
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             self.refresh_local_pending();
             false
         }
@@ -2307,7 +2328,7 @@ impl Inner {
                 }
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.reap_peers();
     }
 
@@ -2387,7 +2408,7 @@ impl Inner {
             for grant in &mut self.protocol.half_open {
                 grant.take();
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             self.reap_peers();
             self.protocol.ledger.close();
         }
@@ -2542,7 +2563,7 @@ impl Drop for PacketOwner {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
 #[allow(
     clippy::large_enum_variant,
     reason = "boxing the original frame owner would allocate for every generated packet"
@@ -2555,16 +2576,16 @@ pub(crate) enum MaterializedOutput {
     Packet(DirectOutput),
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
 pub(crate) struct DirectOutput {
     pub(crate) owner: OutputOwner,
     pub(crate) l3_len: usize,
     pub(crate) csum: honk_netstack::TxCsum,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) path: Option<crate::xdp::ReturnPath>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) ipv6: bool,
-    #[cfg(all(target_os = "linux", test))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), test))]
     pub(crate) destination: IpAddr,
 }
 
@@ -2584,12 +2605,12 @@ pub struct PacketDriver {
 }
 
 impl PacketDriver {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn scope(&self) -> ScopeId {
         self.scope.scope()
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn worker(&self) -> usize {
         self.scope.worker()
     }
@@ -2599,14 +2620,14 @@ impl PacketDriver {
         self.deadline
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(crate) fn protocol_deadline(&self) -> Option<Instant> {
         // A deadline shared with the credit retry is not an independent protocol witness.
         self.deadline.filter(|&due| self.fallback != Some(due))
     }
 
     /// Complete CPU service for startup-only driving and realms using the CPU/SG path.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn service(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
         let more = self.begin(now, Some(cx), |inner| inner.fill(now));
         self.finish_turn(cx, now);
@@ -2614,7 +2635,7 @@ impl PacketDriver {
     }
 
     /// Advance timers and pending closes before a bounded direct-output turn.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn begin_turn(&mut self, now: Instant) {
         self.begin(now, None, |inner| {
             inner.turn_needs_scan.get_or_insert([false; 2]);
@@ -2751,7 +2772,7 @@ impl PacketDriver {
     }
 
     /// Emit into an already-reserved L3 frame, only after older CPU work of this class.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn materialize_into(
         &mut self,
         now: Instant,
@@ -2825,7 +2846,7 @@ impl PacketDriver {
             .inner
             .output_target(tx.flow, &packet[..tx.len])
             .map_err(io::Error::other)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let obligation = if target.slot.is_none() {
             output_obligation(&packet[..tx.len], fragment)
         } else {
@@ -2833,7 +2854,7 @@ impl PacketDriver {
         };
         let queued = reservation.inner.install(
             lease,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             obligation,
             tx,
             class,
@@ -2841,7 +2862,7 @@ impl PacketDriver {
             fragment,
         )?;
         reservation.lease = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let (path, local_peer) = {
             let index = reservation.inner.index(lease);
             if target.slot.is_none() {
@@ -2873,7 +2894,7 @@ impl PacketDriver {
         drop(shared);
         Ok(MaterializedOutput::Packet(DirectOutput {
             owner: OutputOwner {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 local_peer: local_peer.map(crate::xdp::worker::PeerHold::into_pin),
                 scope: self.scope.clone(),
                 queued: Some(queued.into()),
@@ -2881,17 +2902,17 @@ impl PacketDriver {
             },
             l3_len: tx.len,
             csum: tx.csum,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             path,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             ipv6: target.address.is_ipv6(),
-            #[cfg(all(target_os = "linux", test))]
+            #[cfg(all(any(target_os = "linux", target_os = "android"), test))]
             destination: target.address,
         }))
     }
 
     /// `PacketScope::poll_outputs_class` for the driving device, without `Shared::with`.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn poll_outputs_class(
         &mut self,
         cx: &mut Context<'_>,
@@ -2942,14 +2963,14 @@ impl Drop for PacketDriver {
 /// An immutable local output capability, not an AF_XDP completion descriptor.
 /// Dropping/releasing it means the actual consumer has finished I/O or explicitly disposed it.
 pub struct OutputLease {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     local_peer: Option<crate::xdp::worker::PeerHold>,
     tx: Transmit,
     owner: OutputOwner,
 }
 
 pub(crate) struct OutputOwner {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) local_peer: Option<crate::xdp::worker::PeerPin>,
     scope: PacketScope,
     queued: Option<QueuedOwner>,
@@ -2962,7 +2983,7 @@ impl OutputLease {
             .cpu_bytes(self.tx.len)
             .expect("CPU output storage")
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn transmit(&self) -> Transmit {
         self.tx
     }
@@ -2970,7 +2991,7 @@ impl OutputLease {
     pub(crate) fn host_return(&self) -> Option<honk_ebpf_common::host::HostSourceFacts> {
         self.owner.host_return()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn peer_hold(&self) -> Option<crate::xdp::worker::PeerHold> {
         if self.owner.scope.0.local.get().is_some() {
             return self.local_peer.clone();
@@ -2998,15 +3019,15 @@ impl OutputLease {
         drop(self);
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn into_owner(self) -> OutputOwner {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let mut owner = self.owner;
             owner.local_peer = self.local_peer.map(crate::xdp::worker::PeerHold::into_pin);
             owner
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         self.owner
     }
 
@@ -3018,7 +3039,7 @@ impl OutputLease {
         let mut owners: [Option<&mut OutputOwner>; BATCH] = std::array::from_fn(|_| None);
         for (owner, output) in owners.iter_mut().zip(outputs.iter_mut()) {
             *owner = output.take().map(|output| {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 output.local_peer.take();
                 &mut output.owner
             });
@@ -3310,7 +3331,7 @@ impl DatagramSender {
         if self.packet_source.is_none() && inner.custody.source_work.is_host() {
             return Err(invalid("Host output requires original source"));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(peer) = self.packet_source.as_ref().and_then(SourceWork::peer) {
             inner.remember_peer(peer);
         }

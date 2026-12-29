@@ -17,7 +17,7 @@ enum AsIsExchangeError {
         #[source]
         source: std::io::Error,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[error("apply asis UDP bypass mark: {source}")]
     BypassMark {
         #[source]
@@ -47,7 +47,7 @@ async fn new_asis_socket(destination: SocketAddr) -> anyhow::Result<tokio::net::
     socket
         .set_nonblocking(true)
         .map_err(|source| AsIsExchangeError::Nonblocking { source })?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if !admission.uses_protector() {
         honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())
             .map_err(|source| AsIsExchangeError::BypassMark { source })?;

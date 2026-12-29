@@ -1,7 +1,7 @@
 use super::*;
 mod chain_membership;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn missing_gateway_reload_capability_fails_required_auxiliary() {
     let mut backend = crate::ebpf::mock::MockEbpfBackend::new();

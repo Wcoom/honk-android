@@ -16,7 +16,7 @@ mod retirement;
 mod startup;
 pub(crate) use startup::start_backend;
 pub mod userspace;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use crate::xdp::gateway::GatewayPublisher;
 pub use retirement::*;
 #[cfg(feature = "legacy-tc")]
@@ -526,7 +526,7 @@ pub trait PolicyBackend: DomainProjectionSink {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn gateway_reload(&mut self) -> Option<&mut dyn userspace::GatewayReload> {
         None
     }
@@ -537,7 +537,7 @@ pub trait PolicyBackend: DomainProjectionSink {
     }
 
     /// Install or unregister the Linux packet gateway's publisher.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn install_gateway(
         &mut self,
         _gateway: Option<std::sync::Arc<GatewayPublisher>>,
@@ -550,7 +550,7 @@ pub trait PolicyBackend: DomainProjectionSink {
     }
 
     /// Finish startup only for the installed publisher and the admitted policy.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn activate_gateway_start(
         &mut self,
         _publisher: &std::sync::Arc<GatewayPublisher>,

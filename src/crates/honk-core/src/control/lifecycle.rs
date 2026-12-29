@@ -248,7 +248,7 @@ impl ControlPlane {
             self.tcp_sniff_neg_cache.clone(),
         ));
         tasks.push(self.connection_pool.spawn_janitor());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         tasks.push(tokio::spawn(super::runtime::run_tcp_admission_scaler(
             self.concurrency_limit.clone(),
             self.resource_budget,

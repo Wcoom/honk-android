@@ -59,19 +59,19 @@ async fn flush<S: DomainProjectionSink + ?Sized>(
     after_snapshot: impl FnOnce(),
 ) {
     let now = Instant::now();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let gateway;
     let batch = {
         let mut state = projection.state.lock();
         state.expire(now);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             gateway = state.gateway_bank.clone();
         }
         state.projects_tc_domain_map.then(|| state.batch(now))
     };
     after_snapshot();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(bank) = gateway {
         for _ in 0..32 {
             let Some((fill, work)) = bank.take_fill() else {

@@ -603,12 +603,12 @@ async fn vision_idle_cut_reports_only_accepted_uplink_plus_sniffed_bytes() {
     .expect("Vision cutoff fixture stalled");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn send_window(socket: &socket2::Socket) -> u32 {
     use std::os::fd::AsRawFd as _;
 
     // SAFETY: tcp_info is an integer-only C struct with a valid zero value.
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut info: linux_raw_sys::net::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
     // SAFETY: the borrowed socket and both writable buffers outlive this synchronous call.
     let result = unsafe {
@@ -616,25 +616,25 @@ fn send_window(socket: &socket2::Socket) -> u32 {
             socket.as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_INFO,
-            (&mut info as *mut libc::tcp_info).cast(),
+            (&mut info as *mut linux_raw_sys::net::tcp_info).cast(),
             &mut len,
         )
     };
     assert_eq!(result, 0, "TCP_INFO: {}", std::io::Error::last_os_error());
-    let field_end = std::mem::offset_of!(libc::tcp_info, tcpi_snd_wnd)
+    let field_end = std::mem::offset_of!(linux_raw_sys::net::tcp_info, tcpi_snd_wnd)
         + std::mem::size_of_val(&info.tcpi_snd_wnd);
     assert!(len as usize >= field_end, "TCP_INFO lacks the send window");
     info.tcpi_snd_wnd
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn wait_for_send_window(socket: &socket2::Socket, closed: bool) {
     while (send_window(socket) == 0) != closed {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn vision_error_returns_while_framed_proxy_shutdown_is_pending() {
     let _lock = TEST_LOCK.lock().await;

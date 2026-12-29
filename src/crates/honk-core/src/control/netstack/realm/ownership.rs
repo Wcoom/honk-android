@@ -145,7 +145,7 @@ impl OwnershipDir {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn prepare_wide(
         &self,
         budget: &Arc<MemoryBudget>,
@@ -188,7 +188,7 @@ impl OwnershipDir {
         true
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(super) fn capacity(&self) -> usize {
         self.shards[0].read().buckets.len() * self.stripes
     }
@@ -498,7 +498,7 @@ impl PacketRealm {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[test]
 fn wide_directory_refuses_an_inactive_or_uneven_stripe() {
     let budget = MemoryBudget::new(4096);

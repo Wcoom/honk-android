@@ -992,7 +992,11 @@ impl ControlPlaneHandle {
                     dial.await
                 };
                 let raced = race(&plan, dial_deadline, cold_urltest, &observation).await;
-                #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+                #[cfg(all(
+                    test,
+                    feature = "embedded",
+                    any(target_os = "linux", target_os = "android")
+                ))]
                 crate::control::packet_endpoint::tests::tcp_budget::bare::after_race(original_dst)
                     .await;
                 if held.is_some()
@@ -1261,7 +1265,7 @@ impl ControlPlaneHandle {
                     first_response: None,
                     on_transfer: None,
                 };
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 let mut direct_fallback = None;
                 #[cfg(packet_datapath)]
                 let (flow, proxy_stream) = if let Some(worker) = worker.as_deref_mut() {
@@ -1273,7 +1277,7 @@ impl ControlPlaneHandle {
                         flow_meter.is_some(),
                         close_signal.as_ref(),
                         || {
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
                             {
                                 direct_fallback = Some(physical::DirectFallback::new(&self.stats));
                             }
@@ -1364,7 +1368,7 @@ impl ControlPlaneHandle {
                         worker.remote(
                             copy_credit.take().expect("one worker copy reservation"),
                             flow_meter.as_ref(),
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
                             direct_fallback,
                         )
                     });

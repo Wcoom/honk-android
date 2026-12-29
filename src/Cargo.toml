@@ -135,6 +135,7 @@ bytes = "1"
 rand = "0.10"
 lru = "0.19"
 libc = "0.2"
+linux-raw-sys = { version = "0.12.1", default-features = false, features = ["std", "net"] }
 parking_lot = "0.13"
 dashmap = "6"
 libsystemd = "0.7"

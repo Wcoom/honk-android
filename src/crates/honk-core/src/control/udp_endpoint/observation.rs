@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn physical_udp_drop_receipts_keep_origin_and_gap_through_retirement() {
         use crate::observe::vocab::Network;

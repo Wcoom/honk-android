@@ -212,20 +212,17 @@ fn worker_wait_preserves_precision_and_bounds() {
     assert_eq!(ceil_millis(Some(beyond_limit)), i32::MAX);
     assert_eq!(ceil_millis(Some(Duration::MAX)), i32::MAX);
     assert_eq!(ceil_millis(None), -1);
-    #[cfg(target_os = "linux")]
-    {
-        assert_eq!(kernel_timeout(None), None);
-        assert_eq!(kernel_timeout(Some(Duration::ZERO)), Some([0, 0]));
-        assert_eq!(kernel_timeout(Some(interval)), Some([0, 345_678]));
-        assert_eq!(
-            kernel_timeout(Some(Duration::from_secs(1) + interval)),
-            Some([1, 345_678])
-        );
-        assert_eq!(
-            kernel_timeout(Some(Duration::MAX)),
-            Some([2_147_483, 647_000_000])
-        );
-    }
+    assert_eq!(kernel_timeout(None), None);
+    assert_eq!(kernel_timeout(Some(Duration::ZERO)), Some([0, 0]));
+    assert_eq!(kernel_timeout(Some(interval)), Some([0, 345_678]));
+    assert_eq!(
+        kernel_timeout(Some(Duration::from_secs(1) + interval)),
+        Some([1, 345_678])
+    );
+    assert_eq!(
+        kernel_timeout(Some(Duration::MAX)),
+        Some([2_147_483, 647_000_000])
+    );
     let now = Instant::now();
     let mut counts = WaitEdges::default();
     let due = now + interval;
@@ -291,7 +288,6 @@ fn fixed_watch_capacity_includes_wake_and_follows_fd_owners() {
     assert_eq!(budget.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn wake_oom_refunds_epoll_and_closes_the_descriptor() {
     // Isolate /proc/self/fd from concurrent tests opening sockets and rings.

@@ -167,7 +167,7 @@ pub(super) struct DesiredState {
     /// cache-hit hints can detect owner changes without taking the state lock.
     pub(super) structure: Arc<AtomicU64>,
     pub(super) projects_tc_domain_map: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) gateway_bank: Option<Arc<super::GatewayDnsBank>>,
 }
 
@@ -193,19 +193,19 @@ impl DesiredState {
             eviction_order: BinaryHeap::new(),
             structure: Arc::new(AtomicU64::new(0)),
             projects_tc_domain_map,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             gateway_bank: None,
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn close_gateway_dns(&mut self) -> Option<Arc<super::GatewayDnsBank>> {
         let bank = self.gateway_bank.take()?;
         bank.close();
         Some(bank)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn gateway_fact(
         &self,
         ip: IpAddr,
@@ -217,7 +217,7 @@ impl DesiredState {
             .map(|until| (bitmap, until))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn gateway_expiry(
         &self,
         key: IpAddr,
@@ -238,7 +238,7 @@ impl DesiredState {
         (now < until).then_some(until)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn fact_expiry(&self, owners: &IpOwners) -> Option<Instant> {
         owners
             .members
@@ -256,7 +256,7 @@ impl DesiredState {
         if snapshot.generation() <= self.snapshot.generation() {
             return snapshot.generation() == self.snapshot.generation();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         debug_assert!(
             self.gateway_bank.is_none(),
             "gateway authority must be withdrawn before rebuilding"
@@ -360,7 +360,7 @@ impl DesiredState {
                 .expect("refreshed projection owner disappeared");
             let key = Arc::clone(key);
             let shortened = expires_at < owner.expires_at;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let before = shortened.then(|| self.gateway_before(owner.ips.iter().copied(), now));
             let owner = self.owners[family]
                 .get_mut(domain)
@@ -379,7 +379,7 @@ impl DesiredState {
                     sequence,
                 }));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if let Some(before) = before {
                 self.revoke_weakened(before, now);
             }
@@ -410,7 +410,7 @@ impl DesiredState {
                 None => (Arc::<str>::from(domain), self.snapshot.bitmap_for(domain)),
             },
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let before = match &existing {
             Some((_, _, removed, added)) => {
                 let owner = &self.owners[family][domain];
@@ -500,7 +500,7 @@ impl DesiredState {
                 .push(Reverse((sequence, family, Arc::clone(&owner_key))));
         }
         self.recompute_ips(affected, now);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.revoke_weakened(before, now);
         self.compact_owner_heaps_if_needed();
         if self.owner_count() <= self.capacity {
@@ -536,7 +536,7 @@ impl DesiredState {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn gateway_before(
         &self,
         ips: impl Iterator<Item = IpAddr>,
@@ -548,7 +548,7 @@ impl DesiredState {
         ips.map(|ip| (ip, self.gateway_fact(ip, now))).collect()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn revoke_weakened(
         &self,
         before: Vec<(IpAddr, Option<(DomainRouting, Instant)>)>,
@@ -565,7 +565,7 @@ impl DesiredState {
     }
 
     fn remove_owner(&mut self, family: usize, domain: &str, now: Instant, _revoke: bool) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let before = _revoke.then(|| {
             self.gateway_before(
                 self.owners[family]
@@ -590,7 +590,7 @@ impl DesiredState {
             }
         }
         self.recompute_ips(owner.ips, now);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(before) = before {
             self.revoke_weakened(before, now);
         }
@@ -606,7 +606,7 @@ impl DesiredState {
             let evicted = if let Some(next) = next {
                 insert_bounded(&mut self.desired, &mut self.zero_ips, ip, next).map(
                     |(victim, _bitmap)| {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         if victim != ip
                             && let Some(bank) = &self.gateway_bank
                             && let Some(row) = _bitmap.kernel()
@@ -838,7 +838,7 @@ impl DesiredState {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn gateway_fact_weakened(
     before: Option<(DomainRouting, Instant)>,
     after: Option<(DomainRouting, Instant)>,

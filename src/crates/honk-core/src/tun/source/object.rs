@@ -449,7 +449,7 @@ impl Object {
                 libc::getsockopt(
                     socket.as_raw_fd(),
                     libc::SOL_SOCKET,
-                    libc::SO_COOKIE,
+                    linux_raw_sys::net::SO_COOKIE as i32,
                     (&mut cookie as *mut u64).cast(),
                     &mut len,
                 )

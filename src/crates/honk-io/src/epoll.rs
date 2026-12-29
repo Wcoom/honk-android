@@ -1,9 +1,7 @@
 //! A single-threaded wait set with independently owned registration and wake handles.
 
 use honk_netstack::{MemoryBudget, MemoryReservation};
-#[cfg(target_os = "linux")]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -280,7 +278,6 @@ pub struct Poller {
     pub wake: Arc<WakeFd>,
     watch_limit: usize,
     fixed_watches: RefCell<Vec<RawFd>>,
-    #[cfg(target_os = "linux")]
     pwait2_unavailable: Cell<bool>,
     _owner: PhantomData<*mut ()>,
 }
@@ -303,7 +300,6 @@ impl Poller {
             wake: Arc::new(wake),
             watch_limit: max_external_watches,
             fixed_watches: RefCell::new(fixed),
-            #[cfg(target_os = "linux")]
             pwait2_unavailable: Cell::new(false),
             _owner: PhantomData,
         })
@@ -381,7 +377,6 @@ impl Poller {
         events: &mut [libc::epoll_event],
         left: Option<Duration>,
     ) -> io::Result<usize> {
-        #[cfg(target_os = "linux")]
         if !self.pwait2_unavailable.get() {
             use std::ptr;
             let count = events.len() as i32;
@@ -430,7 +425,6 @@ fn validate_events(events: &[libc::epoll_event]) -> io::Result<()> {
 }
 
 // The raw Linux ABI uses two signed 64-bit fields regardless of libc's time_t.
-#[cfg(target_os = "linux")]
 fn kernel_timeout(left: Option<Duration>) -> Option<[i64; 2]> {
     left.map(|d| {
         let d = d.min(Duration::from_millis(i32::MAX as u64));

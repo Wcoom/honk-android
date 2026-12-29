@@ -282,7 +282,11 @@ fn remove_stale_temporaries(sources: Option<&SourceUpdate>, config_path: &Path) 
     }
 }
 
-#[cfg(all(test, target_os = "linux", feature = "packet-ebpf"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android"),
+    feature = "packet-ebpf"
+))]
 mod tests {
     use super::*;
 

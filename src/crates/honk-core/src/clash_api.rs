@@ -1715,7 +1715,10 @@ mod sampler_tests {
         assert!(!tracker.is_enabled());
     }
 
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        feature = "packet-ebpf"
+    ))]
     #[test]
     #[ignore = "requires real SO_MARK in the disposable VM; run via just test-netns"]
     fn netns_tun_listener_marks_accepted_sockets() {

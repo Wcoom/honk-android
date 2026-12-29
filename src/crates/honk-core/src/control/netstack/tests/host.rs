@@ -309,7 +309,7 @@ async fn host_cpu_and_generated_udp_fragments_keep_original_source_after_sender_
     driver.finish_turn(&mut context(), now);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_scatter_keeps_udp_source_behind_cpu_prefix_until_the_last_write() {
     let now = Instant::now();

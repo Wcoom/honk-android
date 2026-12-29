@@ -1,7 +1,7 @@
 //! End-to-end tests that exercise an attached native listener or configuration coordinator.
 
 mod dns;
-#[cfg(all(feature = "clash-api", target_os = "linux"))]
+#[cfg(all(feature = "clash-api", any(target_os = "linux", target_os = "android")))]
 mod fatal;
 pub(crate) mod source_administration;
 

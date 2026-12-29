@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 
 fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     let path = directory.join("config.dae");
@@ -35,7 +34,7 @@ fn admit_with_limits(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn tun_offline_admission_uses_the_runtime_policy_validator() {
     use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
@@ -860,6 +859,39 @@ fn cached_presence_and_rebased_active_semantics_are_both_required() {
 }
 
 #[test]
+fn a_node_two_cached_subscriptions_serve_is_admitted_once() {
+    const SHARED: &str = "socks5://127.0.0.1:1080#shared";
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(
+        temp.path(),
+        "subscription {\n first: 'https://example.invalid/first'\n second: 'https://example.invalid/second'\n}",
+    );
+    let mut active = loaded.config.clone();
+    let [first, second] = &loaded.config.subscriptions[..] else {
+        panic!("two subscriptions");
+    };
+    for subscription in [first, second] {
+        cache_body(Path::new(&active.global.data_dir), subscription, SHARED);
+    }
+    let owners = |active: &Config| {
+        admit(loaded.clone(), active)
+            .unwrap()
+            .config
+            .nodes
+            .iter()
+            .filter(|node| node.name == "shared")
+            .map(|node| node.subscription_id.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(owners(&active), [first.id]);
+
+    active.nodes.extend(
+        parse_subscription_content_with_diagnostics(second, SHARED, &mut Vec::new()).unwrap(),
+    );
+    assert_eq!(owners(&active), [second.id]);
+}
+
+#[test]
 fn offline_chain_admission_binds_the_effective_provider_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let loaded = fixture(
@@ -1079,30 +1111,4 @@ fn implicit_quic_ech_checks_files_and_only_authorizes_used_paths() {
                 .unwrap()
         );
     }
-}
-
-#[test]
-fn offline_admission_deduplicates_identical_nodes_across_subscriptions() {
-    let temp = tempfile::tempdir().unwrap();
-    let loaded = fixture(
-        temp.path(),
-        "subscription {\n  a: 'https://sub-a.example/nodes'\n  b: 'https://sub-b.example/nodes'\n}",
-    );
-    let data_dir = Path::new(&loaded.config.global.data_dir);
-    let shared_link = "socks5://127.0.0.1:1080#shared";
-    cache_body(data_dir, &loaded.config.subscriptions[0], shared_link);
-    cache_body(data_dir, &loaded.config.subscriptions[1], shared_link);
-
-    let admitted = admit(loaded.clone(), &loaded.config).unwrap();
-    let matches: Vec<_> = admitted
-        .config
-        .nodes
-        .iter()
-        .filter(|node| node.name == "shared")
-        .collect();
-    assert_eq!(matches.len(), 1);
-    assert_eq!(
-        matches[0].subscription_id,
-        Some(loaded.config.subscriptions[0].id)
-    );
 }

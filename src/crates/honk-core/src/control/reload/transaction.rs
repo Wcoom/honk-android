@@ -3,7 +3,7 @@ use super::*;
 use crate::config_diagnostics::DiagnosticUpdate;
 use crate::dns::projection::{PreparedProjectionPublication, RoutingProjectionSnapshot};
 use crate::ebpf::PolicyBackend;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::ebpf::userspace::GatewayReload;
 use crate::mode::{DatapathFlagsHandle, DatapathFlagsPublication};
 use crate::observe::flows::kernel::KernelTraceDictionary;
@@ -42,7 +42,7 @@ fn error_routing_reload(stage: &'static str, error: &dyn std::fmt::Display) {
 #[derive(Clone, Copy)]
 struct GatewayFacts {
     auxiliary: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     dns: bool,
 }
 
@@ -53,7 +53,7 @@ struct ReloadFenceGuard<'a> {
     drain: &'a DrainTracker,
     flags: &'a DatapathFlagsHandle,
     armed: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     gateway: GatewayFacts,
 }
 
@@ -73,7 +73,7 @@ impl Drop for ReloadFenceGuard<'_> {
             #[cfg(packet_datapath)]
             let _start = plane.shutdown_requested.lock_capture_start().ok();
             plane.datapath_healthy.store(false, Release);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if self.gateway.dns {
                 plane.packet_routing_projection().close_gateway_dns();
             }
@@ -542,7 +542,7 @@ impl<'a> Candidate<'a> {
         let auxiliary = plane.ebpf.read().await.has_gateway_auxiliary();
         let gateway = GatewayFacts {
             auxiliary,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             dns: auxiliary
                 || active
                     .datapath
@@ -558,13 +558,13 @@ impl<'a> Candidate<'a> {
         if let Err(cause) = profile.validate(&config, || DiagnosticSources::new(None).root()) {
             use crate::DatapathProfileError::*;
             match cause {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 Xdp(error) => warn_routing_reload("xdp_policy", &error),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 Tun(error) => warn_routing_reload("tun_policy", &error),
                 #[cfg(all(feature = "embedded", packet_datapath))]
                 Embedded(error) => warn_routing_reload("embedded_tun_policy", &error),
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 TunRequiresLinux => warn!(
                     stage = "tun_requires_linux",
                     message = "Routing reload stage failed"
@@ -607,7 +607,7 @@ impl<'a> Candidate<'a> {
                 | DiagnosticUpdate::ReplaceProvider { .. } => config.validate_assembled()?,
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Err(reason) = plane.prepare_polling_config(&config) {
             warn!(reason, "reload rejected: process polling policy mismatch");
             return Err(EarlyExit::Rejected);
@@ -694,7 +694,7 @@ impl<'a> Candidate<'a> {
                         Ok(changed) => mode_changed = changed,
                         Err(error) => {
                             warn_routing_reload("verify_unchanged", &error);
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
                             if gateway.auxiliary {
                                 datapath.degrade_gateway_dns();
                                 plane.datapath_healthy.store(false, Release);
@@ -715,7 +715,7 @@ impl<'a> Candidate<'a> {
                 {
                     owner.activate(&config);
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 plane.publish_polling_config(&config);
                 if changes {
                     plane.published.publish(PublishedGeneration {
@@ -956,7 +956,7 @@ impl<'a> Prepared<'a> {
             drain,
             flags,
             armed: true,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             gateway: self.gateway,
         };
         let fence = flags.fence_nfqueue().await;
@@ -1020,7 +1020,7 @@ impl<'a> Fenced<'a> {
             CommittedDatapath::Degrade
         } else {
             CommittedDatapath::Activate {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 publication: (generation, p.plan.fingerprint),
             }
         };
@@ -1031,9 +1031,7 @@ impl<'a> Fenced<'a> {
         let policy = p.runtime.resources().pipeline.policy;
         let publication = provider.prepare_publication(p.runtime);
         next.runtime_registry.activate_background_dial_admission();
-        // Invalidate prior group health observations BEFORE install_health
-        // calls sync_group_check_urls (which opens the new observation epoch);
-        // calling invalidate afterwards wipes epoch back to None (#569).
+        // Installing the new check targets resumes capture, so invalidate first.
         if plane.native.is_some() {
             plane.alive_set.invalidate_group_health_observations();
         }
@@ -1083,7 +1081,7 @@ impl<'a> Fenced<'a> {
                 .reset_rule_traffic(generation, next.router.route_count() + 1);
         }
         crate::ebpf::record_pname_routing(&next.router, datapath.backend, &plane.degradations);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         plane.publish_polling_config(&next.config);
         if let Some(target) = &plane.quic_score_target {
             target.set_needed(crate::control::probers::needs_quic_probe(&next.config));
@@ -1226,19 +1224,19 @@ impl ReloadFenceGuard<'_> {
     async fn reject(self) -> ReloadOutcome {
         let plane = self.plane;
         if !plane.is_datapath_healthy() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             self.close_degraded_gateway_dns().await;
             return self.finish(ReloadOutcome::Rejected);
         }
         if let Err(error) = self.reopen().await {
             error!(%error, "failed to reopen NFQUEUE after rejected reload");
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             self.close_degraded_gateway_dns().await;
             plane.close_and_drain_pending_udp_admission().await;
             plane.datapath_healthy.store(false, Release);
             return self.finish(ReloadOutcome::Rejected);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.gateway.auxiliary {
             let mut ebpf = plane.ebpf.write().await;
             let generation = plane.published.load().generation;
@@ -1288,13 +1286,13 @@ impl ControlPlane {
 
 impl ReloadFenceGuard<'_> {
     async fn settle(&self, verdict: CommittedDatapath) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let mut backend = if self.gateway.dns {
             Some(self.plane.ebpf.write().await)
         } else {
             None
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(backend) = backend.as_mut() {
             let mut datapath = DatapathReloadTx {
                 backend: backend.as_mut(),
@@ -1309,7 +1307,7 @@ impl ReloadFenceGuard<'_> {
         ready
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn close_degraded_gateway_dns(&self) {
         if self.gateway.dns {
             let mut backend = self.plane.ebpf.write().await;
@@ -1374,7 +1372,7 @@ impl ControlPlane {
 
 enum CommittedDatapath {
     Activate {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         publication: (u64, [u8; 32]),
     },
     Degrade,
@@ -1422,7 +1420,7 @@ impl DatapathReloadTx<'_> {
         } else {
             BTreeMap::new()
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if _gateway.auxiliary {
             self.require_gateway_auxiliary()
                 .map_err(|error| {
@@ -1482,12 +1480,12 @@ impl DatapathReloadTx<'_> {
         {
             self.backend.bind_kernel_trace_dictionary(dictionary);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let generation = snapshot.generation();
         // The worker takes eBPF before its generation fence. Commit the snapshot
         // under both locks before staging DNS for the final flags verdict.
         projection.commit(snapshot, published);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if _gateway.dns
             && let Some(gateway) = self.backend.gateway_reload()
         {
@@ -1502,7 +1500,7 @@ impl DatapathReloadTx<'_> {
         config: &Config,
         catalog: Option<&crate::observe::catalog::CatalogIdentity>,
     ) -> anyhow::Result<bool> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some((fingerprint, generation)) = _auxiliary {
             self.require_gateway_auxiliary()?
                 .verify_gateway_auxiliary(fingerprint, generation)?;
@@ -1513,7 +1511,7 @@ impl DatapathReloadTx<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl DatapathReloadTx<'_> {
     fn require_gateway_auxiliary(&mut self) -> anyhow::Result<&mut dyn GatewayReload> {
         self.backend

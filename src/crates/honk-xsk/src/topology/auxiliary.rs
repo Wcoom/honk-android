@@ -353,8 +353,14 @@ impl AuxLinkWatch {
             None
         };
         let fd = route_socket(RouteWatch::Full)?;
-        join_group(fd.as_fd(), libc::RTNLGRP_TC)?;
-        join_group(fd.as_fd(), libc::RTNLGRP_NEXTHOP)?;
+        join_group(
+            fd.as_fd(),
+            linux_raw_sys::netlink::rtnetlink_groups::RTNLGRP_TC as u32,
+        )?;
+        join_group(
+            fd.as_fd(),
+            linux_raw_sys::netlink::rtnetlink_groups::RTNLGRP_NEXTHOP as u32,
+        )?;
         Ok(Self {
             netns_cookie: netns_cookie(fd.as_fd())?,
             fd,

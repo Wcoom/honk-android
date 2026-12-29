@@ -225,7 +225,7 @@ async fn native_control_wakes_idle_and_preempts_readable_udp() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn sendmmsg_reports_only_the_wire_prefix() {
     let (server, t, target) = association(None).await;
@@ -271,7 +271,7 @@ async fn sendmmsg_reports_only_the_wire_prefix() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn recvmmsg_preserves_wire_slots_order_and_each_decode_outcome() {
     let (server, t, target) = association(Some("Exact.test")).await;

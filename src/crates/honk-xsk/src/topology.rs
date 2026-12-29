@@ -183,7 +183,10 @@ fn route_socket(watch: RouteWatch) -> io::Result<OwnedFd> {
     };
     let fd = open_route_socket(true, groups)?;
     if matches!(watch, RouteWatch::Full) {
-        join_group(fd.as_fd(), libc::RTNLGRP_IPV6_RULE)?;
+        join_group(
+            fd.as_fd(),
+            linux_raw_sys::netlink::rtnetlink_groups::RTNLGRP_IPV6_RULE as u32,
+        )?;
     }
     Ok(fd)
 }

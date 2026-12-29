@@ -1,5 +1,5 @@
 mod drain;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod remote;
 
 use super::*;
@@ -1021,7 +1021,7 @@ async fn anytls_peer() -> (
     (proxy, peer, addr, sid)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn anytls_reports_only_the_accepted_batch_prefix() {
     use crate::control::netstack::tests::{TX_BATCHES, handshake, runtime};
@@ -1104,7 +1104,7 @@ async fn anytls_reports_only_the_accepted_batch_prefix() {
     .unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn one_psh_exchanges_two_funded_chunks() {
     use crate::control::netstack::tests::{handshake, runtime};

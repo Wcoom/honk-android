@@ -188,7 +188,7 @@ struct Datagram {
     bytes: FundedDatagram,
     routing: Option<EndpointAdmission>,
     source_work: SourceWork,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     query: Option<super::netstack::GatewayDnsQuery>,
     auxiliary: Option<AuxiliaryWork>,
 }
@@ -244,7 +244,7 @@ struct Shared {
     realms: Arc<[PacketRealm]>,
     budget: Arc<MemoryBudget>,
     udp_pool: Arc<UdpEndpointPool>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     sniffer_pool: Arc<super::packet_sniffer::PacketSnifferPool>,
     tcp_slots: Arc<tokio::sync::Semaphore>,
     udp_slots: Arc<tokio::sync::Semaphore>,
@@ -495,7 +495,7 @@ impl PacketEndpoints {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn retains_gateway_flow(
         &self,
         scope: ScopeId,
@@ -540,7 +540,7 @@ impl PacketEndpoints {
         }) || self.shared.udp_pool.retains_source(scope, address)
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn prepare_dns_bind(
         config: &honk_config::Config,
     ) -> io::Result<Option<PreparedDnsBind>> {
@@ -594,7 +594,7 @@ impl PacketEndpoints {
         .1
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) async fn start_driven_reclaim<P: Into<PacketRealmPlan>>(
         plane: ControlPlane,
         scopes: Vec<P>,
@@ -849,7 +849,7 @@ impl PacketEndpoints {
             realms,
             budget,
             udp_pool: Arc::clone(&udp_pool),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             sniffer_pool: Arc::clone(&plane.sniffer_pool),
             tcp_slots: Arc::clone(&plane.concurrency_limit),
             udp_slots: Arc::clone(&plane.udp_concurrency_limit),
@@ -1168,7 +1168,10 @@ impl PacketEndpoints {
             bool,
         ) -> bool,
     ) -> io::Result<PacketReceive> {
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        ))]
         if admission.is_some() && scope.is_gateway_host() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1519,7 +1522,10 @@ impl PacketEndpoints {
         let permit = reserve_work()?;
         let bytes = fund(make(budget, true))?;
         let source_work = hold_source()?;
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        ))]
         let source_work = {
             let mut work = source_work;
             work.admit_udp_process(source, destination)?;
@@ -1542,7 +1548,7 @@ impl PacketEndpoints {
             routing,
             bytes,
             source_work,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             query: scope.hold_gateway_dns(source, destination)?,
             auxiliary: auxiliary.cloned(),
         };
@@ -1739,7 +1745,7 @@ impl PacketEndpointOwner {
             .map_err(|_| anyhow::anyhow!("packet startup failed"))
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn is_joined(&self) -> bool {
         self.task.is_none()
     }
@@ -1787,7 +1793,7 @@ impl PacketEndpointOwner {
         }))
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) async fn fail_control(&self) -> anyhow::Result<()> {
         self.shared.fatal_control.store(true, Ordering::Release);
         self.shared.close();
@@ -2391,7 +2397,7 @@ impl EndpointRuntime {
                 // Reserve the ordinary copy path before transferring the dialed socket.
                 let copy =
                     stream.reserve_memory(crate::control::netstack::remote::LOOKAHEAD_MEMORY)?;
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
                 worker_copy_tests::observe(&copy);
                 Some((completion, copy))
             };
@@ -2481,7 +2487,7 @@ impl EndpointRuntime {
             bytes,
             routing,
             source_work,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             query,
         } = datagram;
         let pool = &handle.udp_pool;
@@ -2698,7 +2704,7 @@ impl EndpointRuntime {
                     let binding = auxiliary.as_ref();
                     let operation = async move {
                         let (_guard, _response, _source) = (guard, response_memory, source_work);
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         let _query = query;
                         match admission {
                             Ok(admission) => {
@@ -2966,7 +2972,7 @@ fn finish_packet_dns(
 mod maintenance;
 mod realm;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[path = "packet_endpoint/tests/worker_copy.rs"]
 pub(super) mod worker_copy_tests;
 

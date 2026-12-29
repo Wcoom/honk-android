@@ -339,13 +339,10 @@ fn wan_global_bypass_is_exact_and_pending_tokens_never_bypass() {
                 let destination = SocketAddr::new(target, port);
                 let udp = udp_socket(destination);
                 let tcp = tcp_listener(destination);
-                nix::sys::socket::setsockopt(&udp, nix::sys::socket::sockopt::Mark, &RULE_MARK)
-                    .unwrap();
-                nix::sys::socket::setsockopt(&tcp, nix::sys::socket::sockopt::Mark, &RULE_MARK)
-                    .unwrap();
+                socket2::SockRef::from(&udp).set_mark(RULE_MARK).unwrap();
+                socket2::SockRef::from(&tcp).set_mark(RULE_MARK).unwrap();
                 let client = udp_socket(SocketAddr::new(target, 0));
-                nix::sys::socket::setsockopt(&client, nix::sys::socket::sockopt::Mark, &RULE_MARK)
-                    .unwrap();
+                socket2::SockRef::from(&client).set_mark(RULE_MARK).unwrap();
                 exchange_udp(&client, &udp, destination);
                 let mut stream = tcp_connect(destination, 0, RULE_MARK).unwrap();
                 let (mut accepted, _) = accept_connection(&tcp);
@@ -357,8 +354,7 @@ fn wan_global_bypass_is_exact_and_pending_tokens_never_bypass() {
                     RULE_MARK | 1,
                     NFQUEUE_SIGNATURE_MARK | RULE_MARK,
                 ] {
-                    nix::sys::socket::setsockopt(&client, nix::sys::socket::sockopt::Mark, &mark)
-                        .unwrap();
+                    socket2::SockRef::from(&client).set_mark(mark).unwrap();
                     client.send_to(b"must-not-bypass", destination).unwrap();
                     assert_udp_empty(&udp);
                     tcp_connect(destination, 0, mark)

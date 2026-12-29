@@ -37,7 +37,7 @@ impl ControlPlane {
     /// `cache.db`, restore and persist Selector choices and delay samples, and
     /// start the maintenance tick. `cache_file.enabled: true` also keeps the
     /// Clash mode and, with `store_dns`, DNS answers; `enabled: false` starts
-    /// only the tick, for subscription bodies. No-op when there is no state
+    /// a tick only if subscription bodies are stored. No-op when there is no state
     /// database. Called once from `run()`, with the instance lock held.
     pub async fn init_cache_db(
         &mut self,
@@ -195,6 +195,11 @@ impl ControlPlane {
     }
 
     fn start_state_tick(&mut self, state: Arc<StateDb>, db: Option<Arc<CacheDb>>) {
+        // Both settings require a restart. A database used only by the native
+        // API has no cache or subscription maintenance to schedule.
+        if db.is_none() && !self.published.load().config.global.store_subscribe {
+            return;
+        }
         let alive = self.alive_set.clone();
         let published = self.published();
         let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
@@ -304,6 +309,23 @@ mod tests {
     use super::*;
     use crate::control::tests::support::{canonical_socks5, control_plane};
     use honk_outbound::alive::{IpVersion, ProbeDomain};
+
+    #[tokio::test]
+    async fn disabled_cache_only_schedules_maintenance_for_stored_subscriptions() {
+        for store_subscribe in [false, true] {
+            let mut config = Config::default();
+            config.experimental.cache_file.enabled = Some(false);
+            config.global.store_subscribe = store_subscribe;
+            let directory = tempfile::tempdir().unwrap();
+            let state = Arc::new(StateDb::open(directory.path()).unwrap());
+            let mut plane = control_plane(config);
+            plane.init_cache_db(Some(state), None).await;
+
+            assert!(plane.state_db.is_some());
+            assert_eq!(plane.state_tick.task.is_some(), store_subscribe);
+            plane.state_tick.stop_and_join().await.unwrap();
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn blocking_tick_survives_cancelled_join_and_owner_drop() {

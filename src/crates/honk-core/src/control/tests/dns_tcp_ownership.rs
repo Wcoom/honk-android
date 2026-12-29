@@ -1,4 +1,4 @@
-#![cfg(all(feature = "legacy-tc", target_os = "linux"))]
+#![cfg(all(feature = "legacy-tc", any(target_os = "linux", target_os = "android")))]
 
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};

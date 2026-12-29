@@ -20,3 +20,6 @@ libc.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.5", default-features = false, features = ["std", "io_uring"] }
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["io_uring"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+linux-raw-sys.workspace = true

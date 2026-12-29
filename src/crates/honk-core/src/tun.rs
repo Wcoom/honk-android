@@ -1,21 +1,24 @@
-//! TUN framing is shared; Linux alone owns kernel capture and setup.
+//! Standalone TUN capture and setup on Linux and Android.
 #[cfg(feature = "embedded")]
 pub(crate) mod admission;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod multiqueue;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod pump;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod setup;
-#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "packet-ebpf"
+))]
 mod source;
 #[cfg(packet_datapath)]
 pub(crate) mod worker;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use linux::{poll_flush, poll_topology, run, validate_config, validate_runtime};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use setup::TunDevice;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests;

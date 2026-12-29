@@ -252,7 +252,7 @@ pub struct AliveDialerSet {
     outbound_resolver: RwLock<Option<OutboundIdResolver>>,
     resolver: RwLock<Option<ResolveHook>>,
     started_at: Instant,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     started_at_coarse_ns: u64,
     idle_groups: RwLock<urltest::IdleGroups>,
     /// Manual / fixed-final nodes that keep periodic probing while their groups are idle.
@@ -327,7 +327,7 @@ impl AliveDialerSet {
             node_registered_at: RwLock::new(HashMap::new()),
             outbound_resolver: RwLock::new(None),
             started_at: Instant::now(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             started_at_coarse_ns: urltest::monotonic_coarse_ns(),
             idle_groups: RwLock::default(),
             selected_nodes: RwLock::new(HashSet::new()),

@@ -141,7 +141,7 @@ fn bare_writev_sends_one_exact_record_and_rejects_offload() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn busy_tun_turns_yield_and_recheck_shutdown() {
     let stop = Arc::new(crate::control::ShutdownIntent::default());
@@ -292,7 +292,7 @@ async fn later_deadline_replaces_the_short_sleep_without_a_stale_wake() {
     assert!(!flag.0.load(Ordering::Acquire));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct OutputFixture {
     budget: Arc<MemoryBudget>,
     scope: crate::control::netstack::PacketScope,
@@ -301,7 +301,7 @@ struct OutputFixture {
     joined: crate::control::packet_endpoint::PacketEndpointOwner,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl OutputFixture {
     async fn start() -> Self {
         let budget = MemoryBudget::new(24 << 20);
@@ -344,7 +344,7 @@ impl OutputFixture {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test(start_paused = true)]
 async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
     let _pressure_lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;
@@ -444,7 +444,7 @@ async fn bare_tun_enobufs_storm_bounds_drops_and_keeps_rx_alive() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn enobufs_streak_without_pressure_retry_yields_more_instead_of_stalling() {
     let _pressure_lock = crate::stats::lock_tun_write_pressure_drops_for_test().await;

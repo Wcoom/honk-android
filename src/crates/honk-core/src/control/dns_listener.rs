@@ -314,9 +314,9 @@ fn resolve_bind_addresses(endpoint: &DnsBindEndpoint) -> io::Result<Vec<SocketAd
 
 fn set_listener_mark(socket: &socket2::Socket, egress_mark: Option<u32>) -> io::Result<()> {
     if let Some(mark) = egress_mark {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         honk_outbound::util::set_mark_verified(socket, mark)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             let _ = (socket, mark);
             return Err(io::Error::new(

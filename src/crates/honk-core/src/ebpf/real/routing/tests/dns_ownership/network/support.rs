@@ -359,7 +359,7 @@ pub(super) fn tcp_connect(address: SocketAddr, dscp: u8, mark: u32) -> std::io::
         socket2::Domain::IPV6
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None).unwrap();
-    nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Mark, &mark).unwrap();
+    socket2::SockRef::from(&socket).set_mark(mark).unwrap();
     set_dscp(&socket, address.is_ipv6(), dscp);
     socket.connect_timeout(&address.into(), Duration::from_secs(2))?;
     let stream: TcpStream = socket.into();

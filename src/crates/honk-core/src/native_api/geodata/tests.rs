@@ -174,7 +174,7 @@ fn url(address: SocketAddr) -> String {
     format!("http://{address}/geosite.dat")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn geodata_keeps_the_failed_physical_peer_without_the_source_url() {
     let failure = world(Vec::new())

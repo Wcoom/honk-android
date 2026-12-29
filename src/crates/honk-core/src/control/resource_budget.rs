@@ -124,7 +124,7 @@ pub(crate) fn effective_memory(proc_root: &Path) -> Option<(u64, &'static str)> 
             .find_map(|line| line.strip_prefix("MemTotal:"))?;
         unsigned(total.trim().strip_suffix("kB")?)?.checked_mul(1024)
     });
-    if cfg!(target_os = "linux")
+    if cfg!(any(target_os = "linux", target_os = "android"))
         && let Some((leaf, mount)) = process_cgroup(&proc_root.join("self"))
         && let Some(limit) = leaf
             .ancestors()
@@ -284,7 +284,7 @@ impl ResourceBudget {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn effective_memory_uses_the_tighter_readable_limit() -> std::io::Result<()> {
         use std::fs;

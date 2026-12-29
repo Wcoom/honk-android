@@ -1148,13 +1148,13 @@ mod tests {
     #[test]
     fn widened_zerocopy_steps_down_under_real_ring_pressure() {
         let info = crate::xdp::tests::member(1500, (0..8).collect());
-        let offset = |desc| libc::xdp_ring_offset {
+        let offset = |desc| honk_xsk::XdpRingOffset {
             producer: 0,
             consumer: 4,
             flags: 8,
             desc,
         };
-        let geometry = honk_xsk::PortBudget::from_offsets(libc::xdp_mmap_offsets {
+        let geometry = honk_xsk::PortBudget::from_offsets(honk_xsk::XdpMmapOffsets {
             rx: offset(30 << 20),
             tx: offset(128),
             fr: offset(128),

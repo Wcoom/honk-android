@@ -124,7 +124,7 @@ impl DesiredState {
         self.compact_owner_heaps_if_needed();
         let now = Instant::now();
         let mut deadline = self.expiry_deadlines.peek().map(|entry| entry.0.at);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(next) = self
             .gateway_bank
             .as_ref()

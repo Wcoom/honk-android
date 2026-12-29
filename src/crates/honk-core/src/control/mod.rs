@@ -34,7 +34,7 @@ mod management;
 #[cfg(all(test, feature = "native-api"))]
 pub(crate) mod native_tests;
 pub mod packet_sniffer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod poll_budget;
 mod preconnect;
 mod probers;
@@ -44,7 +44,7 @@ pub(crate) mod reload;
 #[cfg(test)]
 pub(crate) mod reload_tests;
 pub(crate) mod resource_budget;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use poll_budget::{PollBudgetBinding, PollBudgetPublisher, ProcessPollBudget};
 mod runtime;
 mod shutdown;
@@ -99,7 +99,7 @@ use std::net::SocketAddr;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::Mutex;
 use std::time::Duration;
 #[cfg(feature = "legacy-tc")]
@@ -118,7 +118,7 @@ pub use uid::app::{AppAction, AppRoutingMode, AppRoutingPolicy};
 
 mod commands;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use self::{sockets::probe_socket_marks, task_registry::TASK_BOOKKEEPING};
 pub use client::ControlClient;
 pub(crate) use commands::{ControlCommand, ReloadOutcome, ReloadReply};
@@ -381,9 +381,9 @@ pub struct ControlPlane {
     outbound_id_map: Arc<parking_lot::RwLock<OutboundHealthIndex>>,
     resource_budget: ResourceBudget,
     dns_socket_budget: crate::dns::transport::DnsSocketBudget,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     process_polling: Option<PollBudgetBinding>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     polling: Option<Arc<crate::xdp::polling::PollingPublication>>,
     concurrency_limit: Arc<tokio::sync::Semaphore>,
     tcp_admission_target: Arc<std::sync::atomic::AtomicUsize>,
@@ -545,7 +545,7 @@ impl ControlPlane {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn capture_budget(&self, backend: &'static str) -> Arc<honk_netstack::MemoryBudget> {
         let limit = self.resource_budget.capture_memory;
         tracing::info!(

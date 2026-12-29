@@ -289,7 +289,7 @@ async fn daemon_prepare_failure_drains_preclose_command_permit() {
     assert!(tx.is_closed());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn driven_start_failure_reaches_daemon_finalization() {
     use crate::control::{

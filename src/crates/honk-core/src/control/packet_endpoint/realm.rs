@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::control::netstack::PhysicalPacket;
 use honk_netstack::wire::{self, PacketView};
 
@@ -22,7 +22,7 @@ impl PacketEndpoints {
         realm.dispatch_owner(0, view)
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     fn check_owner(&self, owner: &PacketScope) -> io::Result<()> {
         if self
             .realm(owner.scope())
@@ -37,7 +37,7 @@ impl PacketEndpoints {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn auxiliary_driver_scope(&self, driver: &PacketDriver) -> io::Result<ScopeId> {
         let owner = driver.owner_scope();
         if !owner.is_auxiliary() {
@@ -50,7 +50,7 @@ impl PacketEndpoints {
         Ok(owner.scope())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     /// Retire one binding while continuing to drive its original scope.
     pub(crate) async fn pause_auxiliary(&self, driver: &mut PacketDriver) -> io::Result<()> {
         let scope = self.auxiliary_driver_scope(driver)?;
@@ -59,7 +59,7 @@ impl PacketEndpoints {
         driver.drain_auxiliary().await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     /// Open a fresh binding after scoped work and its output have drained.
     pub(crate) fn resume_auxiliary(&self, driver: &mut PacketDriver, mtu: u32) -> io::Result<()> {
         let scope = self.auxiliary_driver_scope(driver)?;
@@ -70,7 +70,7 @@ impl PacketEndpoints {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn reassemble_for_dispatch_on(
         &self,
         owner: &PacketScope,
@@ -117,12 +117,12 @@ impl PacketEndpoints {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn can_batch_tcp(&self) -> bool {
         !self.is_closing() && !self.shared.udp_pool.has_completed_tasks()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn receive_on_timed(
         &self,
         owner: &PacketScope,
@@ -170,7 +170,7 @@ impl PacketEndpoints {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn receive_local_on_timed(
         &self,
         driver: &mut PacketDriver,

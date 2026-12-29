@@ -120,15 +120,18 @@ rustls-platform-verifier.workspace = true
 honk-io.workspace = true
 nix = { workspace = true, features = ["event"] }
 crossbeam-utils = "0.8.23"
-
-[target.'cfg(target_os = "linux")'.dependencies]
+linux-raw-sys.workspace = true
 aya-obj.workspace = true
 honk-ebpf-common = { workspace = true, features = ["ebpf-types"] }
 honk-xsk.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libsystemd.workspace = true
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
 aya-ebpf-bindings.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 honk-io = { workspace = true, features = ["uring-test-support"] }
 
 [features]
@@ -141,7 +144,7 @@ packet-ebpf = ["dep:aya", "dep:object", "honk-ebpf-common/aya-pod", "honk-xsk/ho
 clash-api = ["dep:axum", "axum/ws", "dep:tower-http", "dep:zip"]
 native-api = ["dep:axum", "dep:tower", "dep:tower-http", "dep:subtle", "dep:hmac", "dep:serde_path_to_error"]
 # Embed pinned doona from HONK_DOONA_DIR and doona lite from its -lite sibling.
-native-ui = ["native-api", "dep:brotli", "dep:flate2"]
+native-ui = ["native-api", "dep:anyhow", "dep:brotli", "dep:flate2"]
 # Route the shipped binary's allocations through jemalloc (see main.rs)
 jemalloc = ["dep:tikv-jemallocator"]
 # Enable jemalloc runtime statistics (e.g. `_RJEM_MALLOC_CONF=stats_print:true`)
@@ -159,7 +162,7 @@ reload-alloc-bench = ["reload-bench"]
 reload-bench-counters = ["reload-bench"]
 
 [build-dependencies]
-anyhow.workspace = true
+anyhow = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 

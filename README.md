@@ -17,7 +17,7 @@
 | **官方原版 BoxProxy 原生支持** | 已正式**取消自维护的 Rust 重构版 BoxProxy / `boxctl`（同步解决 `#6`、`#7`）**，全面回归官方原版 **BoxProxy（`com.boxproxy.box`，`>= 26.12.14.dfd5404` / `v386`，官方链接：<https://t.me/zero_o0/341>）**；官方客户端内置的 `boxctl` 与核心更新器已原生支持 `honk` 核心、`ebpf` 模式、Doona 面板及 `Wcoom/honk-android` 在线更新 |
 | **双面板无缝协同** | BoxProxy 原生「面板」使用本机 Clash API（`127.0.0.1:9090`），首页「WebUI」打开内嵌 Doona（`http://127.0.0.1:9527/ui/`）。Doona 基于 `Zakkaus/doona` 的 `a421682f`（`0.1.0-rc.10`），标准版与 Lite 版均保留 Android 核心在线更新入口。 |
 | **双端核心在线更新** | 内核 Native API `/api/v1/x-honk/core/update`（Doona **设置 → 核心更新**）与官方 BoxProxy **工具 → 更新核心** 均原生对接 `Wcoom/honk-android` GitHub Releases，支持 SHA-256 与 ELF64 校验后原子替换并分离自重启 |
-| **上游核心同步** | `daeuniverse/honk` 主线同步至 `3c38c326`，包含 Shadowsocks 多跳 UDP 链、DNS 复用 TCP 流失败后新建连接重试、地理数据热重载和 TUN/Direct 轮询优化。详见 [v1.0.21 发布记录](./CHANGELOG.md#v1021-2026-12-28)。 |
+| **上游核心同步** | `daeuniverse/honk` 主线同步至 `69b7d088`，修复热重载后探活结果停止更新、跨订阅重复节点导致地理数据更新失败等问题，优化 UDP 批量接收、WireGuard 和 TUN 多流下载。详见 [未发布记录](./CHANGELOG.md#unreleased-2026-12-29)。 |
 | **USB 共享网络免劫持** | 内核 `wan_egress_l3` 自动放行 `rndis0`/`ncm0`/`usb0` 转发包，默认配置放行 `dnsmasq`，开启 USB 热点不劫持宿主电脑流量 |
 
 ---
@@ -33,9 +33,11 @@
 
 ### Release 资产说明
 
+下表对应当前主线的构建配置。已发布版本的构建信息见[更新日志](./CHANGELOG.md)。
+
 | 文件 | 说明 |
 | --- | --- |
-| `honk-android-arm64` | 静态链接的 `honk-core`（`aarch64-unknown-linux-musl`），基于 honk `3c38c326` 与 Doona `a421682f`，内置现代与 `compat-5x` eBPF 对象以及标准版和 Lite 版面板。 |
+| `honk-android-arm64` | 面向 Android 11–18 的 ARM64 核心（honk `69b7d088`），动态链接 Google Bionic，最低 API 30，按 16 KB 对齐。内置现代与 `compat-5x` eBPF 对象以及 Doona `a421682f` 标准版和 Lite 版面板。 |
 | `config.example.dae` | 脱敏的 Android 分流配置模板，含国内直连、DNS、去广告、WebRTC 防泄漏和地理数据下载设置。 |
 | `SHA256SUMS.txt` | 所有发布产物的 SHA-256 校验值 |
 
@@ -45,20 +47,25 @@
 
 ## 从源码交叉编译
 
+`build.sh` 用 Android NDK 构建 `aarch64-linux-android`（API 30），动态链接系统 Bionic，静态链接 C++ 运行库。ELF 的所有 `LOAD` 段均按 16 KB（`0x4000`）对齐，兼容 4 KB 和 16 KB 页设备。
+
+守护进程已取消 `tokio-rt-worker` 的 4 线程上限，默认按系统可用并行度使用多核。将 `HONK_WORKER_THREADS` 设为正整数即可指定线程数，优先级高于 `TOKIO_WORKER_THREADS`。
+
 ### 环境依赖（Linux x86_64 宿主）
 
-- Rust 工具链 `1.100.0` + target `aarch64-unknown-linux-musl`
-- eBPF 编译工具链 `nightly-2026-10-20` + `rust-src` + `bpf-linker`（用于构建 `honk-ebpf` / `honk-host` / `honk-tun`）
-- `zig`（默认读取 `/usr/lib/zig0.16/lib` 头文件，可通过环境变量 `ZIG_LIB` 覆盖）
-- `cmake`、`llvm-ar-18`、`curl`、Node.js + `pnpm`（用于内嵌构建 `webui/`）
+- Rust `1.100.0` 与 `aarch64-linux-android` 目标，可用 `rustup target add --toolchain 1.100.0 aarch64-linux-android` 安装目标。
+- Android NDK（本次使用 r29），需包含 `aarch64-linux-android30-clang`。脚本依次查找 `ANDROID_NDK_HOME`、`ANDROID_NDK_ROOT`、`~/.local/share/android/ndk/*` 和 `~/Android/Sdk/ndk/*`。
+- eBPF 工具链 `nightly-2026-10-20`、`rust-src`、`llvm-tools` 和 `bpf-linker`，用于构建 `honk-ebpf`、`honk-ebpf-compat`、`honk-host` 和 `honk-tun`。
+- 宿主机需有 CMake、Clang、libclang、`file` 和 `readelf`。本地构建 `webui/` 需 Node.js 与 `pnpm`，拉取预构建面板需 `curl`。
+- 可选的 `stackmap.py` 栈深检查需 Python 3、`llvm-readelf-18` 和 `llvm-objdump-18`。
 
 ### 1. 一键编译 `honk-core`（自动校验/构建 eBPF 与内嵌 Doona 原生面板）
 
 ```bash
-# 自动构建 eBPF 多对象产物与内置 webui/（标准版 + Lite）并静态链接 honk-core；
-# 仓库自带 webui/ 时始终本地构建（保证 Android 核心更新入口）；仅缺少本地 webui/ 时才可设 FETCH_DOONA=1 拉取上游预构建
+# 自动校验或构建 eBPF 对象，嵌入 Doona 标准版与 Lite 版，并检查 Android ELF
+# 默认本地构建 webui/ 以保留核心更新入口。仅缺少本地面板时可设 FETCH_DOONA=1 拉取上游预构建版本
 ./build.sh
-# 产物：src/target/aarch64-unknown-linux-musl/release/honk-core
+# 产物位于 src/target/aarch64-linux-android/release/honk-core
 ```
 
 ### 2. 单独重新编译与校验 eBPF 对象
@@ -79,14 +86,14 @@ python3 stackmap.py src/crates/honk-ebpf/target/bpfel-unknown-none/release/prebu
 
 ```text
 honk-android/
-├── src/                  honk 完整源码（同步上游 main 3c38c326）+ Android 适配与上游 Issue 修复
+├── src/                  honk 完整源码（同步上游 main 69b7d088）+ Android 适配与上游 Issue 修复
 ├── webui/                嵌入式 Doona 原生前端（同步上游 Zakkaus/doona a421682f + 核心更新扩展）
-├── toolchain/            zig + rust-lld 的 aarch64-linux-musl 交叉编译包装器
-├── lib/                  静态链接所需的 aarch64 libc++ / libc++abi / compiler_rt 归档
+├── toolchain/            Android NDK 的 Bionic 编译、链接包装器和 CMake 配置，另保留历史 musl 包装器
+├── lib/                  供历史 musl 工具链使用的 ARM64 静态库
 ├── config/               脱敏后的 Android 推荐配置模板（config.example.dae）
 ├── patches/              相对上游基线导出的独立补丁文件（honk-android.patch）
 ├── skill/honk-android/   标准化 AI Agent 自动部署与排障 Skill（含一键部署脚本）
-├── build.sh              一键构建 eBPF + WebUI 并交叉编译 honk-core
+├── build.sh              构建 eBPF 与 WebUI，交叉编译 Android API 30 核心并校验 ELF
 ├── vtest.sh              手机端快速验证 eBPF Verifier 辅助脚本
 ├── stackmap.py           静态分析 eBPF 调用链栈深与指令数工具
 ├── setup-cgroup.sh       手工升级根 cgroup legacy BPF 钩子备用脚本（已内置进 honk-core）

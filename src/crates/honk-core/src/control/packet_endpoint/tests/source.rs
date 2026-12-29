@@ -587,7 +587,7 @@ async fn close_fences_an_already_observed_ready_udp_shard() {
     assert_eq!(budget.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn udp_initializer_keeps_the_physical_peer_mac_on_the_tracked_transport() {
     use crate::connection_tracker::ConnectionFilter;

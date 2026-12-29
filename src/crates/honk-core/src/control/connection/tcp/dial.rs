@@ -137,7 +137,11 @@ impl ControlPlaneHandle {
                         direct_mark,
                         &scope,
                     );
-                    #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+                    #[cfg(all(
+                        test,
+                        feature = "embedded",
+                        any(target_os = "linux", target_os = "android")
+                    ))]
                     let dial = crate::control::packet_endpoint::tests::tcp_budget::bare::connect(
                         target, dial,
                     );

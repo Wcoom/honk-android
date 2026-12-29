@@ -9,18 +9,22 @@ use crate::stats::StatsManager;
 use honk_config::Config;
 use honk_config::node::{Group, GroupPolicy, Node, OutboundConfig};
 use honk_config::types::NodeProtocol;
-#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
+#[cfg(all(
+    feature = "legacy-tc",
+    feature = "native-api",
+    any(target_os = "linux", target_os = "android")
+))]
 use honk_ebpf_common::DAE_BYPASS_MARK;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 
-#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", any(target_os = "linux", target_os = "android")))]
 pub(crate) mod netns;
-#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", any(target_os = "linux", target_os = "android")))]
 pub(super) mod shared_udp;
-#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", any(target_os = "linux", target_os = "android")))]
 pub(super) mod wire;
 
 pub(in crate::control) struct TestRetirement {
@@ -122,7 +126,11 @@ pub(in crate::control) enum UdpTestMode {
         hold_reply: bool,
     },
     DnsResponseCaptureTarget(Arc<parking_lot::Mutex<Option<SocketAddr>>>),
-    #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
+    #[cfg(all(
+        feature = "legacy-tc",
+        feature = "native-api",
+        any(target_os = "linux", target_os = "android")
+    ))]
     KernelSocket(Arc<UdpSocket>),
     TcpHold {
         entered: Arc<tokio::sync::Notify>,
@@ -188,7 +196,11 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
                     sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok(())
                 }
-                #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
+                #[cfg(all(
+                    feature = "legacy-tc",
+                    feature = "native-api",
+                    any(target_os = "linux", target_os = "android")
+                ))]
                 UdpTestMode::KernelSocket(socket) => {
                     socket.send_to(_data, self.relay).await?;
                     Ok(())
@@ -223,7 +235,11 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
         honk_outbound::proxy::RecvUdpFuture::new(Box::pin(async move {
             let buf = slots.first()?;
             let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
-                #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
+                #[cfg(all(
+                    feature = "legacy-tc",
+                    feature = "native-api",
+                    any(target_os = "linux", target_os = "android")
+                ))]
                 if let UdpTestMode::KernelSocket(socket) = &self.mode {
                     let (size, _) = socket.recv_from(buf).await?;
                     return Ok((size, self.relay));
@@ -283,11 +299,19 @@ impl crate::control::udp_endpoint::UdpReplySocketFactory for UdpTestReplySocketF
     }
 }
 
-#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
+#[cfg(all(
+    feature = "legacy-tc",
+    feature = "native-api",
+    any(target_os = "linux", target_os = "android")
+))]
 #[derive(Debug)]
 pub(super) struct KernelUdpReplySocketFactory;
 
-#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
+#[cfg(all(
+    feature = "legacy-tc",
+    feature = "native-api",
+    any(target_os = "linux", target_os = "android")
+))]
 impl crate::control::udp_endpoint::UdpReplySocketFactory for KernelUdpReplySocketFactory {
     fn create(
         &self,
@@ -803,7 +827,7 @@ impl std::io::Write for UdpDecisionLog {
 }
 
 impl UdpDecisionLog {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(in crate::control) fn warnings(&self) -> impl tracing::Subscriber + use<> {
         let writer = self.clone();
         tracing_subscriber::fmt()
@@ -813,7 +837,7 @@ impl UdpDecisionLog {
             .with_writer(move || writer.clone())
             .finish()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(in crate::control) fn text(&self) -> String {
         String::from_utf8(self.0.lock().clone()).unwrap()
     }
@@ -846,7 +870,7 @@ impl UdpDecisionLog {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod tun {
     use super::*;
     use std::{ffi::OsStr, os::unix::net::UnixDatagram};

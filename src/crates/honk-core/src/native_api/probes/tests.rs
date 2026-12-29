@@ -127,7 +127,7 @@ async fn receive_headers(socket: &mut tokio::net::TcpStream) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn raw_probe_projects_only_a_completed_physical_failure() {
     let leaf = node(([255; 4], 443).into());

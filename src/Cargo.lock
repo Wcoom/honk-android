@@ -1759,6 +1759,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "libsystemd",
+ "linux-raw-sys",
  "lru",
  "md-5",
  "nix 0.32.0",
@@ -1912,6 +1913,7 @@ dependencies = [
  "http",
  "ipnet",
  "libc",
+ "linux-raw-sys",
  "lru",
  "md-5",
  "parking_lot 0.13.0",
@@ -1966,6 +1968,7 @@ dependencies = [
  "honk-ebpf-common",
  "honk-netstack",
  "libc",
+ "linux-raw-sys",
  "tracing",
 ]
 

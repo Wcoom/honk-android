@@ -449,7 +449,7 @@ impl Drop for TcpFlowGuard {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod xdp {
     use super::add_saturating as add;
     use crate::control::udp_endpoint::direct::DirectUdpCounters;
@@ -1294,11 +1294,11 @@ pub(crate) mod xdp {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) type TunDiagnostics = parking_lot::Mutex<Vec<read::TunQueue>>;
 
 pub mod read {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[derive(Debug, Clone, Copy, Default)]
     pub struct TunQueue {
         pub(crate) queue_id: usize,
@@ -1306,19 +1306,19 @@ pub mod read {
         pub(crate) backend: Option<honk_io::BackendKind>,
         pub(crate) direct_udp: Option<crate::control::udp_endpoint::direct::DirectUdpCounters>,
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[derive(serde::Serialize)]
     pub struct TunWire {
         queues: Vec<TunQueue>,
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub type TunWire = ();
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     mod xdp;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub use xdp::XdpWire;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     impl super::StatsManager {
         pub fn tun_json(&self) -> Option<TunWire> {
             let queue = self.tun.read().upgrade()?;
@@ -1333,9 +1333,9 @@ pub mod read {
                 .map(|d| XdpWire(std::sync::Arc::clone(d), full))
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub type XdpWire = ();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     impl super::StatsManager {
         pub fn tun_json(&self) -> Option<TunWire> {
             None
@@ -1383,9 +1383,9 @@ pub struct StatsManager {
     pub(crate) counters: OutboundCounters,
     udp: UdpStats,
     tcp: TcpStats,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     tun: parking_lot::RwLock<std::sync::Weak<TunDiagnostics>>,
     pub(crate) socket_errors: std::sync::OnceLock<std::sync::Weak<dyn SocketErrorSink>>,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
@@ -1466,9 +1466,9 @@ impl StatsManager {
             },
             udp: UdpStats::default(),
             tcp: TcpStats::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             xdp: parking_lot::RwLock::new(None),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             tun: Default::default(),
             socket_errors: Default::default(),
             warm_marks: DashMap::new(),
@@ -1511,7 +1511,7 @@ impl StatsManager {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn record_direct_attach_fallback(&self, remote_bound: bool) {
         if let Some(state) = self.xdp.read().as_ref() {
             add_saturating(&state.direct_attach_fallback, 1);
@@ -1521,12 +1521,12 @@ impl StatsManager {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn install_xdp(&self, diagnostics: Arc<xdp::Diagnostics>) {
         *self.xdp.write() = Some(diagnostics);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn install_tun(&self, diagnostics: &Arc<TunDiagnostics>) {
         *self.tun.write() = Arc::downgrade(diagnostics);
     }

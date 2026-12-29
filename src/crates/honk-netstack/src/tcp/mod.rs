@@ -251,6 +251,7 @@ pub struct Tcb {
     tlp_due: bool,
     delivery: delivery::Delivery,
     pub write_blocked: bool,
+    pub(crate) sent_retain: bool,
     pub write_wait_queued: bool,
     snd_max: u32,
     rcv_max: u32,
@@ -381,6 +382,7 @@ impl Tcb {
             tlp_due: false,
             delivery: delivery::Delivery::default(),
             write_blocked: false,
+            sent_retain: false,
             write_wait_queued: false,
             snd_max: cfg.tcp_snd_buf_max.clamp(chunk, 1 << 30) as u32,
             rcv_max,
@@ -613,6 +615,7 @@ impl Tcb {
 
     fn read_progress(&mut self, pool: &mut Pool, n: usize, now: Instant, old_window: u16) {
         let n = n as u32;
+        let prev_target = self.rcv_target;
         self.drs_copied = self.drs_copied.saturating_add(n);
         if now.saturating_duration_since(self.drs_time) >= self.rcv_rtt {
             self.rcv_target = self
@@ -626,6 +629,7 @@ impl Tcb {
             self.drs_copied = 0;
             self.drs_time = now;
         }
+        let drs_grew = self.rcv_target > prev_target;
         if self.available() == 0 && self.ooo.is_empty() {
             self.rx.compact(pool, self.committed_right);
         } else {
@@ -642,9 +646,16 @@ impl Tcb {
                 self.gro_round = pool.gro.join(self.rx_credit());
             }
             let right = self.wire_right(false);
+            let delta = right.wrapping_sub(self.last_adv_right);
+            let remaining = if seq::gt(self.last_adv_right, self.rcv_nxt) {
+                self.last_adv_right.wrapping_sub(self.rcv_nxt)
+            } else {
+                0
+            };
             if (old_window == 0 && right != self.rcv_nxt)
                 || (seq::gt(right, self.last_adv_right)
-                    && right.wrapping_sub(self.last_adv_right) >= 2 * u32::from(self.local_mss))
+                    && delta >= 2 * u32::from(self.local_mss)
+                    && (drs_grew || delta >= remaining || remaining <= self.rcv_target / 2))
             {
                 self.ack_due |= WINDOW_UPDATE;
             }
@@ -1010,6 +1021,41 @@ impl Tcb {
             self.snd_una == self.iss || self.sent.outstanding as usize <= self.tx.len() + 1,
             "more unacknowledged sequence space than queued bytes plus a FIN"
         );
+    }
+
+    pub(crate) fn can_send_tso_now(&self, now: Instant, unit: usize) -> bool {
+        if self.state != TcpState::Established
+            || self.error.is_some()
+            || self.fin_requested
+            || self.rst_pending
+            || self.recovery.state() != recovery::State::Open
+            || self.pacing_deadline.is_some_and(|at| now < at)
+        {
+            return false;
+        }
+        let flight = self.snd_nxt.wrapping_sub(self.snd_una);
+        let rwnd = self.snd_wnd.saturating_sub(flight) as usize;
+        if rwnd < unit {
+            return false;
+        }
+        let pipe = self.recovery.pipe(&self.sent, self.sack);
+        let budget = self.recovery.budget(pipe, self.cc.cwnd()) as usize;
+        budget >= unit
+    }
+
+    pub(crate) fn tso_payload_unit(&self, caps: crate::offload::TxCaps) -> usize {
+        let v6 = self.tuple.local.is_ipv6();
+        if !caps.tso(v6) {
+            return 0;
+        }
+        let cap = self.send_mss() as usize;
+        if cap == 0 {
+            return 0;
+        }
+        let ts_len = if self.timestamps { 12 } else { 0 };
+        let headers = crate::wire::ip_header_len(v6) + 20 + ts_len;
+        let segs = (usize::from(u16::MAX).saturating_sub(headers) / cap).max(1);
+        if segs < 2 { 0 } else { segs * cap }
     }
 
     pub fn release(&mut self, pool: &mut Pool) {

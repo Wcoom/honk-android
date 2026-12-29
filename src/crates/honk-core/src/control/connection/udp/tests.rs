@@ -88,7 +88,7 @@ async fn staged_lease_without_tc_is_rejected_before_routing() -> anyhow::Result<
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn only_stock_direct_can_prepare_an_owned_udp_socket() {
     use honk_outbound::group::{ExitCollapse, OwnedTarget};

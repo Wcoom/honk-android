@@ -869,7 +869,7 @@ async fn held_publication_defers_submission_without_blocking() {
     assert!(owner_expiry(&projection, "a.test").is_some());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn with_bank() -> (
     Arc<RoutingProjectionSnapshot>,
     RoutingProjection,
@@ -882,7 +882,7 @@ fn with_bank() -> (
     (current, projection, bank)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn fresh_domains_do_not_revoke_gateway_facts() {
     let (current, projection, bank) = with_bank();
@@ -906,7 +906,7 @@ fn fresh_domains_do_not_revoke_gateway_facts() {
     assert_eq!(bank.stats().revocations, 1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn cache_hit_refills_after_external_epoch_rotation() {
     let (current, projection, bank) = with_bank();
@@ -937,7 +937,7 @@ fn cache_hit_refills_after_external_epoch_rotation() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn same_shard_renewal_refills_the_batch_without_caching_a_partial_result() {
     let (current, projection, bank) = with_bank();
@@ -972,7 +972,7 @@ fn same_shard_renewal_refills_the_batch_without_caching_a_partial_result() {
     assert!(!projection.hints[IpVersion::V4 as usize].contains_key("b.test"));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn only_weakened_permissions_rotate_their_shards() {
     let (current, projection, bank) = with_bank();
@@ -1024,7 +1024,7 @@ fn only_weakened_permissions_rotate_their_shards() {
     assert!(bank.live_fact(control).is_some());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn partial_or_obsolete_writes_cannot_prime_a_cache_hint() {
     let (current, projection, bank) = with_bank();
@@ -1111,7 +1111,7 @@ fn partial_or_obsolete_writes_cannot_prime_a_cache_hint() {
         bank.advance_clock(Duration::from_secs(6));
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn refill_bursts_yield_to_reclaim_and_leave_a_worker_wake() {
     let (current, projection, bank) = with_bank();
@@ -1160,7 +1160,7 @@ async fn refill_bursts_yield_to_reclaim_and_leave_a_worker_wake() {
     assert!(bank.live_fact(ips[49]).is_some() && !bank.has_fills());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn owner_and_ip_evictions_only_withdraw_previously_exportable_victims() {
     use super::state::ZERO_IP_CAPACITY;

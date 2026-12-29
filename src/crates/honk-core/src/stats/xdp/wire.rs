@@ -88,6 +88,7 @@ impl Serialize for crate::stats::read::TunQueue {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut row = s.serialize_map(None)?;
         let backend = match self.backend {
+            #[cfg(target_os = "linux")]
             Some(honk_io::BackendKind::IoUring) => "io_uring",
             _ => "epoll",
         };

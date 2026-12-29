@@ -12,18 +12,18 @@ thread_local! {
     pub(crate) static TX_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod bare;
 mod driven;
 mod host;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod local_tun;
 mod offload;
 mod progress;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod realm;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl PacketScope {
     pub(crate) fn physical_fixture(
         cfg: Config,
@@ -143,7 +143,7 @@ fn assert_plain_frame_charge(inner: &Inner, budget: &MemoryBudget, expected_payl
         + (inner.slots.len() - inner.frames.len()) * size_of::<Option<(FlowId, usize)>>()
         + inner.slots.len() * 4 * (size_of::<(FlowId, usize)>() + 1)
         + Sources::bytes(inner.slots.len()).unwrap();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let arrays = arrays + size_of_val(inner.physical.tables.quotes.as_ref());
     assert_eq!(inner._storage.bytes(), payload + arrays);
     assert!(budget.used() >= inner._storage.bytes());
@@ -256,7 +256,7 @@ fn materialized(
     else {
         panic!("expected actual direct stack output");
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     assert_eq!(
         output.destination,
         wire::packet_addresses(&packet[..output.l3_len]).unwrap().1
@@ -266,7 +266,7 @@ fn materialized(
     output
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn refused_tcp_outputs_target_the_wire_destination_after_slot_removal() {
     let now = Instant::now();
@@ -369,7 +369,7 @@ fn assert_shared_slots(scope: &PacketScope, ids: &[FlowId]) {
     for &id in ids {
         assert!(inner.slot_index(id).is_some());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         assert!(inner.local_peers.is_none());
         assert!(inner.protocol.local_pending.is_empty());
@@ -687,7 +687,7 @@ fn closed_admission_keeps_established_reads_writes_and_original_addresses() {
     assert_eq!(ip.dst, io.peer_addr().ip());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn split_remote_requires_open_attachment() {
     use honk_netstack::StreamError;
@@ -1073,7 +1073,7 @@ fn ordinary_flush_completes_under_the_held_scope_lock() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn auxiliary_flush_waits_for_the_binding_transaction_and_observes_pause() {
     let (scope, owner) =
@@ -1119,7 +1119,7 @@ fn export_final_ack(scope: &PacketScope, io: &mut FlowIo, now: Instant) -> Outpu
     final_ack
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn auxiliary_short_connections_share_one_timewait_window() -> anyhow::Result<()> {
     for limit in [CAPTURE_MEMORY, 512 << 20] {
@@ -1519,7 +1519,7 @@ fn overflow_retirement_repoll_after_primary_cancel_does_not_leak_waiter_cell() {
     assert_eq!(inner.retire_waiters, 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn overflow_retirement_drop_and_completion_wake_auxiliary_pause_drain() {
     use std::sync::mpsc;
@@ -1578,7 +1578,7 @@ fn overflow_retirement_drop_and_completion_wake_auxiliary_pause_drain() {
     worker.join().unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn stale_primary_retirement_token_survives_slot_reuse_and_rebind() {
     let (scope, owner) =
@@ -2317,7 +2317,7 @@ async fn bare_tun_scales_protocol_slots_not_live_floors() {
     assert_eq!(tiny.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn mobile_budget_funds_the_configured_stack_share() {
     for realms in 1..=64 {
@@ -2382,7 +2382,10 @@ async fn mobile_budget_funds_the_configured_stack_share() {
     assert_eq!(tiny.used(), 0);
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    target_pointer_width = "64"
+))]
 #[tokio::test]
 async fn capture_limits_scale_across_realms_and_workers() -> anyhow::Result<()> {
     use super::realm::flow_limits;
@@ -2461,7 +2464,10 @@ async fn capture_limits_scale_across_realms_and_workers() -> anyhow::Result<()> 
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    target_pointer_width = "64"
+))]
 #[tokio::test]
 async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> {
     use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
@@ -2528,7 +2534,7 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_xdp_and_auxiliary_wire_congestion_control_across_budgets_rebinds_and_live_tcp()
 -> anyhow::Result<()> {

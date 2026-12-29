@@ -72,12 +72,12 @@ pub(super) async fn accept_tcp_with_admission(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const TCP_ADMISSION_SCALE_INTERVAL: Duration = Duration::from_secs(1);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const TCP_ADMISSION_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_fd_count() -> io::Result<usize> {
     // Exclude the descriptor opened by read_dir itself.
     let count = std::fs::read_dir("/proc/self/fd")?
@@ -85,7 +85,7 @@ fn open_fd_count() -> io::Result<usize> {
     Ok(count.saturating_sub(1))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
 fn resize_tcp_admission(
     semaphore: &Arc<tokio::sync::Semaphore>,
     target: &mut usize,
@@ -120,7 +120,7 @@ fn resize_tcp_admission(
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) async fn run_tcp_admission_scaler(
     semaphore: Arc<tokio::sync::Semaphore>,
     budget: ResourceBudget,

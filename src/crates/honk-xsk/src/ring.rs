@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use honk_netstack::{MemoryBudget, MemoryReservation};
+use linux_raw_sys::{net, xdp};
 
 use super::{BindMode, FRAME_SIZE, PortConfig, RingSnapshot, SocketStats};
 
-pub(super) type Descriptor = libc::xdp_desc;
+pub(super) type Descriptor = xdp::xdp_desc;
 
 // No supported DMA-release fence exists, so fresh budgets cannot bypass this ceiling.
 pub(super) const RETAINED_UMEM_LIMIT: usize = 512 * 1024 * 1024;
@@ -206,7 +207,7 @@ struct RingLayout {
 }
 
 impl RingLayout {
-    fn new<T>(offset: &libc::xdp_ring_offset, entries: u32) -> io::Result<Self> {
+    fn new<T>(offset: &crate::XdpRingOffset, entries: u32) -> io::Result<Self> {
         if !entries.is_power_of_two()
             || entries > i32::MAX as u32
             || size_of::<T>() == 0
@@ -368,7 +369,7 @@ impl<T: Copy> Ring<T> {
 
     pub(super) fn needs_wakeup(&self) -> bool {
         // SAFETY: this disjoint atomic field stays aligned and mapped for self's lifetime.
-        unsafe { self.flags.as_ref() }.load(Ordering::Acquire) & libc::XDP_RING_NEED_WAKEUP != 0
+        unsafe { self.flags.as_ref() }.load(Ordering::Acquire) & xdp::XDP_RING_NEED_WAKEUP != 0
     }
 
     pub(super) fn publish_producer(&self, producer: u32) {
@@ -405,7 +406,7 @@ impl<T: Copy> Ring<T> {
 
     #[cfg(test)]
     pub(super) fn fake(entries: u32, initial: u32, budget: &Arc<MemoryBudget>) -> Self {
-        let offsets = libc::xdp_ring_offset {
+        let offsets = crate::XdpRingOffset {
             producer: 0,
             consumer: 4,
             flags: 8,
@@ -430,7 +431,7 @@ impl<T: Copy> Ring<T> {
     #[cfg(test)]
     pub(super) fn set_wakeup(&mut self) {
         // SAFETY: the test is also the sole fake-kernel owner of this atomic flags field.
-        unsafe { self.flags.as_ref() }.store(libc::XDP_RING_NEED_WAKEUP, Ordering::Release);
+        unsafe { self.flags.as_ref() }.store(xdp::XDP_RING_NEED_WAKEUP, Ordering::Release);
     }
 }
 
@@ -483,7 +484,7 @@ struct Layouts {
 }
 
 impl Layouts {
-    fn new(config: PortConfig, offsets: &libc::xdp_mmap_offsets) -> io::Result<Self> {
+    fn new(config: PortConfig, offsets: &crate::XdpMmapOffsets) -> io::Result<Self> {
         let n = config.ring_size;
         Ok(Self {
             rx: RingLayout::new::<Descriptor>(&offsets.rx, n)?,
@@ -498,19 +499,19 @@ impl Layouts {
 }
 
 fn xsk_socket() -> io::Result<OwnedFd> {
-    crate::device::socket(libc::AF_XDP, libc::SOCK_RAW | libc::SOCK_NONBLOCK, 0)
+    crate::device::socket(net::AF_XDP as i32, libc::SOCK_RAW | libc::SOCK_NONBLOCK, 0)
 }
 
-fn offsets(fd: BorrowedFd<'_>) -> io::Result<libc::xdp_mmap_offsets> {
+fn offsets(fd: BorrowedFd<'_>) -> io::Result<crate::XdpMmapOffsets> {
     // SAFETY: the UAPI result contains only integer offsets.
     let mut offsets = unsafe { std::mem::zeroed() };
-    get_option(fd, libc::XDP_MMAP_OFFSETS, &mut offsets)?;
+    get_option(fd, xdp::XDP_MMAP_OFFSETS, &mut offsets)?;
     Ok(offsets)
 }
 
 /// Kernel ring geometry and a snapshot of process-lifetime UMEM headroom, not a reservation.
 pub struct PortBudget {
-    offsets: libc::xdp_mmap_offsets,
+    offsets: crate::XdpMmapOffsets,
     page: usize,
     umem_left: usize,
 }
@@ -521,7 +522,7 @@ impl PortBudget {
     }
 
     /// Price a fleet using an already obtained `XDP_MMAP_OFFSETS` response.
-    pub fn from_offsets(offsets: libc::xdp_mmap_offsets) -> io::Result<Self> {
+    pub fn from_offsets(offsets: crate::XdpMmapOffsets) -> io::Result<Self> {
         Ok(Self {
             offsets,
             page: page_size()?,
@@ -570,15 +571,15 @@ impl PortBudget {
     }
 }
 
-fn set_option<T>(fd: BorrowedFd<'_>, name: libc::c_int, value: &T) -> io::Result<()> {
+fn set_option<T>(fd: BorrowedFd<'_>, name: u32, value: &T) -> io::Result<()> {
     let length = libc::socklen_t::try_from(size_of::<T>())
         .map_err(|_| invalid("socket option size overflow"))?;
     // SAFETY: all callers supply the matching initialized integer-only AF_XDP UAPI value.
     if unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
-            libc::SOL_XDP,
-            name,
+            net::SOL_XDP as i32,
+            name as i32,
             std::ptr::from_ref(value).cast(),
             length,
         )
@@ -589,7 +590,7 @@ fn set_option<T>(fd: BorrowedFd<'_>, name: libc::c_int, value: &T) -> io::Result
     Ok(())
 }
 
-fn get_option<T>(fd: BorrowedFd<'_>, name: libc::c_int, value: &mut T) -> io::Result<()> {
+fn get_option<T>(fd: BorrowedFd<'_>, name: u32, value: &mut T) -> io::Result<()> {
     let expected = libc::socklen_t::try_from(size_of::<T>())
         .map_err(|_| invalid("socket option size overflow"))?;
     let mut length = expected;
@@ -597,8 +598,8 @@ fn get_option<T>(fd: BorrowedFd<'_>, name: libc::c_int, value: &mut T) -> io::Re
     if unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),
-            libc::SOL_XDP,
-            name,
+            net::SOL_XDP as i32,
+            name as i32,
             std::ptr::from_mut(value).cast(),
             &mut length,
         )
@@ -614,13 +615,13 @@ fn get_option<T>(fd: BorrowedFd<'_>, name: libc::c_int, value: &mut T) -> io::Re
 
 fn register_umem(
     fd: BorrowedFd<'_>,
-    mut registration: libc::xdp_umem_reg,
+    mut registration: xdp::xdp_umem_reg,
     try_tx: bool,
-    mut set: impl FnMut(BorrowedFd<'_>, &libc::xdp_umem_reg) -> io::Result<()>,
+    mut set: impl FnMut(BorrowedFd<'_>, &xdp::xdp_umem_reg) -> io::Result<()>,
 ) -> io::Result<super::TxRegistration> {
     use super::TxRegistration;
     if try_tx {
-        registration.flags = 1 << 2; // XDP_UMEM_TX_METADATA_LEN
+        registration.flags = xdp::XDP_UMEM_TX_METADATA_LEN;
         registration.tx_metadata_len = super::TX_METADATA_LEN as u32;
         match set(fd, &registration) {
             Ok(()) => return Ok(TxRegistration::Registered),
@@ -665,11 +666,11 @@ pub(super) fn open(
     let fd = xsk_socket()?;
     super::rx_frame_capacity(metadata_len)?;
     let layouts = Layouts::new(config, &offsets(fd.as_fd())?)?;
-    set_option(fd.as_fd(), libc::XDP_RX_RING, &layouts.rx.entries)?;
+    set_option(fd.as_fd(), xdp::XDP_RX_RING, &layouts.rx.entries)?;
     if let Some(tx) = layouts.tx {
-        set_option(fd.as_fd(), libc::XDP_TX_RING, &tx.entries)?;
+        set_option(fd.as_fd(), xdp::XDP_TX_RING, &tx.entries)?;
     }
-    let registration = libc::xdp_umem_reg {
+    let registration = xdp::xdp_umem_reg {
         addr: u64::try_from(umem.pointer.as_ptr() as usize)
             .map_err(|_| invalid("UMEM pointer overflow"))?,
         len: u64::try_from(umem.bytes).map_err(|_| invalid("UMEM length overflow"))?,
@@ -682,12 +683,12 @@ pub(super) fn open(
         fd.as_fd(),
         registration,
         layouts.tx.is_some() && try_tx,
-        |fd, reg| set_option(fd, libc::XDP_UMEM_REG, reg),
+        |fd, reg| set_option(fd, xdp::XDP_UMEM_REG, reg),
     )?;
-    set_option(fd.as_fd(), libc::XDP_UMEM_FILL_RING, &layouts.fill.entries)?;
+    set_option(fd.as_fd(), xdp::XDP_UMEM_FILL_RING, &layouts.fill.entries)?;
     set_option(
         fd.as_fd(),
-        libc::XDP_UMEM_COMPLETION_RING,
+        xdp::XDP_UMEM_COMPLETION_RING,
         &layouts.cq.entries,
     )?;
     let rings = Rings {
@@ -699,24 +700,24 @@ pub(super) fn open(
         fill: Ring::map(
             fd.as_fd(),
             layouts.fill,
-            libc::XDP_UMEM_PGOFF_FILL_RING,
+            xdp::XDP_UMEM_PGOFF_FILL_RING,
             budget,
         )?,
         cq: Ring::map(
             fd.as_fd(),
             layouts.cq,
-            libc::XDP_UMEM_PGOFF_COMPLETION_RING,
+            xdp::XDP_UMEM_PGOFF_COMPLETION_RING,
             budget,
         )?,
     };
-    let address = libc::sockaddr_xdp {
-        sxdp_family: libc::AF_XDP as u16,
-        sxdp_flags: libc::XDP_USE_NEED_WAKEUP
-            | if scatter_gather { 1 << 4 } else { 0 }
+    let address = xdp::sockaddr_xdp {
+        sxdp_family: net::AF_XDP as u16,
+        sxdp_flags: (xdp::XDP_USE_NEED_WAKEUP
+            | if scatter_gather { xdp::XDP_USE_SG } else { 0 }
             | match mode {
-                BindMode::ZeroCopy => libc::XDP_ZEROCOPY,
-                BindMode::Copy => libc::XDP_COPY,
-            },
+                BindMode::ZeroCopy => xdp::XDP_ZEROCOPY,
+                BindMode::Copy => xdp::XDP_COPY,
+            }) as u16,
         sxdp_ifindex: ifindex,
         sxdp_queue_id: queue,
         sxdp_shared_umem_fd: 0,
@@ -727,15 +728,15 @@ pub(super) fn open(
         libc::bind(
             fd.as_raw_fd(),
             std::ptr::from_ref(&address).cast(),
-            size_of::<libc::sockaddr_xdp>() as libc::socklen_t,
+            size_of::<xdp::sockaddr_xdp>() as libc::socklen_t,
         )
     } != 0
     {
         return Err(io::Error::last_os_error());
     }
-    let mut options = libc::xdp_options { flags: 0 };
-    get_option(fd.as_fd(), libc::XDP_OPTIONS, &mut options)?;
-    let zerocopy = options.flags & libc::XDP_OPTIONS_ZEROCOPY != 0;
+    let mut options = xdp::xdp_options { flags: 0 };
+    get_option(fd.as_fd(), xdp::XDP_OPTIONS, &mut options)?;
+    let zerocopy = options.flags & xdp::XDP_OPTIONS_ZEROCOPY != 0;
     if zerocopy != (mode == BindMode::ZeroCopy) {
         return Err(invalid("AF_XDP bind mode readback mismatch"));
     }
@@ -747,7 +748,7 @@ pub(super) fn open(
 
 pub(super) fn stats(fd: BorrowedFd<'_>) -> io::Result<SocketStats> {
     let mut stats = SocketStats::default();
-    get_option(fd, libc::XDP_STATISTICS, &mut stats)?;
+    get_option(fd, xdp::XDP_STATISTICS, &mut stats)?;
     Ok(stats)
 }
 
@@ -796,7 +797,7 @@ mod tests {
 
     #[test]
     fn rx_only_ring_plan_prices_only_mapped_pages() {
-        let offset = || libc::xdp_ring_offset {
+        let offset = || crate::XdpRingOffset {
             producer: 0,
             consumer: 4,
             flags: 8,
@@ -805,7 +806,7 @@ mod tests {
         let mut budget = PortBudget {
             page: 4096,
             umem_left: 512 << 20,
-            offsets: libc::xdp_mmap_offsets {
+            offsets: crate::XdpMmapOffsets {
                 rx: offset(),
                 tx: offset(),
                 fr: offset(),
@@ -864,7 +865,7 @@ mod tests {
         ] {
             for fallback in [None, Some(libc::ENOBUFS)] {
                 let addr = umem.pointer.as_ptr() as usize as u64;
-                let reg = libc::xdp_umem_reg {
+                let reg = xdp::xdp_umem_reg {
                     addr,
                     len: page as u64,
                     chunk_size: FRAME_SIZE as u32,
@@ -1044,7 +1045,7 @@ mod tests {
 
     #[test]
     fn rejects_offsets_before_constructing_ring_pointers() {
-        let good = libc::xdp_ring_offset {
+        let good = crate::XdpRingOffset {
             producer: 0,
             consumer: 4,
             flags: 8,
@@ -1052,21 +1053,21 @@ mod tests {
         };
         assert!(RingLayout::new::<Descriptor>(&good, 4).is_ok());
         for offsets in [
-            libc::xdp_ring_offset {
+            crate::XdpRingOffset {
                 producer: 1,
                 ..good
             },
-            libc::xdp_ring_offset {
+            crate::XdpRingOffset {
                 consumer: 0,
                 ..good
             },
-            libc::xdp_ring_offset { flags: 16, ..good },
-            libc::xdp_ring_offset { desc: 17, ..good },
-            libc::xdp_ring_offset {
+            crate::XdpRingOffset { flags: 16, ..good },
+            crate::XdpRingOffset { desc: 17, ..good },
+            crate::XdpRingOffset {
                 producer: u64::MAX,
                 ..good
             },
-            libc::xdp_ring_offset {
+            crate::XdpRingOffset {
                 desc: u64::MAX - 7,
                 ..good
             },

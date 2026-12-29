@@ -1,6 +1,6 @@
 //! Configured TCP and UDP chains and QUIC datagram associations against independent loopback peers.
 
-#![cfg(all(target_os = "linux", feature = "rprx"))]
+#![cfg(all(any(target_os = "linux", target_os = "android"), feature = "rprx"))]
 
 use honk_outbound::proxy::SharedSourceOutbound as _;
 use std::fmt::Write as _;

@@ -314,7 +314,7 @@ async fn multi_eih_matches_peer() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn id_exhaustion_never_reuses_zero() {
     for (method, key) in [METHODS_2022[0], METHODS_2022[2]] {
@@ -383,7 +383,7 @@ async fn two_directions_make_progress() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tx_partial_prefix_fresh_ids() {
     use std::os::fd::AsRawFd;
@@ -440,7 +440,7 @@ async fn tx_partial_prefix_fresh_ids() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn rx_mixed_batch_keeps_tail() {
     let (method, key) = METHODS_2022[0];
@@ -479,7 +479,7 @@ async fn rx_mixed_batch_keeps_tail() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn gso_refusal_is_sticky_only_for_this_transport() {
     let (method, key) = METHODS_2022[0];
@@ -500,7 +500,7 @@ async fn gso_refusal_is_sticky_only_for_this_transport() {
     REFUSE_GSO.set(None);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn segmented_batch_preserves_ids_replay_and_unread_tail() {
     use honk_io::udp::BackendKind;
@@ -576,7 +576,7 @@ async fn segmented_batch_preserves_ids_replay_and_unread_tail() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn full_receive_hint_is_one_shot_and_only_bulk_tunes_the_socket() {
     use crate::util::receive_limits::{read, rmem_max};

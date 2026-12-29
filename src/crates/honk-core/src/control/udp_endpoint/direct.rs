@@ -124,7 +124,7 @@ impl DirectUdpCounters {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn merge(&mut self, other: Self) {
         self.send_batches = self.send_batches.saturating_add(other.send_batches);
         self.submitted_packets = self
@@ -238,7 +238,11 @@ impl Queue {
         pool: &UdpEndpointPool,
         _terminal: Option<&observation::SharedTerminal>,
     ) -> Result<Arc<Socket>, DirectUdpCandidate> {
-        #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+        #[cfg(all(
+            test,
+            feature = "embedded",
+            any(target_os = "linux", target_os = "android")
+        ))]
         if crate::control::packet_endpoint::tests::udp::unreachable::reject_registration(&candidate)
         {
             return Err(candidate);
@@ -366,7 +370,11 @@ impl Socket {
         payloads: &[&[u8]],
         gso: &mut bool,
     ) -> io::Result<(usize, bool)> {
-        #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+        #[cfg(all(
+            test,
+            feature = "embedded",
+            any(target_os = "linux", target_os = "android")
+        ))]
         if let Some(error) = crate::control::packet_endpoint::tests::udp::unreachable::send_error(
             self.target(),
             "queue_direct",
@@ -463,13 +471,16 @@ impl Socket {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 impl PacketScope {
     pub(crate) fn bound_native_udp_buffers(&self) -> Option<Result<usize, Option<i32>>> {
-        self.direct_udp_queue().map(|queue| {
-            (queue.backend == BackendKind::IoUring)
-                .then_some(usize::from(queue.rx_buffers))
-                .ok_or(queue.probe_errno)
+        self.direct_udp_queue().map(|queue| match queue.backend {
+            #[cfg(target_os = "linux")]
+            BackendKind::IoUring => Ok(usize::from(queue.rx_buffers)),
+            #[cfg(target_os = "linux")]
+            _ => Err(queue.probe_errno),
+            #[cfg(not(target_os = "linux"))]
+            _ => Err(None),
         })
     }
 }

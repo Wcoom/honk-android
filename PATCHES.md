@@ -1,6 +1,6 @@
 # honk-android：对上游 honk 的改动清单
 
-本补丁以 `daeuniverse/honk` `main` 分支的 [`3c38c326`](https://github.com/daeuniverse/honk/commit/3c38c3261a24b749b82a7fe61d3c8f91dd6c6395) 为基线。`patches/honk-android.patch` 中的文件路径相对于 `src/`，不包含被忽略的 `AGENTS.md` 和 Python 字节码。
+本补丁以 `daeuniverse/honk` 的 `main` 分支提交 [`69b7d088`](https://github.com/daeuniverse/honk/commit/69b7d08842cbef3b7b543490fac3ed7d17663e41) 为基线。`patches/honk-android.patch` 中的路径均相对于 `src/`，排除 `target/`、被忽略的 `AGENTS.md`、`__pycache__/` 和 Python 字节码。
 
 ## 1. eBPF 数据面：适配 Android GKI 6.1+ / 6.6+ Verifier（1M 指令上限 + 512B 栈上限）
 
@@ -88,12 +88,10 @@
 
 ## 8. 上游已合入的修复与保留的 Android 补丁
 
-- **修复 `#569`（热重载后 `HealthHistory` 观测纪元被清零导致探活结果永不更新）**：
-  - `crates/honk-core/src/control/reload/transaction.rs`：将 `plane.alive_set.invalidate_group_health_observations()` 移至 `install_health(&p.reused)`（内部调用 `sync_group_check_urls` 开启新观测纪元）之前，避免提交收尾阶段把新纪元重置为 `None`。
+- **`#569` 热重载后探活结果停止更新** 已由上游 `#677`（`e261b677`）合入。启用 Native API 时，`control/reload/transaction.rs` 先让旧的健康观测失效，再由 `install_health(&p.reused)` 开启新一轮观测。重载后旧探测结果会被拒绝，新结果可继续写入 `HealthHistory`。
 - **修复 `#583` / `#606`（PPPoE 重拨或手机 Wi-Fi↔5G 切网后直连 UDP DNS `UdpPool` 永久卡死在 `ENETUNREACH`）**：
   - 采用上游 `ed548cf` 的 `send_retires_socket`。路由失效时旧分片停止接收新查询，允许在途查询完成；延迟 ICMP、`EMSGSIZE` 不触发整池关闭。保留成功发送或收到应答才刷新 `last_activity` 的逻辑。
-- **修复 `#605`（两个订阅提供同一节点时地理数据更新报 `dependency_validation_failed`）**：
-  - `crates/honk-core/src/native_api/offline.rs`、`crates/honk-core/src/native_api/config/coordinator/geodata.rs`：离线准入在 `rebase_subscription_nodes` 之后对跨订阅重复节点执行去重（保留首个订阅副本并发出告警，与运行时 `drop_nodes_published_elsewhere` 一致，同时保留静态 `node {}` 重复校验），并在地理数据依赖校验失败时记录真实诊断码与原因。
+- **`#605` 跨订阅重复节点导致地理数据更新失败** 已由上游 `#678`（`69b7d088`）合入。`native_api/offline.rs` 在 `rebase_subscription_nodes` 后调用 `drop_repeated_cached_nodes`，优先保留活跃订阅的节点。只有缓存副本时，按订阅声明顺序保留首份。静态节点的重复校验不变，Android 仍在 `native_api/config/coordinator/geodata.rs` 记录依赖校验失败的诊断码和原因。
 - **修复 `#596`（启用 `nfqueue_enable: true` 运行时触发 `DirectArmed flow lost its initializer before activation` 致命退出）**：
   - 采用上游 `d251b0b6` 的单写锁激活和批量清理，取代下游独立的 `armed_at` 超时预算。取消操作等待已武装流完成，真实激活失败仍按上游处理。
 - **修复 `#617`（单个节点 TLS 预检失败如非法 `pinSHA256` 阻断整个节点集与订阅发布）**：
@@ -111,7 +109,8 @@
   - `control/runtime.rs`：`run_tcp_admission_scaler` 迁至 `spawn_blocking`，无活跃连接且处于基准预算时跳过 `/proc/self/fd` 扫描。
   - `control/packet_sniffer.rs`、`subscription/supervisor.rs`、`clash_api.rs`：空闲/无订阅/无 UI 连接时完全挂起或退出（消除 4 Hz 与 1 Hz 空转定时器）。
   - `native_api/settings.rs`：恢复 Android 默认 `RecorderMode::Auto`（仍保留 `HONK_RECORD_ALWAYS` 显式开关），避免 `DATAPATH_FLAG_TRACE_ENABLED` 24/7 常驻。
-  - `dns/transport/doh.rs`、`control/reload/warm.rs`、`honk-outbound/src/alive/runner.rs`、`control/cache.rs`、`control/janitor{,.rs,/tick.rs}`、`ebpf/real/iface_watch.rs`、`main.rs`：DoH H2 空闲 90s 自动关闭、Selector 预热 60s 无流量降频、alive 恢复检测 60s 下限、SQLite 延迟样本脏检查、BPF janitor 自适应退避 `2s..10s`、netlink 对账 300s、Android 默认 4 个 Tokio worker 线程（支持 `HONK_WORKER_THREADS` 覆盖）。
+  - `dns/transport/doh.rs`、`control/reload/warm.rs`、`honk-outbound/src/alive/runner.rs`、`control/cache.rs`、`control/janitor{,.rs,/tick.rs}`、`ebpf/real/iface_watch.rs`：DoH H2 空闲 90s 自动关闭、Selector 预热 60s 无流量降频、alive 恢复检测 60s 下限、SQLite 延迟样本脏检查、BPF janitor 自适应退避 `2s..10s`、netlink 对账 300s。
+  - 旧版 `main.rs` 曾将 Android 默认 Tokio worker 数限制为最多 4 个。现已移除该上限，默认按系统可用并行度调度，详见 §13。
 - **Linux 6.18 / Android 细节收敛**：
   - `daens.rs` & `ebpf/startup.rs`：仅在配置 `lan_interface` 时开启 `net.ipv6.conf.all.forwarding=1`，保护后台蜂窝 `rmnet_data*` 的 IPv6 SLAAC RA；
   - `ebpf/real/attach.rs`：`upgrade_android_cgroup_legacy_hooks` 收窄至实际挂载的 6 类 hook；
@@ -159,3 +158,33 @@
   - `crates/honk-core/src/ebpf/real/kernel_diag.rs` 将 `SOCK_OPS::bpf_get_netns_cookie` 能力探测改为 `sockops_netns_cookie_supported()`。探测程序设置 `r0 = 1` 返回合法判定值，以 `BPF_PROG_LOAD` 的结果判断支持情况，消除启动探测在 `dmesg` 中留下的校验失败记录与对日志文本的依赖。
   - `skill/honk-android/scripts/deploy_honk_android.sh` 移除对已有 `honk/` 目录树的 `chown -R`，仅初始化缺失目录并设置本次推送文件的属主，保留已有状态库与地理数据目录权限。
 - **补丁验证** `patches/honk-android.patch` 基于 `3c38c326`，涉及 148 个文件，共 35,878 行。双向 `git apply --check` 与 CI 反向校验通过。构建与实机结果见 [v1.0.21 发布记录](./CHANGELOG.md#v1021-2026-12-28)。
+
+## 13. 上游同步、Google Bionic 动态链接与 Tokio 多核调度
+
+### 上游同步
+
+合入 [daeuniverse/honk `3c38c326..69b7d088`](https://github.com/daeuniverse/honk/compare/3c38c326...69b7d088) 的 15 笔提交。
+
+- `#677` 和 `#678` 分别合入 §8 中的探活与地理数据修复。`#682` 使 Hysteria2 跳端口节点的 ID 不再随名义端口变化，已有跳端口节点的 ID 在升级时会变化一次。`#689` 修复独立 TUN 正常停止时的调试断言，并恢复运行中 TUN 故障的日志。
+- UDP 批量接收复用缓冲区和系统调用描述符。WireGuard 批量处理隧道流量，按需唤醒处理任务，作用域关闭时唤醒所有等待 UDP 发送确认的任务。
+- Netstack 在连续发包时复用缓冲区，减少每次只读取少量数据时的冗余 TCP 窗口更新。BBR 结合丢包、RTT 和交付速率区分随机丢包与拥塞。在支持 TSO 的独立 TUN 队列上，并发 Direct TCP 下载共享发送预算。连接槽位被复用后，仍按完整 `FlowId` 回收已中止的旧流，避免阻塞停机。
+
+### Android 11–18 构建目标
+
+- `build.sh` 从静态 `aarch64-unknown-linux-musl` + `jemalloc` 切换到 **Google Bionic 动态链接**（`aarch64-linux-android`，最低 API 30）。`toolchain/aarch64-linux-android-{clang,clang++,link}` 和 `toolchain/android-arm64.cmake` 封装 Android NDK r29。C++ 运行库静态链接 `libc++_static.a` 和 `libc++abi.a`。历史 musl 包装器与 `lib/` 仍供其他本地工具使用。
+- Android 构建使用系统 `libc.so` 的内存分配器（通常为 Scudo），避免 `jemalloc` 在编译期绑定页大小。所有 `LOAD` 段按 16 KB（`0x4000`）对齐，兼顾 4 KB 和 16 KB 页设备。MTE 支持取决于设备硬件与系统配置。
+- `honk-core`、`honk-outbound`、`honk-io`、`honk-xsk` 和 `honk-nfqueue` 按需采用 `any(target_os = "linux", target_os = "android")`。对齐 Bionic ABI，使用 `linux-raw-sys` 补齐套接字、Netlink 和 AF_XDP 定义。`libsystemd` 和 `io_uring` 仍仅用于桌面 Linux。
+- `DirectUdpCandidate` 在守护进程模式下支持 `SO_MARK` 或兼容路径的 TGID 旁路，保留对网络代次和套接字保护状态的校验。BoringSSL 在 Android 上通过 `set_default_paths()` 加载系统 CA 路径，同时保留内置根证书。
+- **ELF 验收** 产物为 AArch64 PIE，`Type=DYN`、`PT_INTERP=/system/bin/linker64`，启用 `BIND_NOW`、`NOW PIE` 和 `GNU_RELRO`，无 `RPATH/RUNPATH`。`DT_NEEDED` 仅含 `libc.so`、`libm.so`、`libdl.so`。219 个强导入符号均可由 NDK API 30 库解析，未检出宿主机路径。
+
+### `tokio-rt-worker` 多核调度
+
+- `main.rs` 移除 `.min(4)`，不再为 Android 设置固定的 worker 数量上限。仅当 `HONK_WORKER_THREADS` 为正整数时显式指定线程数，否则由 Tokio 读取 `TOKIO_WORKER_THREADS`，未设置时按 `available_parallelism()` 决定。
+- Tokio `1.54.1` 使用稳定参数 `event_interval(31)`、`max_io_events_per_tick(256)` 和 `max_io_events_per_busy_tick(32)`。`thread_keep_alive(60s)` 让空闲阻塞线程可复用 60 秒。保留自适应 `global_queue_interval`、默认 `max_blocking_threads` 和默认 2 MiB 线程栈（大小为 16 KB 的 128 倍）。
+- 在创建多线程池前分流短命令。`--help` 和 `--version` 由 clap 直接处理，`-t` 同步校验配置，Clash 子命令使用当前线程运行时。
+- `control/cache.rs` 在无缓存数据库且无需保存订阅时跳过状态维护定时器。`dns/transport/udp_pool.rs` 在请求正常完成后省去析构时的重复加锁和查表，取消时先关闭接收端，避免在锁内唤醒已取消的任务。
+
+### 验证结果
+
+- **补丁** `patches/honk-android.patch` 基于 `69b7d088`，涉及 **273 个文件，共 43,849 行**。干净上游目录的正向 `git apply --check` 和仓库根目录的 `git apply --directory=src -R --check patches/honk-android.patch` 均通过。
+- **构建与真机** eBPF 对象校验通过，TC 调用链最大栈深估算为 416 B（上限 512 B）。非沙箱宿主机单测零失败。OnePlus 13（Android 17，API 37）上观测到 8 个 `tokio-rt-worker` 跨 CPU 0–7 运行，切网后自动重挂。国内直连和海外代理两组并发 HTTPS 请求均为 16/16 成功。完整数据见 [2026-12-29 未发布记录](./CHANGELOG.md#unreleased-2026-12-29)。

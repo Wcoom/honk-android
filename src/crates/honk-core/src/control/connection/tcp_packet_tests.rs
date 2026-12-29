@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "tcp_packet_tests/worker.rs"]
 mod worker;
 
@@ -1709,7 +1709,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
         });
         let (mut wire, flow) = Wire::connect("198.51.100.53:53".parse()?)?;
         let plane = plane(config)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let budget = MemoryBudget::new(64 << 20);
             let (realm, mut owners) = crate::control::netstack::capture_realm_for_workers(

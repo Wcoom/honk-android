@@ -57,16 +57,19 @@ async fn local_groups(
     (endpoints, supervisor, sets)
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn secondary_issuers_keep_full_rings_before_optional_local_growth() {
     check_four_issuers(true).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn four_bound_issuers_keep_wide_windows_during_udp_exchange() {
     check_four_issuers(false).await;
 }
 
+#[cfg(target_os = "linux")]
 async fn check_four_issuers(tight: bool) {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let gate = Arc::new(false.into());
@@ -246,7 +249,10 @@ async fn cancelled_window_loan_returns_bound_drivers_on_the_issuer() {
             errno,
             libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP
         )),
-        Err(None) => assert_eq!(std::env::var("HONK_UDP_IO_BACKEND").as_deref(), Ok("epoll")),
+        Err(None) => {
+            #[cfg(target_os = "linux")]
+            assert_eq!(std::env::var("HONK_UDP_IO_BACKEND").as_deref(), Ok("epoll"));
+        }
     }
     drop(release);
     assert_eq!(

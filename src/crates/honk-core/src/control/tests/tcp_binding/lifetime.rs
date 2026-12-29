@@ -602,7 +602,7 @@ async fn half_close(sender: &mut TcpStream, receiver: &mut TcpStream) -> anyhow:
 }
 
 fn unacked(stream: &TcpStream) -> anyhow::Result<u32> {
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut info: linux_raw_sys::net::tcp_info = unsafe { std::mem::zeroed() };
     let mut length = std::mem::size_of_val(&info) as libc::socklen_t;
     ensure!(
         unsafe {
@@ -610,7 +610,7 @@ fn unacked(stream: &TcpStream) -> anyhow::Result<u32> {
                 stream.as_raw_fd(),
                 libc::IPPROTO_TCP,
                 libc::TCP_INFO,
-                (&mut info as *mut libc::tcp_info).cast(),
+                (&mut info as *mut linux_raw_sys::net::tcp_info).cast(),
                 &mut length,
             )
         } == 0,

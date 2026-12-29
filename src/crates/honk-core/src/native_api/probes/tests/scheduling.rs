@@ -664,7 +664,7 @@ async fn attempt_timeout_is_per_member_and_covers_http_and_both_dns_exchanges() 
     worker.await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn raw_attempt_timeout_bounds_an_unanswered_loopback_connect() {
     // Fill our own Linux loopback listener's single accept slot, without

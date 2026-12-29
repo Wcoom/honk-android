@@ -450,7 +450,11 @@ pub(super) struct ReadyEndpoint {
 }
 
 // Retiring is inline in every UDP table entry, not just entries with Host metadata.
-#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android"),
+    target_pointer_width = "64"
+))]
 const _: () = assert!(size_of::<EndpointEntry>() <= 208);
 
 pub(super) enum EndpointEntry {
@@ -632,15 +636,13 @@ impl UdpInitLease {
         flow: Option<Arc<crate::observe::flows::FlowGuard>>,
     ) -> Option<observation::SharedTerminal> {
         let flow = flow?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let packet_budget = self.pool.memory_budget.as_ref().filter(|_| {
             self.pool.bare_idle.is_some()
                 || self
                     .packet_source()
                     .is_some_and(|source| source.owner().is_local())
         });
-        #[cfg(all(packet_datapath, not(target_os = "linux")))]
-        let packet_budget = self.pool.memory_budget.as_ref();
         let terminal = self.initializer.native_terminal.get_or_init(
             &flow,
             &self.pool,
@@ -1295,7 +1297,10 @@ impl UdpEndpointPool {
             stats.record_udp_capacity_rejection();
             return EndpointReservation::CapacityRejected;
         };
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            feature = "packet-ebpf"
+        ))]
         let packet_source = {
             let mut packet_source = packet_source;
             if let Some(source) = &mut packet_source {

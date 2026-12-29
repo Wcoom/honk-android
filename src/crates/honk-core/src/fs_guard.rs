@@ -145,7 +145,7 @@ impl PinnedDirRef<'_> {
         fstatat(self.0, name, AtFlags::AT_SYMLINK_NOFOLLOW)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn is_same_regular_file<P: ?Sized + NixPath>(
         self,
         name: &P,

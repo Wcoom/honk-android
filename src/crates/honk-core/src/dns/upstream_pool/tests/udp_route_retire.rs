@@ -204,7 +204,7 @@ async fn maintenance_detaches_borrowed_retiring_primary_but_keeps_idle_healthy_p
     pool.close().await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn repeated_route_failures_release_fds_and_tasks() {
     if !in_child("repeated_route_failures_release_fds_and_tasks") {

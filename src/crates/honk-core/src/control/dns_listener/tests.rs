@@ -868,7 +868,7 @@ async fn bound_dns_projects_udp_and_each_current_tcp_frame() {
     .expect("bound DNS must use current per-frame admission");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn bound_dns_facts_survive_host_pause_and_rebind() {
     use crate::control::netstack::auxiliary_scope;
@@ -969,7 +969,10 @@ async fn bound_dns_facts_survive_host_pause_and_rebind() {
     controller.shutdown(Duration::from_secs(1)).await;
 }
 
-#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    feature = "packet-ebpf"
+))]
 #[test]
 #[ignore = "requires the disposable kernel VM gate and SO_MARK privileges"]
 fn tun_prepared_listener_marks_tcp_udp_and_accepted_sockets() {

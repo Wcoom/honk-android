@@ -55,6 +55,9 @@ honk-netstack.workspace = true
 boringtun = { version = "0.7.1", default-features = false }
 ipnet.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+linux-raw-sys.workspace = true
+
 [dev-dependencies]
 chrono.workspace = true
 honk-io = { workspace = true, features = ["test-support"] }

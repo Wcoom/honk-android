@@ -404,7 +404,7 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
     api.shutdown().await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn auxiliary_pause_before_udp_ready_commit_preserves_retirement_reason() {
     let api = NativeFlowApi::new().await;

@@ -205,7 +205,7 @@ async fn packet_cache_reuse_preserves_only_the_original_owner_deadline() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test(start_paused = true)]
 async fn gateway_fact_requires_present_unanimous_bounded_owners() {
     let ip = "192.0.2.90".parse().unwrap();
@@ -239,7 +239,7 @@ async fn gateway_fact_requires_present_unanimous_bounded_owners() {
     assert_eq!(state.gateway_fact(ip, now).unwrap().0.bitmap, [0; 8]);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[ignore = "requires disposable XDP VM and real BPF maps"]
 async fn kernel_gateway_global_dns_publication() {

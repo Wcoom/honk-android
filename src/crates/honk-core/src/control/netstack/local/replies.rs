@@ -1,16 +1,16 @@
 use super::*;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::control::netstack::direct_reply::ReplyDelivery;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod direct;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(in crate::control::netstack) use direct::PhysicalReceipts;
 
 pub(super) struct ReplyRoute {
     pub source: SocketAddr,
     pub client: SocketAddr,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub peer: Option<PeerHold>,
 }
 
@@ -26,10 +26,12 @@ enum Phase {
     Empty,
     Queued,
     Claimed,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     Emitting,
     // The waiter left after claim. Only the owner can release this generation.
-    Detached(#[cfg(target_os = "linux")] Option<Arc<dyn ReplyDelivery>>),
+    Detached(
+        #[cfg(any(target_os = "linux", target_os = "android"))] Option<Arc<dyn ReplyDelivery>>,
+    ),
     Done(io::Result<usize>),
 }
 
@@ -86,7 +88,7 @@ impl Replies {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn retains(&self, matches: impl Fn(&ReplyRoute) -> bool) -> bool {
         self.free.len() != self.slots.len()
             && self
@@ -124,7 +126,7 @@ impl Replies {
         count
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn wait_for_room(&mut self, index: usize, waker: &Waker) {
         if let Some((_, old)) = self.room.iter_mut().find(|(i, _)| *i == index) {
             old.clone_from(waker);
@@ -137,7 +139,7 @@ impl Replies {
     fn poll_ready(&mut self, id: ReplyId, cx: Option<&Context<'_>>) -> Poll<()> {
         let slot = &mut self.slots[usize::from(id.index)];
         let closed = self.closed;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let closed = closed && !matches!(slot.phase, Phase::Emitting);
         if closed || slot.generation != id.generation || matches!(slot.phase, Phase::Done(_)) {
             return Poll::Ready(());
@@ -212,7 +214,7 @@ impl Replies {
         slot.route = Some(ReplyRoute {
             source: sender.source,
             client,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             peer: sender
                 .packet_source
                 .as_ref()
@@ -289,9 +291,9 @@ impl Replies {
         let slot = &mut self.slots[usize::from(id.index)];
         match slot.phase {
             Phase::Claimed => slot.phase = Phase::Done(result),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             Phase::Emitting => slot.phase = Phase::Done(result),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             Phase::Detached(Some(_)) => unreachable!("delivery not collected"),
             Phase::Detached(..) => {
                 slot.phase = Phase::Empty;
@@ -326,12 +328,12 @@ impl Replies {
             }
             Phase::Claimed => {
                 slot.phase = Phase::Detached(
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     None,
                 );
                 false
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             Phase::Emitting => {
                 slot.phase = Phase::Detached(None);
                 false
@@ -366,7 +368,7 @@ impl Replies {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct ClaimedReply {
     id: ReplyId,
     route: ReplyRoute,
@@ -376,7 +378,7 @@ struct ClaimedReply {
     output: Option<usize>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) struct ReplyBatch<'a> {
     scope: &'a PacketScope,
     shared: &'a LocalShared,
@@ -389,7 +391,7 @@ pub(crate) struct ReplyBatch<'a> {
     first_output: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl PacketDriver {
     pub(crate) fn enable_generated_udp(&mut self) {
         self.local
@@ -419,7 +421,7 @@ impl PacketDriver {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl PacketScope {
     // The device owner services generated CQ and queued returns only after this batch.
     // Producers, cancellation and close may run during encoding.
@@ -472,13 +474,13 @@ impl PacketScope {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 enum ReplyNotice {
     Wake(Waker),
     Detached(Arc<dyn ReplyDelivery>, Option<usize>),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for ReplyBatch<'_> {
     fn drop(&mut self) {
         if self.len == 0 {
@@ -576,7 +578,7 @@ impl Drop for ReplyBatch<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl ReplyBatch<'_> {
     // The FIFO still owns each exact tuple, and SourceUpdate covers this IP. Transfer
     // the run before either protection ends, including a publisher's interrupted head.
@@ -710,7 +712,7 @@ impl ReplyBatch<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl LocalOwner {
     fn encode_udp_reply(
         &mut self,

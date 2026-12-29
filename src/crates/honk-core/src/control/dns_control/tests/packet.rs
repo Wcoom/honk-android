@@ -1,6 +1,10 @@
 use super::*;
 
-#[cfg(all(feature = "embedded", packet_datapath, target_os = "linux"))]
+#[cfg(all(
+    feature = "embedded",
+    packet_datapath,
+    any(target_os = "linux", target_os = "android")
+))]
 #[tokio::test]
 async fn embedded_aaaa_withdraws_only_the_ipv6_fact() {
     use crate::dns::runtime::{
@@ -175,7 +179,7 @@ async fn trusted_packet_and_listener_answers_share_the_tc_projection() {
     controller.shutdown(Duration::from_secs(1)).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
     use crate::control::netstack::auxiliary_scope;
@@ -244,7 +248,7 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
     controller.shutdown(Duration::from_secs(1)).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn host_dns_test_router() -> Arc<Router> {
     Arc::new(
         Router::from_config(
@@ -258,7 +262,7 @@ fn host_dns_test_router() -> Arc<Router> {
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[ignore = "requires disposable XDP VM and real BPF maps"]
 async fn kernel_gateway_auxiliary_drain_fences_queued_fills() {

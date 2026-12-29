@@ -1,6 +1,6 @@
 //! Physical socket admission. A network transition invalidates work begun under the old policy.
 use socket2::{Domain, Protocol, Socket, Type};
-#[cfg(any(feature = "socket-protect", target_os = "linux"))]
+#[cfg(any(feature = "socket-protect", target_os = "linux", target_os = "android"))]
 use std::os::fd::AsRawFd;
 use std::{io, net::IpAddr};
 
@@ -355,7 +355,7 @@ pub(super) async fn open_socket(
         (Socket::new(domain, kind, protocol)?, admission)
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     match _mark.filter(|_| !admission.uses_protector()) {
         Some(mark) => super::set_mark_best_effort(&socket, mark)?,
         None => super::tag_socket_tgid(socket.as_raw_fd())?,

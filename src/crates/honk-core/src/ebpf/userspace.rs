@@ -7,9 +7,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod gateway;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use gateway::GatewayReload;
 
 pub struct UserspaceBackend {
@@ -18,7 +18,7 @@ pub struct UserspaceBackend {
     has_gateway_auxiliary: AtomicBool,
     pname_support: PnameSupportCell,
     mode_flags: u32,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     gateway: gateway::GatewayState,
 }
 
@@ -32,12 +32,16 @@ impl UserspaceBackend {
             has_gateway_auxiliary: AtomicBool::new(false),
             pname_support,
             mode_flags: 0,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             gateway: Default::default(),
         }
     }
 
-    #[cfg(all(target_os = "linux", test, feature = "packet-ebpf"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        test,
+        feature = "packet-ebpf"
+    ))]
     pub(crate) fn gateway(&self) -> Option<&Arc<GatewayPublisher>> {
         self.gateway.publisher.as_ref()
     }
@@ -71,7 +75,7 @@ impl PolicyBackend for UserspaceBackend {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn gateway_reload(&mut self) -> Option<&mut dyn GatewayReload> {
         Some(self)
     }
@@ -81,7 +85,7 @@ impl PolicyBackend for UserspaceBackend {
         Ok(self)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn install_gateway(&mut self, gateway: Option<Arc<GatewayPublisher>>) -> anyhow::Result<()> {
         if let Some(publisher) = &gateway {
             anyhow::ensure!(
@@ -110,7 +114,7 @@ impl PolicyBackend for UserspaceBackend {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn activate_gateway_start(
         &mut self,
         publisher: &Arc<GatewayPublisher>,
@@ -186,7 +190,7 @@ impl PolicyBackend for UserspaceBackend {
         plan: &crate::control::routing_matcher::RoutingPushPlan,
         learned_domains: &[(LpmKey, DomainRouting)],
     ) -> anyhow::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(gateway) = &self.gateway.publisher {
             gateway.publish(plan)?;
             if let Err(error) = self.policy.publish(plan, learned_domains, |_, _| Ok(())) {
@@ -240,7 +244,7 @@ impl PolicyBackend for UserspaceBackend {
                 == 0,
             "packet software policy cannot enable NFQUEUE or kernel route witnesses"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(gateway) = &self.gateway.publisher {
             gateway.set_mode_flags(flags)?;
         }
@@ -260,7 +264,7 @@ impl PolicyBackend for UserspaceBackend {
     async fn cleanup(&mut self) -> anyhow::Result<()> {
         self.admission.store(false, Ordering::SeqCst);
         self.has_gateway_auxiliary.store(false, Ordering::Release);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             self.gateway.dns_reload = gateway::GatewayDnsReload::Closed;
             self.gateway.started = false;
@@ -288,7 +292,7 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn dns_projection_skips_tc_rows_and_reloads_the_plan() {
         use crate::dns::projection::{

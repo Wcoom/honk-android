@@ -365,7 +365,7 @@ impl Wire {
         }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn native_receive_slots_grow_only_under_funded_backlog_and_refund_on_close() {
     for tight in [false, true] {
@@ -397,7 +397,7 @@ async fn native_receive_slots_grow_only_under_funded_backlog_and_refund_on_close
         assert_eq!(budget.used(), 0, "receiver retained a grant after join");
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn native_batch_rechecks_view_after_a_pending_receipt_and_tuple_reuse() {
     let budget = honk_netstack::MemoryBudget::new(16 << 20);
@@ -443,7 +443,7 @@ async fn native_batch_rechecks_view_after_a_pending_receipt_and_tuple_reuse() {
     assert_eq!(budget.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn one_admitted_run_delivers_consecutive_peers_but_not_foreign_views() {
     let budget = honk_netstack::MemoryBudget::new(16 << 20);
@@ -476,7 +476,7 @@ async fn one_admitted_run_delivers_consecutive_peers_but_not_foreign_views() {
     assert_eq!(budget.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_accounts_same_peer_prefix_before_tail_credit() {
     let budget = honk_netstack::MemoryBudget::new(32 << 20);
@@ -544,7 +544,7 @@ async fn tun_accounts_same_peer_prefix_before_tail_credit() {
     assert_eq!(budget.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod physical {
     use super::*;
     use crate::control::netstack::{PacketDriver, PacketOwner, PacketScope, capture_realm};

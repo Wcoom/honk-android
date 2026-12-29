@@ -1,0 +1,14 @@
+#!/bin/bash
+set -eu
+llvm="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+libs="$llvm/sysroot/usr/lib/aarch64-linux-android"
+args=()
+# clang 是 C 驱动，会忽略 -static-libstdc++。在原链接顺序中直接指定 NDK 静态档案。
+for arg in "$@"; do
+    case "$arg" in
+        -lc++|-lstdc++|-lc++_static) args+=("$libs/libc++_static.a" "$libs/libc++abi.a") ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec "$llvm/bin/aarch64-linux-android30-clang" -Wl,--as-needed \
+    "${args[@]}" -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,relro,-z,now

@@ -195,7 +195,7 @@ fn tun_restart_identity_covers_every_owned_device_value() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_reload_rejects_unavailable_packet_facts_before_publication() {
     use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
@@ -248,7 +248,7 @@ async fn tun_reload_rejects_unavailable_packet_facts_before_publication() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn polling_config() -> Config {
     honk_config::parser::parse_dae_config(
         r#"
@@ -277,7 +277,7 @@ fn polling_config() -> Config {
     .unwrap()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn polling_reload_changes_consumer_but_never_grants_new_quota() {
     use honk_config::datapath::PollMode;
@@ -359,7 +359,7 @@ async fn polling_reload_changes_consumer_but_never_grants_new_quota() {
     plane.shutdown_runtime(None, None).await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn participant_prepare_rejects_known_mismatch_but_lost_commit_race_stays_event() {
     use super::poll_budget::QuotaPolicy;
@@ -1926,11 +1926,28 @@ async fn native_generation_is_reloading_until_the_activation_returns() {
 }
 
 #[tokio::test]
-async fn native_reload_preserves_live_health_observation_epoch_for_probes() {
+async fn native_reload_rejects_old_probe_tickets_and_resumes_health_capture() {
     use honk_outbound::alive::{GroupProbeContext, HealthMeasurement, HealthObservation};
+
     let mut cp = test_cp().await;
-    cp.alive_set.enable_health_history();
     let _native = crate::observe::test_support::attach(&mut cp).await;
+    let alive = Arc::clone(&cp.alive_set);
+    alive.enable_health_history();
+    let node = honk_config::config::DIRECT_NODE_ID;
+    let context = GroupProbeContext {
+        group_id: uuid::Uuid::from_u128(1),
+        member_id: node,
+    };
+    let sample = HealthObservation::probe(
+        ProbeDomain::Tcp,
+        HealthMeasurement::HttpHeaders,
+        IpVersion::V4,
+        Some(Duration::from_millis(1)),
+        std::time::SystemTime::UNIX_EPOCH,
+    );
+    let old = alive.probe_ticket(node);
+    assert!(alive.complete_probe(&old, Some(context), sample));
+
     assert!(
         cp.apply_runtime_config(
             changed_routing_config(),
@@ -1940,25 +1957,10 @@ async fn native_reload_preserves_live_health_observation_epoch_for_probes() {
         .await
         .accepted()
     );
-    let node = honk_config::config::DIRECT_NODE_ID;
-    let group_id = uuid::Uuid::new_v4();
-    let context = GroupProbeContext {
-        group_id,
-        member_id: node,
-    };
-    let sample = HealthObservation::probe(
-        ProbeDomain::Tcp,
-        HealthMeasurement::HttpHeaders,
-        IpVersion::V4,
-        Some(Duration::from_millis(12)),
-        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(12),
-    );
-    let ticket = cp.alive_set.probe_ticket(node);
-    assert!(
-        cp.alive_set.complete_probe(&ticket, Some(context), sample),
-        "live reload must not wipe HealthHistory epoch after sync_group_check_urls (#569)"
-    );
-    assert_eq!(cp.alive_set.group_health_observations(group_id).len(), 1);
+    assert!(alive.group_health_observations(context.group_id).is_empty());
+    assert!(!alive.complete_probe(&old, Some(context), sample));
+    let current = alive.probe_ticket(node);
+    assert!(alive.complete_probe(&current, Some(context), sample));
 }
 
 fn score_reload_context() -> honk_outbound::group::ScoreSelectionContext {
@@ -2323,7 +2325,7 @@ async fn mode_reset_failure_still_restarts_warm_and_syncs_probes() {
     cp.stop_selector_warm_coordinator().await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn cancelling_during_or_after_fence_requires_a_full_recovery() {
     for physical in [false, true] {
@@ -3022,7 +3024,7 @@ async fn reload_timeout_keeps_runtime_and_restores_admission() {
     assert!(pool.is_empty());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) async fn preregistered_packet_plane(
     config: Config,
     has_gateway_auxiliary: bool,
@@ -3057,7 +3059,7 @@ pub(crate) async fn preregistered_packet_plane(
     cp
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn auxiliary_reload_is_fenced_before_publisher_registration() {
     use crate::ebpf::userspace::GatewayReload;
@@ -3110,7 +3112,7 @@ async fn auxiliary_reload_is_fenced_before_publisher_registration() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn canceled_auxiliary_reload_recovers_the_canonical_config_before_and_after_commit() {
     use honk_config::datapath::LanInterface;

@@ -15,7 +15,10 @@ pub(crate) enum Component {
     #[cfg_attr(not(feature = "legacy-tc"), allow(dead_code))]
     IfaceWatch,
     PnameRouting,
-    #[cfg_attr(not(all(feature = "legacy-tc", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "legacy-tc", any(target_os = "linux", target_os = "android"))),
+        allow(dead_code)
+    )]
     UdpTrace,
     QuicProbe,
     #[cfg_attr(not(feature = "legacy-tc"), allow(dead_code))]
@@ -97,7 +100,10 @@ impl Degradations {
         }
     }
 
-    #[cfg(any(test, all(feature = "legacy-tc", target_os = "linux")))]
+    #[cfg(any(
+        test,
+        all(feature = "legacy-tc", any(target_os = "linux", target_os = "android"))
+    ))]
     pub(crate) fn get(&self, component: Component) -> Option<Issue> {
         self.entries.lock()[component as usize]
             .as_ref()

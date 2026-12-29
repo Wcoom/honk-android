@@ -148,14 +148,22 @@ pub struct UdpPool {
 }
 
 struct PendingGuard<'a> {
-    pool: &'a UdpPool,
+    state: &'a Mutex<State>,
     id: u16,
     nonce: u64,
+    reply: oneshot::Receiver<Result<Vec<u8>, SharedError>>,
 }
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.pool.state.lock();
+        // The receive loop removes the entry before sending the reply. Only
+        // cancellation, timeout or send failure needs to look it up again.
+        if self.reply.is_terminated() {
+            return;
+        }
+        // Removing the sender must not wake the cancelled task under the pool lock.
+        self.reply.close();
+        let mut state = self.state.lock();
         if state
             .pending
             .get(&self.id)
@@ -255,7 +263,7 @@ impl UdpPool {
         )
         .await?;
         socket.set_nonblocking(true)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if !admission.uses_protector() {
             honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())?;
         }
@@ -387,10 +395,11 @@ impl UdpPool {
             );
             (id, nonce)
         };
-        let _pending = PendingGuard {
-            pool: self,
+        let mut pending = PendingGuard {
+            state: &self.state,
             id,
             nonce,
+            reply: receiver,
         };
         let mut wire = query.to_vec();
         wire[..2].copy_from_slice(&id.to_be_bytes());
@@ -423,7 +432,7 @@ impl UdpPool {
                 reporter.setup_succeeded();
                 reporter.tx(query.len() as u64);
             }
-            let reply = Self::received_reply(receiver.await)?;
+            let reply = Self::received_reply((&mut pending.reply).await)?;
             if let Some(meter) = reporter {
                 meter.rx(reply.len() as u64);
             }
@@ -836,7 +845,7 @@ mod tests {
         responder.await.unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn refused_peer_fails_promptly_and_recovers_without_socket_replacement() {
         // The loop frees a port and rebinds it below. IPv4 uses a loopback
@@ -887,7 +896,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn packet_error_does_not_fail_another_pending_query() {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1043,6 +1052,46 @@ mod tests {
                 .contains("closed")
         );
         responder.await.unwrap();
+    }
+
+    #[test]
+    fn cancelled_guard_only_retires_its_own_registration() {
+        let state = Mutex::new(State::new());
+        let register = |nonce| {
+            let (reply, receiver) = oneshot::channel();
+            state.lock().pending.insert(
+                7,
+                Pending {
+                    nonce,
+                    question: Vec::new(),
+                    original_id: [0, 1],
+                    reply,
+                },
+            );
+            PendingGuard {
+                state: &state,
+                id: 7,
+                nonce,
+                reply: receiver,
+            }
+        };
+        let previous = register(1);
+        let mut current = register(2);
+        drop(previous);
+        assert_eq!(state.lock().pending[&7].nonce, 2);
+        let (wakes, waker) = crate::test_support::counting_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            std::pin::Pin::new(&mut current.reply)
+                .poll(&mut cx)
+                .is_pending()
+        );
+        drop(current);
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let state = state.lock();
+        assert!(state.pending.is_empty());
+        assert_eq!(state.abandoned.len(), 1);
+        assert!(UdpPool::is_retired(&state, 7));
     }
 
     #[test]

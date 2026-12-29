@@ -11,7 +11,7 @@ fn android_download_roots_match_the_published_trust_anchors() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 #[ignore = "requires root and an isolated network namespace"]
 fn marked_downloads_netns() {
@@ -145,7 +145,7 @@ fn marked_downloads_netns() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn direct_routing() -> crate::download_route::SharedOutbounds {
     use std::sync::Arc;
     let config = honk_config::Config::default();

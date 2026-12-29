@@ -277,7 +277,7 @@ fn full_batches_keep_draining_until_the_last_waiter_is_satisfied() {
     assert!(reactor.has_pending_work());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn unbound_funds_no_descriptor_and_refuses_work_until_bound_once() {
     use crate::control::netstack::{DirectRelayFence, capture_scope};
@@ -315,7 +315,7 @@ fn unbound_funds_no_descriptor_and_refuses_work_until_bound_once() {
     reactor.abort(handle);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn bound_udp_cannot_be_rebound_to_another_worker() {
     use crate::control::netstack::{DirectRelayFence, capture_scope};

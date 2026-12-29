@@ -840,7 +840,8 @@ impl RealEbpfBackend {
 /// cgroup hook migration never runs on standard Linux hosts where an exclusive
 /// hook (e.g. `sock_ops`) must report a conflict instead of being migrated.
 pub(super) fn is_android_runtime() -> bool {
-    Path::new("/system/build.prop").is_file()
+    cfg!(target_os = "android")
+        || Path::new("/system/build.prop").is_file()
         || Path::new("/system/bin/app_process64").is_file()
         || Path::new("/system/bin/app_process").is_file()
         || Path::new("/apex/com.android.conscrypt/cacerts").is_dir()

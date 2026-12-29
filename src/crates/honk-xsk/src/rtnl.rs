@@ -361,7 +361,7 @@ pub fn netns_cookie(fd: BorrowedFd<'_>) -> io::Result<u64> {
         libc::getsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
-            libc::SO_NETNS_COOKIE,
+            linux_raw_sys::net::SO_NETNS_COOKIE as i32,
             (&mut cookie as *mut u64).cast(),
             &mut length,
         )

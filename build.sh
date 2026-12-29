@@ -1,42 +1,29 @@
 #!/bin/bash
-# build.sh - 交叉编译 honk-core 到 Android (aarch64, musl 静态)
-#
-# 依赖（均为本机已装）：
-#   - rustup 工具链 1.100.0 + target aarch64-unknown-linux-musl
-#   - rustup eBPF 工具链 nightly-2026-10-20 + rust-src + bpf-linker（用于 ci/ebpf-objects.sh 构建 honk-ebpf / honk-host / honk-tun）
-#   - zig（充当 musl 交叉 C/C++ 编译器，见 toolchain/）
-#   - cmake（boring-sys 用）
-set -e
+# 交叉编译 honk-core 到 Android ARM64（API 30、动态 Bionic、静态 libc++）。
+# 需要 Rust aarch64-linux-android、Android NDK、CMake 和 ci/ebpf-objects.sh 所用的 BPF 工具链。
+set -eo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/src"
 TOOL="$ROOT/toolchain"
-
 export PATH="$TOOL:$HOME/.cargo/bin:$PATH"
-export CC_aarch64_unknown_linux_musl="$TOOL/aarch64-linux-musl-gcc"
-export CXX_aarch64_unknown_linux_musl="$TOOL/aarch64-linux-musl-g++"
-export AR_aarch64_unknown_linux_musl=/usr/bin/llvm-ar-18
-# 链接器用 zig-link 包装器：关掉 zig 自带 crt 避免 _start 重复，
-# 并把 -lstdc++ 改写成 -lc++（musl 目标没有 libstdc++）。
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$TOOL/zig-link"
-# rust-lld 支持 --fix-cortex-a53-843419；-nostartfiles 保留 rust 自带 crt
 
-export CMAKE_C_COMPILER_LAUNCHER=""
-export CMAKE_CXX_COMPILER_LAUNCHER=""
-
-# boring-sys 的 bindgen 不经过我们的 CC 包装器，自己拼 clang 参数；
-# 交叉时它默认看宿主 glibc 头，找不到 bits/libc-header-start.h。
-# 用 BINDGEN_EXTRA_CLANG_ARGS 把 zig 自带的 musl 头路径塞进去。
-ZIG_LIB="${ZIG_LIB:-/usr/lib/zig0.16/lib}"
-# ⚠️ 顺序必须 aarch64 在前：generic-musl 的 bits/alltypes.h 把 _Addr 定义成 int，
-# aarch64-linux-musl 的定义成 long；反过来 include 会让 size_t=4，bindgen 直接断言崩。
-MUSL_INC="-isystem $ZIG_LIB/libc/include/aarch64-linux-musl -isystem $ZIG_LIB/libc/include/generic-musl -isystem $ZIG_LIB/libc/include/any-linux-any"
-export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl="$MUSL_INC"
-export BINDGEN_EXTRA_CLANG_ARGS="$MUSL_INC"
-
-# 脱敏编译路径：避免二进制 panic 信息与 C/C++ 依赖 __FILE__ 携带本机用户名/工作目录绝对路径。
-# C/C++ 依赖经 toolchain/aarch64-linux-musl-{gcc,g++} 编译，由 SOURCE_ROOT + HOME 控制 -ffile-prefix-map。
-export SOURCE_ROOT="$ROOT"
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$ROOT=/src"
+find_ndk() {
+    local dir candidates
+    mapfile -t candidates < <(
+        printf '%s\n' "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}"
+        printf '%s\n' "$HOME"/.local/share/android/ndk/* | sort -Vr
+        printf '%s\n' "$HOME"/Android/Sdk/ndk/* | sort -Vr
+    )
+    for dir in "${candidates[@]}"; do
+        if [[ -x "$dir/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" ]]; then
+            (cd "$dir" && pwd)
+            return
+        fi
+    done
+    echo '未找到支持 arm64 API 30 的 Android NDK，请设置 ANDROID_NDK_HOME 或 ANDROID_NDK_ROOT。' >&2
+    return 1
+}
+ANDROID_NDK_HOME="$(find_ndk)"
 
 cd "$SRC"
 # 先校验/构建多对象 eBPF 产物（honk-ebpf / honk-host / honk-tun + .receipt），
@@ -51,9 +38,20 @@ if [ -x "$SRC/ci/ebpf-objects.sh" ] || [ -f "$SRC/ci/ebpf-objects.sh" ]; then
     fi
 fi
 
-# 本机 12 核 / 14 GiB，尽量占满并行
-# feature 组合照抄官方 release.yml：
-#   full 变体 = clash-api,native-ui，再拼 ebpf,rprx，静态目标加 jemalloc
+export ANDROID_NDK_HOME ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+LLVM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+export SOURCE_ROOT="$ROOT"
+export CC_aarch64_linux_android="$TOOL/aarch64-linux-android-clang"
+export CXX_aarch64_linux_android="$TOOL/aarch64-linux-android-clang++"
+export AR_aarch64_linux_android="$LLVM/bin/llvm-ar"
+export RANLIB_aarch64_linux_android="$LLVM/bin/llvm-ranlib"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOL/aarch64-linux-android-link"
+export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$TOOL/android-arm64.cmake"
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android30 --sysroot=$LLVM/sysroot"
+# 锁定的 boring-sys 从这个目标变量读取 cargo:rustc-link-lib。
+export BORING_BSSL_RUST_CPPLIB_aarch64_linux_android=c++_static
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$ROOT=/src --remap-path-prefix=$ANDROID_NDK_HOME=/ndk"
+
 # 当 HONK_DOONA_DIR 未显式指定时，若 src/target/doona-* 已拉取则自动复用；
 # 仓库自带 webui/ 时优先本地构建以保留 Android 核心更新入口；仅缺少本地 webui/ 且设置 FETCH_DOONA=1 时拉取上游预构建。
 if [ -z "${HONK_DOONA_DIR:-}" ]; then
@@ -113,15 +111,37 @@ fi
 # 当 HONK_DOONA_DIR 指向已拉取的 doona 资源（及 -lite 同级目录）时启用 native-ui（内嵌 Doona），
 # 否则启用 native-api（仍支持通过 experimental.native_api.ui 指定本地目录加载 Doona）。
 if [ -n "${HONK_DOONA_DIR:-}" ] && [ -d "$HONK_DOONA_DIR" ] && [ -d "${HONK_DOONA_DIR}-lite" ]; then
-    FEATURES="ebpf,rprx,clash-api,native-ui,jemalloc,socket-protect"
+    FEATURES="ebpf,rprx,clash-api,native-ui,socket-protect"
 else
-    FEATURES="ebpf,rprx,clash-api,native-api,jemalloc,socket-protect"
+    FEATURES="ebpf,rprx,clash-api,native-api,socket-protect"
 fi
 cargo build --release -p honk-core --no-default-features --features "$FEATURES" \
-    --target aarch64-unknown-linux-musl "$@"
+    --target aarch64-linux-android "$@"
 
-OUT="$SRC/target/aarch64-unknown-linux-musl/release/honk-core"
+OUT="$SRC/target/aarch64-linux-android/release/honk-core"
 echo
 echo "================ 构建完成 ================"
-ls -la "$OUT"
-file "$OUT" 2>/dev/null || true
+ls -lh "$OUT"
+file "$OUT"
+LC_ALL=C readelf -hlWd "$OUT" | awk '
+    $1 == "Type:" { print; dyn = ($2 == "DYN") }
+    $1 == "Machine:" { print; arm = ($2 == "AArch64") }
+    /Requesting program interpreter/ { print; interp = ($NF == "/system/bin/linker64]") }
+    $1 == "GNU_RELRO" { print; relro = 1 }
+    /\(FLAGS\)/ { print; now = /BIND_NOW/ }
+    /\(FLAGS_1\)/ { print; pie = /NOW/ && /PIE/ }
+    $1 == "LOAD" { print "  LOAD Align", $NF; load = 1; if ($NF != "0x4000") bad = 1 }
+    /\(NEEDED\)/ {
+        print
+        if ($NF == "[libc.so]") bionic = 1
+        if ($NF !~ /^\[lib(c|m|dl)\.so\]$/) bad = 1
+    }
+    /\((RPATH|RUNPATH)\)/ { print; paths = bad = 1 }
+    END {
+        if (!paths) print "  RPATH/RUNPATH: none"
+        if (bad || !dyn || !arm || !interp || !relro || !now || !pie || !load || !bionic) {
+            print "Android ELF 校验失败" > "/dev/stderr"
+            exit 1
+        }
+    }
+'

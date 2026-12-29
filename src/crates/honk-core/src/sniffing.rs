@@ -523,7 +523,7 @@ mod tests {
         buf
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn borrowed_sniff_waits_for_the_header_and_keeps_the_payload() {
         let hello = build_tls_client_hello("fragmented.example");

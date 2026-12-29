@@ -97,7 +97,7 @@ fn socket_cookie(socket: &UdpSocket) -> u64 {
         libc::getsockopt(
             socket.as_raw_fd(),
             libc::SOL_SOCKET,
-            libc::SO_COOKIE,
+            linux_raw_sys::net::SO_COOKIE as i32,
             (&raw mut cookie).cast(),
             &mut length,
         )

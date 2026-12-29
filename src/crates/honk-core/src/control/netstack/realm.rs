@@ -3,7 +3,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 mod ownership;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod window;
 use ownership::OwnershipDir;
 pub(crate) use ownership::TcpClaim;
@@ -48,7 +48,7 @@ impl From<(PacketScope, PacketOwner)> for PacketRealmPlan {
 }
 
 impl PacketRealm {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn install_admission_fence(
         &self,
         admission: Arc<std::sync::atomic::AtomicBool>,
@@ -104,7 +104,7 @@ impl PacketRealm {
     }
 
     /// Use only before any shard starts, after its output devices finish negotiation.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn set_tx_caps_before_start(&mut self, caps: TxCaps) {
         for scope in self.owners() {
             let mut inner = scope.0.protocol().expect("startup protocol");
@@ -116,7 +116,7 @@ impl PacketRealm {
     pub(crate) fn owners(&self) -> &[PacketScope] {
         &self.0.owners
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn owner(&self, worker: usize) -> Option<&PacketScope> {
         self.0.owners.get(worker)
     }
@@ -140,12 +140,12 @@ impl PacketRealm {
         self.0.owners.len() > 1 && self.0.affinity.is_some()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn local_eligible(&self) -> bool {
         self.0.affinity.as_ref().is_some_and(|r| r.local_eligible)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn single_member(&self) -> bool {
         self.0.affinity.as_ref().is_some_and(|r| r.single_member)
     }
@@ -161,7 +161,7 @@ impl PacketRealm {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 impl PacketScope {
     pub(crate) fn udp_reply_fixture(
         client: SocketAddr,
@@ -232,7 +232,7 @@ pub(super) struct RealmResources {
     pub(super) icmp: Mutex<(honk_netstack::IcmpState, Instant)>,
     pub(super) udp_pending: Arc<MemoryBudget>,
     pub(super) local_eligible: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     single_member: bool,
     _memory: MemoryReservation,
 }
@@ -276,7 +276,7 @@ impl RealmResources {
             icmp: Mutex::new((honk_netstack::IcmpState::new(limits), now)),
             udp_pending: MemoryBudget::new(512 * 1024),
             local_eligible,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             single_member: _single_member,
             _memory: memory,
         }))
@@ -323,7 +323,7 @@ impl Drop for HalfOpenHold {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 pub(crate) fn capture_realm(
     mtu: u32,
     realms: usize,
@@ -346,7 +346,7 @@ pub(crate) fn capture_realm(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(
     clippy::too_many_arguments,
     reason = "fixed startup layout and actual egress capabilities"
@@ -382,7 +382,7 @@ pub(crate) fn capture_realm_for_workers(
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn capture_tun_realm(
     mtu: u32,
     queues: usize,
@@ -461,7 +461,7 @@ pub(super) fn capture_partition(
     local: bool,
     project_dns: bool,
 ) -> anyhow::Result<(Vec<PacketScope>, Vec<PacketOwner>)> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     anyhow::ensure!(members == 0 && !local, "physical capture requires Linux");
     let physical = members != 0;
     let max_workers = if physical {
@@ -495,7 +495,7 @@ pub(super) fn capture_partition(
     let shared_realm = workers > 1 || physical;
     let resources = if shared_realm {
         let stripes = workers.min(2);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let directory_slots = if local || (physical && workers > 1) {
             let windows = if workers == 2 && (local || members == 1) {
                 2
@@ -517,7 +517,7 @@ pub(super) fn capture_partition(
         } else {
             0
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let directory_slots = 0;
         Some(RealmResources::new(
             budget,
@@ -572,7 +572,7 @@ pub(super) fn capture_partition(
     Ok((scopes, owners))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[test]
 fn tun_tcp_ceilings_follow_capture_and_worker_budget() {
     for queues in [1, 4] {
@@ -608,7 +608,7 @@ fn tun_tcp_ceilings_follow_capture_and_worker_budget() {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[test]
 fn tun_chunk_promotion_preserves_shard_admission() {
     for mib in [64, 128, 256, 384, 1024] {
@@ -641,7 +641,7 @@ fn tun_chunk_promotion_preserves_shard_admission() {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[test]
 fn tun_and_xdp_gro_window_caps() {
     use super::tests::{decode_packet, segment_with_options as seg};

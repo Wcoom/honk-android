@@ -1220,7 +1220,7 @@ mod native_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod packet_mac_tests {
     use super::*;
     use crate::control::netstack::{CAPTURE_MEMORY, capture_scope};

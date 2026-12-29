@@ -122,7 +122,7 @@ async fn late_turn_output(graceful_close: bool) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn interrupted_generated_turn_rearms_before_close() {
     let now = Instant::now();
@@ -168,7 +168,7 @@ fn unwinding_owner_aborts_an_unfinished_generated_turn() {
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn write_tun_datagram(
     driver: &mut PacketDriver,
     now: Instant,
@@ -193,7 +193,7 @@ fn write_tun_datagram(
     panic!("UDP control exhausted the maintenance budget");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_turn_preserves_expiry_after_the_last_output_pass() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -282,7 +282,7 @@ async fn tun_turn_preserves_expiry_after_the_last_output_pass() {
     .expect("expiry after the output pass must reach the next turn without fresh input");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_dual_turn_services_timers_and_close_while_shared_output_is_blocked() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -385,7 +385,7 @@ async fn tun_dual_turn_services_timers_and_close_while_shared_output_is_blocked(
     .expect("both original scopes must finish without writable output or fresh ingress");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_scatter_close_keeps_original_flow_until_the_reset_write() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -493,7 +493,7 @@ async fn tun_scatter_close_keeps_original_flow_until_the_reset_write() {
     .unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_scatter_progress_yields_without_an_fd_write() {
     let now = Instant::now() + Duration::from_secs(10);
@@ -1756,7 +1756,7 @@ fn direct_paced_none_refreshes_deadline_without_consuming_the_next_payload() {
     driver.finish_turn(&mut cx, due);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn auxiliary_old_retirement_guard_cannot_abort_reused_flow_id() {
     let root = MemoryBudget::new(4 << 20);
@@ -1797,7 +1797,7 @@ async fn auxiliary_old_retirement_guard_cannot_abort_reused_flow_id() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn auxiliary_rebind_waits_for_output_and_invalidates_retained_senders() {
     let root = MemoryBudget::new(8 << 20);
@@ -1887,7 +1887,7 @@ async fn auxiliary_rebind_waits_for_output_and_invalidates_retained_senders() {
     assert_eq!(root.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn tun_rescan_continues_inline_and_rearms_later_producers() {
     let now = Instant::now();
@@ -1994,7 +1994,7 @@ async fn queued_tun_emit_unlocks_and_restores_the_original_lease() {
     assert_eq!(inner.ledger.outstanding_tx().count(), 0);
 }
 
-#[cfg(all(debug_assertions, target_os = "linux"))]
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "android")))]
 #[test]
 fn local_xdp_stream_rejects_shared_chunk_io() {
     let now = Instant::now();

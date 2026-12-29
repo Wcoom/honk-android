@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::control::netstack::direct_reply::{
     PROXY_REPLY_PIPELINE, PhysicalReplyPipeline, ReplyDelivery, ReplyProgress,
 };
@@ -127,7 +127,7 @@ impl UdpEndpointPool {
 }
 
 pub(super) enum SourceReplyDisposition {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     InFlight,
     Delivered(i64),
     Observed,
@@ -179,7 +179,7 @@ async fn send_reply(
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 #[tokio::test]
 async fn source_reply_distinguishes_retired_binding_from_failed_delivery() {
     let root = honk_netstack::MemoryBudget::new(4 << 20);
@@ -245,7 +245,7 @@ fn delivery_failed(endpoint: &UdpEndpoint, error: &io::Error) -> bool {
     true
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl ReplyDelivery for UdpEndpoint {
     fn published(&self, count: usize, bytes: usize) {
         let EndpointTransport::Source(source) = &self.transport else {
@@ -257,7 +257,7 @@ impl ReplyDelivery for UdpEndpoint {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct ActivePipeline {
     endpoint: Arc<UdpEndpoint>,
     pipeline: PhysicalReplyPipeline,
@@ -267,7 +267,7 @@ struct ActivePipeline {
 pub(super) struct SourceReplyPipeline<'a> {
     pub(super) owner: &'a SourceOwner,
     pub(super) last_reply: ReplyTime,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     active: Option<ActivePipeline>,
 }
 
@@ -276,38 +276,38 @@ impl<'a> SourceReplyPipeline<'a> {
         Self {
             owner,
             last_reply: ReplyTime::now(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             active: None,
         }
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             self.active.is_some()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             false
         }
     }
 
     pub(super) fn can_receive(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             self.active.as_ref().is_none_or(|a| {
                 a.pipeline.available() >= honk_outbound::proxy::MAX_NATIVE_DATAGRAMS
                     && ReplyTime::now() < a.oldest_submitted + TRANSPORT_SEND_TIMEOUT
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             true
         }
     }
 
     pub(super) async fn wait_ready(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(a) = &self.active {
             return tokio::select! {
                 biased;
@@ -318,7 +318,7 @@ impl<'a> SourceReplyPipeline<'a> {
         std::future::pending().await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn apply_receipts(&mut self, progress: ReplyProgress) -> bool {
         let a = self.active.as_mut().expect("physical receipt owner");
         if progress.accepted != 0 || progress.error.is_some() {
@@ -341,7 +341,7 @@ impl<'a> SourceReplyPipeline<'a> {
         !progress.last_failed
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn cancel_and_account(&mut self, timed_out: bool) -> bool {
         let Some(a) = &mut self.active else {
             return true;
@@ -359,7 +359,7 @@ impl<'a> SourceReplyPipeline<'a> {
     }
 
     pub(super) fn settle(&mut self, _ready: bool) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(a) = &mut self.active {
             if !_ready {
                 return self.cancel_and_account(true);
@@ -381,7 +381,7 @@ impl<'a> SourceReplyPipeline<'a> {
                 ready = self.wait_ready() => return self.settle(ready),
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.cancel_and_account(false);
         false
     }
@@ -394,7 +394,7 @@ impl<'a> SourceReplyPipeline<'a> {
         ok
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn physical(
         &mut self,
         endpoint: &Arc<UdpEndpoint>,
@@ -450,7 +450,7 @@ impl<'a> SourceReplyPipeline<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for SourceReplyPipeline<'_> {
     fn drop(&mut self) {
         self.cancel_and_account(false);
@@ -518,7 +518,7 @@ pub(super) async fn deliver_source_reply_batch(
 ) -> SourceReplyDisposition {
     let owner = pipe.owner;
     let suspended = AtomicBool::new(false);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if pipe.active.as_ref().is_some_and(|a| !matches!(&target, SourceReplyTarget::Flow {endpoint, ..} if Arc::ptr_eq(endpoint, &a.endpoint))) {
         pipe.flush_all().await;
         suspended.store(true, Ordering::Relaxed);
@@ -570,7 +570,7 @@ pub(super) async fn deliver_source_reply_batch(
             };
             if let ReplySocketFd::Packet(sender) = &endpoint.source_reply_socket().socket {
                 match sender.physical_scope(owner.scope.client) {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     Ok(Some(scope)) => {
                         return pipe
                             .physical(&endpoint, sender, scope, payloads, &suspended, current)

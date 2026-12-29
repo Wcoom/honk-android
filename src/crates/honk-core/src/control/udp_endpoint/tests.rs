@@ -9,7 +9,7 @@ mod reclamation;
 mod scopes;
 mod score;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) mod burst;
 
 #[derive(Debug)]
@@ -1765,7 +1765,7 @@ fn udp_live_reconstruction_enqueues_owned_payload_by_token() {
     pool.remove(honk_datapath::ScopeId::HOST, client, dst);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl UdpEndpointPool {
     pub(in crate::control) fn ready_queue_credits(
         &self,

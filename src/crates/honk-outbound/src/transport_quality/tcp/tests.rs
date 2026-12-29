@@ -6,7 +6,7 @@ use tokio::net::TcpListener;
 #[test]
 fn truncated_kernel_fields_remain_unknown_instead_of_zero_measurements() {
     // SAFETY: the Linux TCP_INFO ABI consists entirely of integer fields.
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut info: TcpInfo = unsafe { std::mem::zeroed() };
     info.tcpi_state = 1;
     info.tcpi_rtt = 40_000;
     info.tcpi_snd_mss = 308;
@@ -20,18 +20,18 @@ fn truncated_kernel_fields_remain_unknown_instead_of_zero_measurements() {
     let now = Instant::now();
     let truncated = |offset| sample_from_info(&info, offset + 3, now);
     assert!(
-        truncated(std::mem::offset_of!(libc::tcp_info, tcpi_snd_mss))
+        truncated(std::mem::offset_of!(TcpInfo, tcpi_snd_mss))
             .snd_mss
             .is_none()
     );
     assert!(
-        truncated(std::mem::offset_of!(libc::tcp_info, tcpi_advmss))
+        truncated(std::mem::offset_of!(TcpInfo, tcpi_advmss))
             .advmss
             .is_none()
     );
     let short = sample_from_info(
         &info,
-        std::mem::offset_of!(libc::tcp_info, tcpi_bytes_acked) + 7,
+        std::mem::offset_of!(TcpInfo, tcpi_bytes_acked) + 7,
         now,
     );
     assert_eq!(short.rtt, Some(Duration::from_millis(40)));
@@ -43,7 +43,7 @@ fn truncated_kernel_fields_remain_unknown_instead_of_zero_measurements() {
     assert!(short.lost_bytes.is_none());
     let tail = sample_from_info(
         &info,
-        std::mem::offset_of!(libc::tcp_info, tcpi_bytes_retrans) + 7,
+        std::mem::offset_of!(TcpInfo, tcpi_bytes_retrans) + 7,
         now,
     );
     assert_eq!(tail.tx_bytes, Some(65536));

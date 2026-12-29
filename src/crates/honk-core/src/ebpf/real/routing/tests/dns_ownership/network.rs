@@ -427,12 +427,9 @@ fn marked_loopback_backend_survives_lan_hook_without_exempting_other_marks() {
                 if bypass_mark != 0 {
                     let non_dns = SocketAddr::new(destination.ip(), 8080);
                     let local = tcp_listener(non_dns);
-                    nix::sys::socket::setsockopt(
-                        &local,
-                        nix::sys::socket::sockopt::Mark,
-                        &bypass_mark,
-                    )
-                    .unwrap();
+                    socket2::SockRef::from(&local)
+                        .set_mark(bypass_mark)
+                        .unwrap();
                     let mut stream = tcp_connect(non_dns, DSCP_ORDINARY, bypass_mark).unwrap();
                     let (mut accepted, _) = accept_connection(&local);
                     exchange_tcp(&mut stream, &mut accepted, b"global", b"bypass");
@@ -441,24 +438,15 @@ fn marked_loopback_backend_survives_lan_hook_without_exempting_other_marks() {
                 let tcp_server = tcp_listener(destination);
                 let client = udp_socket(SocketAddr::new(destination.ip(), 0));
                 if bypass_mark != 0 {
-                    nix::sys::socket::setsockopt(
-                        &server,
-                        nix::sys::socket::sockopt::Mark,
-                        &bypass_mark,
-                    )
-                    .unwrap();
-                    nix::sys::socket::setsockopt(
-                        &tcp_server,
-                        nix::sys::socket::sockopt::Mark,
-                        &bypass_mark,
-                    )
-                    .unwrap();
-                    nix::sys::socket::setsockopt(
-                        &client,
-                        nix::sys::socket::sockopt::Mark,
-                        &bypass_mark,
-                    )
-                    .unwrap();
+                    socket2::SockRef::from(&server)
+                        .set_mark(bypass_mark)
+                        .unwrap();
+                    socket2::SockRef::from(&tcp_server)
+                        .set_mark(bypass_mark)
+                        .unwrap();
+                    socket2::SockRef::from(&client)
+                        .set_mark(bypass_mark)
+                        .unwrap();
                     client.send_to(b"backend-query", destination).unwrap();
                     let mut bytes = [0; 64];
                     let (size, source) = server.recv_from(&mut bytes).unwrap();
@@ -479,8 +467,7 @@ fn marked_loopback_backend_survives_lan_hook_without_exempting_other_marks() {
                     .set_read_timeout(Some(Duration::from_millis(100)))
                     .unwrap();
                 for mark in [0, 0x300, 0x1234] {
-                    nix::sys::socket::setsockopt(&client, nix::sys::socket::sockopt::Mark, &mark)
-                        .unwrap();
+                    socket2::SockRef::from(&client).set_mark(mark).unwrap();
                     client.send_to(b"must-drop", destination).unwrap();
                     let mut bytes = [0; 64];
                     assert_eq!(

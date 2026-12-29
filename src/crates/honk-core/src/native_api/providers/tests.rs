@@ -905,7 +905,7 @@ fn snapshot_charges_provider_source_id_and_digest_storage() {
     assert_eq!(provider.retained_bytes() - before, 6 + 64);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn download_through_environment_proxy_reports_only_its_physical_ip() {
     const CHILD: &str = "HONK_PROVIDER_SOCKET_ERROR_CHILD";

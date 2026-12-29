@@ -205,23 +205,27 @@ fn unknown_sample(at: Instant) -> CarrierSample {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+// Bionic's libc bindings omit tcp_info. Use the kernel layout on both targets.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use linux_raw_sys::net::tcp_info as TcpInfo;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn read_sample(_socket: &TcpStream, at: Instant) -> CarrierSample {
     unknown_sample(at)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn established_rtt(socket: &TcpStream) -> Option<Duration> {
     read_sample(socket, Instant::now()).rtt
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_sample(socket: &TcpStream, at: Instant) -> CarrierSample {
     use std::os::fd::{AsFd, AsRawFd};
 
     // SAFETY: tcp_info is a C integer-only struct with a valid zero value. The
     // borrowed fd cannot outlive this synchronous call or race owner teardown.
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut info: TcpInfo = unsafe { std::mem::zeroed() };
     let mut length = std::mem::size_of_val(&info) as libc::socklen_t;
     let fd = socket.as_fd();
     // SAFETY: both writable pointers cover their declared sizes, getsockopt
@@ -231,7 +235,7 @@ fn read_sample(socket: &TcpStream, at: Instant) -> CarrierSample {
             fd.as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_INFO,
-            (&mut info as *mut libc::tcp_info).cast(),
+            (&mut info as *mut TcpInfo).cast(),
             &mut length,
         )
     };
@@ -241,14 +245,12 @@ fn read_sample(socket: &TcpStream, at: Instant) -> CarrierSample {
     sample_from_info(&info, length as usize, at)
 }
 
-#[cfg(target_os = "linux")]
-fn sample_from_info(info: &libc::tcp_info, length: usize, at: Instant) -> CarrierSample {
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sample_from_info(info: &TcpInfo, length: usize, at: Instant) -> CarrierSample {
     macro_rules! field {
         ($field:ident) => {
-            (length
-                >= std::mem::offset_of!(libc::tcp_info, $field)
-                    + std::mem::size_of_val(&info.$field))
-            .then_some(info.$field)
+            (length >= std::mem::offset_of!(TcpInfo, $field) + std::mem::size_of_val(&info.$field))
+                .then_some(info.$field)
         };
     }
     // Linux TCP_ESTABLISHED is 1; libc does not export the state enum.
@@ -275,5 +277,5 @@ fn sample_from_info(info: &libc::tcp_info, length: usize, at: Instant) -> Carrie
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests;

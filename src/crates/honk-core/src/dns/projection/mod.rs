@@ -92,11 +92,11 @@ mod lifecycle {
         }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod gateway;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::xdp::gateway::dns::GatewayDnsBank;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use gateway::GatewayDnsFill;
 mod reconcile;
 mod state;
@@ -211,11 +211,11 @@ pub(crate) struct RoutingProjection {
 #[derive(Default)]
 pub(crate) struct PacketDomainBitmap {
     pub(crate) bitmap: Option<DomainFacts>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fill: Option<(Arc<GatewayDnsBank>, GatewayDnsFill)>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl PacketDomainBitmap {
     pub(crate) fn has_fill(&self) -> bool {
         self.fill.is_some()
@@ -270,11 +270,11 @@ impl PreparedProjectionPublication<'_> {
             state.dirty_ips.clear();
             state.retries.clear();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let previous = state.close_gateway_dns();
         state.update_snapshot(&snapshot);
         drop(state);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         drop(previous);
         self.projection.notify_worker();
     }
@@ -345,7 +345,7 @@ impl RoutingProjection {
         self.state.lock().project(snapshot).into_iter().collect()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn structure(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.structure)
     }
@@ -364,7 +364,7 @@ impl RoutingProjection {
         let ip = ip.to_canonical();
         let bitmap = state.bitmap(ip);
         Ok(PacketDomainBitmap {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             fill: state.gateway_packet_fill(ip, bitmap.as_ref().and_then(DomainFacts::kernel)),
             bitmap,
         })
@@ -409,7 +409,7 @@ impl RoutingProjection {
         observation: ProjectionObservation<'_>,
         cache_hit: bool,
     ) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let mut export = gateway::GatewayFillPlan::NoBank;
         let mut hint = None;
         let submitted = self.try_mutate(retired, snapshot.generation(), |state| {
@@ -424,7 +424,7 @@ impl RoutingProjection {
             if let ProjectionObservation::Positive { domain, family, .. } = observation { self.hints[family as usize].remove(domain); }
             let evictions = if cache_hit { state.observe_cache_hit(observation, now) } else { state.observe(observation, now) };
             if let ProjectionObservation::Positive { domain, family, source, .. } = observation {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 { export = state.gateway_answer_fills(domain, family, now); }
                 if cache_hit && let Some(revision) = source.cache_revision() && let Some((_, owner)) = state.cache_hit_owner(family as usize, domain) && owner.cache_revision == Some(revision) {
                     hint = Some((state.structure.load(Ordering::Acquire), family as usize, domain, revision, owner.expires_at, now));
@@ -432,7 +432,7 @@ impl RoutingProjection {
             }
             evictions
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let complete = match export {
             gateway::GatewayFillPlan::NoBank => true,
             gateway::GatewayFillPlan::Unavailable => false,
@@ -444,7 +444,7 @@ impl RoutingProjection {
                 !retired() && self.write_gateway_dns_batch(&bank, &mut rows, retired) && !truncated
             }
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let complete = true;
         if complete && let Some((pre, family, domain, revision, expiry, applied_at)) = hint {
             let state = self.state.lock();
@@ -539,7 +539,7 @@ impl RoutingProjection {
     }
 
     pub(crate) async fn shutdown(&self, timeout: Duration) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.close_gateway_dns();
         self.wake.lock().take();
         let handle = self.worker.lock().take();
@@ -666,7 +666,7 @@ impl ProjectionReplacementBenchmark {
 
 impl Drop for RoutingProjection {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.state.get_mut().close_gateway_dns();
         self.wake.get_mut().take();
         if let Some(handle) = self.worker.get_mut().take() {

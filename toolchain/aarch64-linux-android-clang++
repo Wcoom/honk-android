@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+exec "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" \
+    "-ffile-prefix-map=$HOME=/build" "-ffile-prefix-map=$SOURCE_ROOT=/src" \
+    "-ffile-prefix-map=$ANDROID_NDK_HOME=/ndk" "$@"

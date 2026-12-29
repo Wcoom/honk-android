@@ -166,7 +166,7 @@ impl ControlPlane {
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
         let autonomous_plane = !host.embedded();
         let connection_tracker = host.tracker();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let polling = config
             .datapath
             .as_ref()
@@ -298,9 +298,9 @@ impl ControlPlane {
             outbound_id_map,
             resource_budget,
             dns_socket_budget,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             process_polling: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             polling,
             concurrency_limit: Arc::new(tokio::sync::Semaphore::new(
                 resource_budget.active_tcp_flows,
@@ -368,7 +368,7 @@ impl ControlPlane {
     }
 
     /// Attach the process-start polling resource before handing ingress to its owner.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn with_process_polling(mut self, binding: PollBudgetBinding) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.process_polling.is_none(),
@@ -394,7 +394,7 @@ impl ControlPlane {
         Ok(self)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn polling_runtime(
         &self,
     ) -> Option<(
@@ -411,7 +411,7 @@ impl ControlPlane {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(in crate::control) fn prepare_polling_config(
         &self,
         config: &Config,
@@ -429,7 +429,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(in crate::control) fn publish_polling_config(&self, config: &Config) {
         let Some(polling) = &self.polling else { return };
         if !polling.differs(config) {

@@ -299,13 +299,13 @@ fn eight_queue_single_gateway_keeps_wide_rx_with_all_auxiliary_fifos() -> anyhow
 }
 
 pub(super) fn port_geometry() -> honk_xsk::PortBudget {
-    let offset = || libc::xdp_ring_offset {
+    let offset = || honk_xsk::XdpRingOffset {
         producer: 0,
         consumer: 4,
         flags: 8,
         desc: 128,
     };
-    honk_xsk::PortBudget::from_offsets(libc::xdp_mmap_offsets {
+    honk_xsk::PortBudget::from_offsets(honk_xsk::XdpMmapOffsets {
         rx: offset(),
         tx: offset(),
         fr: offset(),

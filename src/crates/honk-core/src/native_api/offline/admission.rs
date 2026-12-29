@@ -25,9 +25,9 @@ impl AdmissionProfile {
             .validate(config, || source.clone())
             .map_err(|cause| {
                 let message = match cause {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     Xdp(_) | Tun(_) => "datapath policy is unsupported by its execution profile",
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
                     TunRequiresLinux => "TUN requires Linux",
                     #[cfg(all(feature = "embedded", packet_datapath))]
                     Embedded(error) => return error,
@@ -397,7 +397,7 @@ mod tests {
         let mut config = config();
         config.global.so_mark_from_dae = 0xc8000000;
         validate(&config, &source).unwrap();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             assert!(crate::tun::validate_config(&config).is_err());
             let mut allowed = config.clone();

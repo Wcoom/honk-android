@@ -1,6 +1,6 @@
 use super::*;
 use crate::control::tests::support::{canonical_socks5, dns_query_payload};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::{
     control::{
         netstack::{CAPTURE_MEMORY, PhysicalPacket, capture_realm},
@@ -9,7 +9,7 @@ use crate::{
     xdp::{ReturnPath, worker::PeerAuthority},
 };
 use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::future::poll_fn;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -203,7 +203,7 @@ async fn reply(scope: &PacketScope, source: SocketAddr, destination: SocketAddr,
     assert_eq!(reply_payload(scope, source, destination).await, expected);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
     use crate::control::netstack::capture_scope_with_output;
@@ -260,7 +260,7 @@ async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
     assert_eq!(budget.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn drive_close<T>(
     driver: &mut PacketDriver,
     done: impl Future<Output = anyhow::Result<T>>,
@@ -274,7 +274,7 @@ async fn drive_close<T>(
     .unwrap()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn service_until_ready(driver: &mut PacketDriver, owner: &mut PacketEndpointOwner) {
     poll_fn(|cx| {
         driver.service(cx, Instant::now());
@@ -284,7 +284,7 @@ async fn service_until_ready(driver: &mut PacketDriver, owner: &mut PacketEndpoi
     .unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
     use crate::control::netstack::capture_tun_realm;
@@ -369,7 +369,7 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
     .unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
     use crate::control::netstack::capture_tun_realm;
@@ -479,7 +479,7 @@ async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
     .expect("shared-source traffic must reach the selected worker and join");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const UDP_PATH: ReturnPath = ReturnPath {
     realm: 1,
     device: 0,
@@ -489,7 +489,7 @@ const UDP_PATH: ReturnPath = ReturnPath {
     vlan_proto: [0; 2],
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn loopback_endpoint(dst: SocketAddr) -> UdpEndpoint {
     use honk_outbound::proxy::UdpSocketTransport;
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -500,7 +500,7 @@ async fn loopback_endpoint(dst: SocketAddr) -> UdpEndpoint {
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn start_physical_udp(
     budget: &Arc<MemoryBudget>,
 ) -> (
@@ -518,7 +518,7 @@ async fn start_physical_udp(
     (ep, owner, drivers.pop().unwrap(), health)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn ready_udp_credits_precede_payload_copy_and_refund_every_refusal() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
@@ -658,7 +658,7 @@ async fn ready_udp_credits_precede_payload_copy_and_refund_every_refusal() {
     assert_eq!(budget.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn physical_ready_udp_releases_the_only_receipt_without_cloning() {
     use crate::control::udp_endpoint::queue_now;
@@ -751,7 +751,7 @@ async fn physical_ready_udp_releases_the_only_receipt_without_cloning() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn physical_split_dns_retains_the_peer_for_every_chunk() {
     use honk_io::epoll::Poller;
@@ -862,7 +862,7 @@ async fn physical_split_dns_retains_the_peer_for_every_chunk() {
     owner.run().await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
     use honk_datapath::buffer::TxClass;
@@ -1593,7 +1593,7 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
     .expect("UDP53 policy must precede controller and raw transport admission");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1652,7 +1652,7 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
     .expect("the upstream must receive the real auxiliary DNS query");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2377,7 +2377,7 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
     .expect("already committed UDP must not be re-decided after fact withdrawal");
 }
 
-#[cfg(all(feature = "embedded", target_os = "linux"))]
+#[cfg(all(feature = "embedded", any(target_os = "linux", target_os = "android")))]
 pub(in crate::control) mod unreachable {
     use super::*;
     use crate::control::netstack::OutputLease;

@@ -112,13 +112,18 @@ fn single_slab_gso_keeps_the_short_last_datagram() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn refused_contiguous_gso_returns_one_exact_mmsg_prefix() {
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     let dest = peer.local_addr().unwrap().into();
-    set(&sender, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+    set(
+        &sender,
+        libc::SOL_SOCKET,
+        linux_raw_sys::net::SO_NO_CHECK as i32,
+        1,
+    )
+    .unwrap();
     let slab: Vec<u8> = (0..127).collect();
     let mut gso = true;
     let k = IO
@@ -180,13 +185,13 @@ fn eopnotsupp_segmented_fallback_submits_only_the_reported_prefix() {
     assert_eq!(&buf[..n], tail);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn blocked_first_slab_datagram_returns_would_block() {
-    use std::os::{
-        linux::net::SocketAddrExt,
-        unix::net::{SocketAddr as UnixAddr, UnixDatagram},
-    };
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram};
     // A full Unix datagram queue gives sendmmsg a deterministic EAGAIN without traffic shaping.
     let name = format!("honk-io-slab-{}", std::process::id());
     let address = UnixAddr::from_abstract_name(name.as_bytes()).unwrap();
@@ -309,14 +314,19 @@ fn gso_keeps_empty_short_tail_and_next_size_separate() {
     assert_eq!(prefix(&[b"abcd", b"efgh", b"jklm"], 8), (2, 8));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     let target = peer.local_addr().unwrap().into();
     // Linux rejects UDP_SEGMENT on a socket without TX checksums, but accepts ordinary IPv4 datagrams.
-    set(&sender, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+    set(
+        &sender,
+        libc::SOL_SOCKET,
+        linux_raw_sys::net::SO_NO_CHECK as i32,
+        1,
+    )
+    .unwrap();
     let mut gso = true;
     let data: &[&[u8]] = &[b"left", b"next", b"!"];
     assert_eq!(
@@ -504,12 +514,17 @@ fn outstanding_receive_cell_keeps_its_budget_after_pool_drop() {
     assert_eq!(cap.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn rejected_gso_retains_source_and_ecn_on_each_plain_datagram() {
     let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-    set(&sender, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+    set(
+        &sender,
+        libc::SOL_SOCKET,
+        linux_raw_sys::net::SO_NO_CHECK as i32,
+        1,
+    )
+    .unwrap();
     IO.enable_packet_info(&peer).unwrap();
     let mut tx = UdpTxMeta::new(peer.local_addr().unwrap().into());
     let source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
@@ -541,4 +556,202 @@ fn recvmmsg_returns_sixteen_distinct_datagrams_in_one_call() {
         assert_eq!(b.peer(), sender.local_addr().unwrap());
         assert!(b.segments().eq([[i as u8].as_slice()]));
     }
+}
+
+#[test]
+fn receive_batch_reuses_prewired_descriptors_across_varying_batch_sizes_and_send_one() {
+    use crate::udp::ReceiveBatch;
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let dest = SockAddr::from(receiver.local_addr().unwrap());
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.set_nonblocking(true).unwrap();
+    let from = sender.local_addr().unwrap();
+
+    let mut batch = ReceiveBatch::new(16, 2048);
+    // Initial empty receive hits WouldBlock and dirties slot 0 only.
+    assert_eq!(
+        batch.receive(&receiver).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Send 16 -> 1 -> 5 datagrams via send_one and verify exact payload & peer after each wave.
+    for wave in [16usize, 1, 5] {
+        for i in 0..wave {
+            let msg = [wave as u8, i as u8, 0xab];
+            IO.send_one(&sender, &dest, &msg).unwrap();
+        }
+        let mut got = Vec::new();
+        loop {
+            match batch.receive(&receiver) {
+                Ok(n) => {
+                    for i in 0..n {
+                        let (peer, data) = batch.single_segment_mut(i).expect("plain datagram");
+                        assert_eq!(peer, from);
+                        got.push(data.to_vec());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected receive error: {e}"),
+            }
+        }
+        let expected: Vec<Vec<u8>> = (0..wave).map(|i| vec![wave as u8, i as u8, 0xab]).collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn receive_batch_freshly_derives_pointers_and_decodes_across_repeated_calls() {
+    use crate::udp::ReceiveBatch;
+    use std::ptr;
+
+    unsafe fn write_slot(
+        msg: *mut libc::mmsghdr,
+        peer: SocketAddr,
+        payload: &[u8],
+        gro_stride: Option<i32>,
+    ) {
+        // SAFETY: `msg` points into the freshly prepared `mmsghdr` slice passed to `recv`.
+        unsafe {
+            let hdr = &raw mut (*msg).msg_hdr;
+            assert_eq!((*hdr).msg_namelen as usize, size_of::<SockAddrStorage>());
+            assert_eq!((*hdr).msg_controllen, 32 as _);
+            assert_eq!((*hdr).msg_iovlen, 1);
+            assert_eq!((*msg).msg_len, 0);
+
+            match peer {
+                SocketAddr::V4(v4) => {
+                    let mut sin: libc::sockaddr_in = std::mem::zeroed();
+                    sin.sin_family = libc::AF_INET as _;
+                    sin.sin_port = v4.port().to_be();
+                    sin.sin_addr = libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    };
+                    ptr::copy_nonoverlapping(
+                        (&raw const sin).cast::<u8>(),
+                        (*hdr).msg_name.cast::<u8>(),
+                        size_of::<libc::sockaddr_in>(),
+                    );
+                    (*hdr).msg_namelen = size_of::<libc::sockaddr_in>() as _;
+                }
+                SocketAddr::V6(v6) => {
+                    let mut sin6: libc::sockaddr_in6 = std::mem::zeroed();
+                    sin6.sin6_family = libc::AF_INET6 as _;
+                    sin6.sin6_port = v6.port().to_be();
+                    sin6.sin6_flowinfo = v6.flowinfo();
+                    sin6.sin6_addr = libc::in6_addr {
+                        s6_addr: v6.ip().octets(),
+                    };
+                    sin6.sin6_scope_id = v6.scope_id();
+                    ptr::copy_nonoverlapping(
+                        (&raw const sin6).cast::<u8>(),
+                        (*hdr).msg_name.cast::<u8>(),
+                        size_of::<libc::sockaddr_in6>(),
+                    );
+                    (*hdr).msg_namelen = size_of::<libc::sockaddr_in6>() as _;
+                }
+            }
+
+            let iov = (*hdr).msg_iov;
+            assert!((*iov).iov_len >= payload.len());
+            ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                (*iov).iov_base.cast::<u8>(),
+                payload.len(),
+            );
+            (*msg).msg_len = payload.len() as _;
+
+            if let Some(stride) = gro_stride {
+                let mut c = Control::<32>::default();
+                let hdr_space = libc::CMSG_SPACE(size_of::<i32>() as _) as usize;
+                let hdr_len = libc::CMSG_LEN(size_of::<i32>() as _) as usize;
+                assert!(hdr_space <= c.bytes.len());
+                let cmsg = c.bytes.as_mut_ptr().cast::<libc::cmsghdr>();
+                (*cmsg).cmsg_level = libc::SOL_UDP;
+                (*cmsg).cmsg_type = libc::UDP_GRO;
+                #[cfg(target_env = "musl")]
+                {
+                    (*cmsg).cmsg_len = hdr_len as _;
+                }
+                #[cfg(not(target_env = "musl"))]
+                {
+                    (*cmsg).cmsg_len = hdr_len;
+                }
+                let data = libc::CMSG_DATA(cmsg);
+                ptr::copy_nonoverlapping(stride.to_ne_bytes().as_ptr(), data, size_of::<i32>());
+                ptr::copy_nonoverlapping(
+                    c.bytes.as_ptr(),
+                    (*hdr).msg_control.cast::<u8>(),
+                    hdr_space,
+                );
+                (*hdr).msg_controllen = hdr_space as _;
+            } else {
+                (*hdr).msg_controllen = 0;
+            }
+        }
+    }
+
+    let mut batch = ReceiveBatch::new(4, 256);
+    let peer1: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+    let peer2: SocketAddr = "127.0.0.2:40002".parse().unwrap();
+    let peer3: SocketAddr = "[::1]:40003".parse().unwrap();
+
+    // First receive: one plain IPv4 packet and one GRO-segmented IPv4 packet.
+    let n1 = batch
+        .receive_with(|msgs, count| {
+            assert_eq!(count, 4);
+            // SAFETY: slots 0 and 1 are within `0..count`.
+            unsafe {
+                write_slot(msgs.add(0), peer1, b"hello", None);
+                write_slot(msgs.add(1), peer2, b"AABBCC!", Some(2));
+            }
+            Ok(2)
+        })
+        .unwrap();
+    assert_eq!(n1, 2);
+    assert_eq!(
+        batch.single_segment_mut(0).map(|(p, s)| (p, &*s)),
+        Some((peer1, &b"hello"[..]))
+    );
+    assert!(batch.single_segment_mut(1).is_none());
+    let (got_peer, segs) = batch.buffer_segments_mut(1);
+    assert_eq!(got_peer, peer2);
+    let segs: Vec<Vec<u8>> = segs.map(|s| s.to_vec()).collect();
+    assert_eq!(
+        segs,
+        vec![
+            b"AA".to_vec(),
+            b"BB".to_vec(),
+            b"CC".to_vec(),
+            b"!".to_vec()
+        ]
+    );
+
+    // Empty poll between receives.
+    let err = batch
+        .receive_with(|_, _| Err(io::Error::from(io::ErrorKind::WouldBlock)))
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+    // Repeated receive: verify descriptors are freshly re-derived and prior GRO state is cleared.
+    let n2 = batch
+        .receive_with(|msgs, count| {
+            assert_eq!(count, 4);
+            // SAFETY: slots 0 and 1 are within `0..count`.
+            unsafe {
+                write_slot(msgs.add(0), peer3, b"ipv6-msg", None);
+                write_slot(msgs.add(1), peer1, b"plain-again", None);
+            }
+            Ok(2)
+        })
+        .unwrap();
+    assert_eq!(n2, 2);
+    assert_eq!(
+        batch.single_segment_mut(0).map(|(p, s)| (p, &*s)),
+        Some((peer3, &b"ipv6-msg"[..]))
+    );
+    assert_eq!(
+        batch.single_segment_mut(1).map(|(p, s)| (p, &*s)),
+        Some((peer1, &b"plain-again"[..]))
+    );
 }

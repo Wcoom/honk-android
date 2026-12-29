@@ -424,10 +424,10 @@ async fn failed_reload_keeps_the_error_rows_when_warnings_overflow_details() {
     fixture.shutdown().await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const XDP: &str = "\ndatapath { xdp { lan: eth0 }\n}\n";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn xdp_fixture(database: bool, datapath: &str) -> Fixture {
     let setup = |_: &Path, sources: &mut HashMap<&'static str, String>| {
         sources.get_mut("main.dae").unwrap().push_str(datapath);
@@ -439,7 +439,7 @@ async fn xdp_fixture(database: bool, datapath: &str) -> Fixture {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
     for database in [false, true] {
@@ -555,7 +555,7 @@ async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_policy_commit() {
     let pair = XDP.replace("lan: eth0", "lan: eth0\n workers: 2");
@@ -672,7 +672,7 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn xdp_endpoint_domain_rules_pass_public_configuration_activation() {
     for database in [false, true] {

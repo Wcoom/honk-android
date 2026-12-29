@@ -179,7 +179,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn tcp_broadcast_refusal_is_physical_but_resolver_refusal_is_not() {
         use crate::util::{TcpPeer, connect_marked_addr_observed};
@@ -206,7 +206,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn direct_udp_reports_the_denied_send_destination() {
         use crate::proxy::{PacketTransport, UdpSocketTransport};

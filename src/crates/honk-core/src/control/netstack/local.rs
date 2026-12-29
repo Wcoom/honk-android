@@ -7,11 +7,11 @@ use crate::control::direct_io::tcp::{DirectAttach, DirectHandle, DirectReactor};
 use crate::control::udp_endpoint::direct::DirectUdpReactor;
 use crate::control::udp_endpoint::direct::UdpRingBudget;
 use crate::sniffing::{MAX_CLIENT_HELLO_SIZE, SNIFF_TIMEOUT, SniffResult};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::xdp::worker::PeerHold;
 use futures::task::AtomicWaker;
 use honk_netstack::{StreamError, TcpState};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap, LinkedList, VecDeque};
 use std::sync::{
@@ -22,7 +22,7 @@ use std::task::Wake;
 use tokio::sync::oneshot;
 
 const UDP_FRAMES: usize = 256;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const UDP_BYTES: usize = 2 << 20;
 const QUOTA: usize = 256 << 10;
 const CLOSE: u8 = 1;
@@ -41,12 +41,12 @@ const FAILED: u8 = 16;
 const FLOW_SIGNAL_BYTES: usize = size_of::<FlowSignal>() + 384;
 
 mod replies;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) use replies::PhysicalReceipts;
 use replies::Replies;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use replies::ReplyBatch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use replies::ReplyRoute;
 
 type Returned = (QueuedOwner, Option<Box<[u8]>>);
@@ -75,7 +75,7 @@ fn checked_sum(parts: &[Option<usize>]) -> Option<usize> {
 }
 
 impl LocalOwnerProfile {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn xdp(driver: &PacketDriver, pools: usize) -> Self {
         let limit = driver.scope.0.budget.limit() / pools.max(1);
         Self {
@@ -89,6 +89,9 @@ impl LocalOwnerProfile {
             local_tcp_slots: 0,
             #[cfg(feature = "embedded")]
             udp_refuse_cap: 0,
+            #[cfg(target_os = "android")]
+            direct_udp: UdpRingBudget::default(),
+            #[cfg(target_os = "linux")]
             direct_udp: UdpRingBudget {
                 budget_denied: false,
                 allow_uring: true,
@@ -96,11 +99,12 @@ impl LocalOwnerProfile {
             },
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn standalone_tun(driver: &PacketDriver, queues: usize) -> Self {
         Self {
             physical: false,
             local_tcp_slots: driver.scope.0.device.configured_slots,
+            #[cfg(target_os = "linux")]
             direct_udp: UdpRingBudget {
                 allow_uring: std::env::var_os("HONK_UDP_IO_BACKEND")
                     .is_some_and(|v| v == "io_uring"),
@@ -162,9 +166,9 @@ pub(super) struct LocalShared {
     bare_stats: Option<Arc<crate::stats::StatsManager>>,
     pub(super) cpu_tx_caps: TxCaps,
     local_tcp: Option<TcpPins>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     retained: Option<Arc<Mutex<SourceView>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     window_growth: OnceLock<MemoryReservation>,
     _memory: MemoryReservation,
 }
@@ -238,6 +242,7 @@ impl LocalShared {
             self.has_udp_refuses.store(false, Ordering::Release);
         }
         self.close_replies();
+        self.wake.wake();
     }
     fn has_unarmed_work(&self) -> bool {
         #[cfg(feature = "embedded")]
@@ -267,7 +272,7 @@ impl LocalShared {
     pub(super) fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn source_update(&self, address: Option<IpAddr>) -> SourceUpdate<'_> {
         let Some(view) = &self.retained else {
             return SourceUpdate(None);
@@ -279,7 +284,7 @@ impl LocalShared {
         }
         SourceUpdate(address.map(|_| view.as_ref()))
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn retains_source(&self, address: IpAddr) -> bool {
         let canonical = address.to_canonical();
         self.retained.as_ref().is_some_and(|view| {
@@ -295,7 +300,7 @@ impl LocalShared {
                 .lock()
                 .retains(|r| r.client.ip().to_canonical() == canonical))
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn retains_gateway_work(
         &self,
         client: SocketAddr,
@@ -430,7 +435,7 @@ enum Request {
 
 struct LocalRetirement {
     callback: RetirementCallback,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     on_failure: Option<Arc<CloseSignal>>,
 }
 
@@ -485,6 +490,12 @@ impl LocalFlow {
     }
     pub(crate) fn abort(&self) {
         self.set(ABORT);
+    }
+    pub(crate) fn abort_and_close(&self) {
+        if self.0.flags.fetch_or(ABORT | CLOSE, Ordering::AcqRel) & (ABORT | CLOSE) != ABORT | CLOSE
+        {
+            self.0.wake_by_ref();
+        }
     }
     pub(crate) fn cancel_direct(&self) {
         // Exact retirement also resolves CloseSignal. Never reset a flow whose pump
@@ -545,7 +556,7 @@ impl LocalFlow {
         }
         *cell = Some(LocalRetirement {
             callback,
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(test, target_os = "linux", target_os = "android"))]
             on_failure: _on_failure,
         });
         Ok(())
@@ -704,7 +715,7 @@ impl PacketScope {
             .then(|| SourceWork::plain(self, &mut parked, client))
             .transpose()
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn local_counters(&self) -> Option<(u64, u64)> {
         let local = self.0.local.get()?;
         Some((
@@ -720,7 +731,7 @@ impl OutputOwner {
             return false;
         };
         if let Some(queued) = self.queued.take() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             self.local_peer.take();
             let mut returns = local.returns.lock();
             returns.push_back((queued, self.bytes.take()));
@@ -733,11 +744,11 @@ impl OutputOwner {
 }
 
 impl PacketDriver {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn is_local(&self) -> bool {
         self.local.is_some()
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn fail_local_applications(&mut self) {
         let Some(owner) = &mut self.local else {
             return;
@@ -785,7 +796,7 @@ impl PacketDriver {
         self.scope.0.owner_wake.notify_one();
     }
     // A single CQ holds only this owner's view, and only for non-flow outputs.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn local_completer(&mut self) -> impl FnMut(&mut OutputOwner) -> bool + '_ {
         let (scope, local) = (&self.scope, &mut self.local);
         let mut view = None;
@@ -817,7 +828,7 @@ impl PacketDriver {
             true
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn complete_local(&mut self, output: &mut OutputOwner) -> bool {
         self.local_completer()(output)
     }
@@ -840,12 +851,12 @@ impl PacketDriver {
                 .is_some_and(|binding| binding.direct.is_some())
         })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn make_local(&mut self, total_pools: usize) -> io::Result<()> {
         self.make_local_with(LocalOwnerProfile::xdp(self, total_pools))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn make_local_tun(&mut self, total_pools: usize) -> io::Result<MemoryReservation> {
         self.make_local_with(LocalOwnerProfile::standalone_tun(self, total_pools))?;
         let owner = self.local.as_mut().unwrap();
@@ -931,17 +942,17 @@ impl PacketDriver {
         let slots = guard.slots.len();
         let max_slots = shared.device.configured_slots;
         let frames = guard.frames.len();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let (peers, ancillary) = (
             guard.physical.tables.sources.len(),
             guard.stack.as_ref().unwrap().pending_source_bound(),
         );
         let storage = if physical {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 window_bytes(slots, frames, peers, ancillary, true)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             return Err(invalid("physical capture requires Linux"));
         } else {
             checked_sum(&[
@@ -996,7 +1007,7 @@ impl PacketDriver {
             cpu_tx_caps: guard.protocol.cpu_tx_caps,
             local_tcp: (profile.local_tcp_slots != 0)
                 .then(|| Arc::new(Mutex::new(HashMap::with_capacity(profile.local_tcp_slots)))),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             retained: physical.then(|| {
                 Arc::new(Mutex::new(SourceView::new(
                     ancillary,
@@ -1004,7 +1015,7 @@ impl PacketDriver {
                     std::mem::take(&mut guard.physical.tables.quotes),
                 )))
             }),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             window_growth: OnceLock::new(),
             _memory: memory,
         };
@@ -1028,7 +1039,7 @@ impl PacketDriver {
         shared.stack_present.store(false, Ordering::Release);
         inner.local_owner = true;
         inner.protocol.local_pending = Vec::with_capacity(max_slots);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             inner.local_peers = local
                 .retained
@@ -1056,19 +1067,19 @@ impl PacketDriver {
         assert!(shared.local.set(Box::new(local)).is_ok());
         Ok(())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn local_retains_tcp(&self, client: SocketAddr, destination: SocketAddr) -> bool {
         self.local
             .as_ref()
             .and_then(|owner| owner.inner.stack.as_ref())
             .is_some_and(|stack| stack.retains_tcp_with_lineage(client, destination, None))
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn local_peer_hold(&self, address: IpAddr) -> Option<PeerHold> {
         let state = &self.local.as_ref()?.inner;
         state.peer_hold_at(address).cloned()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn reassemble_for_dispatch_with_peer(
         &mut self,
         packet: &[u8],
@@ -1093,7 +1104,7 @@ impl PacketDriver {
         owner.refresh_pending_source(source);
         result
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn reassemble_tun_local(
         &mut self,
         packet: &[u8],
@@ -1167,7 +1178,7 @@ impl PacketDriver {
         Ok((rx, received, completion))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(in crate::control) fn receive_realm_timed(
         &mut self,
         packet: &PhysicalPacket<'_>,
@@ -1288,7 +1299,7 @@ impl PacketDriver {
             owner.start_turn(&self.scope, now, Some(cx));
         }
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn local_turn_open(&self) -> bool {
         self.local
             .as_ref()
@@ -1354,14 +1365,14 @@ impl PacketDriver {
         self.local.as_ref()?.direct.udp_backend()
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn direct_udp_counters(
         &self,
     ) -> Option<crate::control::udp_endpoint::direct::DirectUdpCounters> {
         self.local.as_ref()?.direct.udp_counts
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(in crate::control) fn direct_udp_for_test(
         &mut self,
     ) -> &mut crate::control::udp_endpoint::direct::DirectUdpReactor {
@@ -1410,11 +1421,14 @@ impl PacketDriver {
         let more = owner.dispatch(&self.scope, now);
         let now = owner.clock.max(now);
         let socket = if owner.inner.stack.is_some() {
-            let mut turn = owner.direct.begin_service().inspect_err(|_| {
-                if standalone {
-                    owner.turn = LocalTurn::Idle;
-                }
-            })?;
+            let mut turn = owner
+                .direct
+                .begin_service_with_caps(shared.cpu_tx_caps)
+                .inspect_err(|_| {
+                    if standalone {
+                        owner.turn = LocalTurn::Idle;
+                    }
+                })?;
             while let Some((id, publish)) = owner.direct.next_finished(
                 owner.inner.stack.as_mut().expect("live local stack"),
                 now,
@@ -1457,6 +1471,7 @@ impl PacketDriver {
                 }
                 publish();
             }
+            owner.direct.finish_service(&turn);
             let reply = (!owner.physical).then_some(TunReplyCtx {
                 inner: &mut owner.inner,
                 scope: &self.scope,
@@ -1497,7 +1512,7 @@ impl LocalOwner {
             .as_ref()
             .map_or(0, Stack::passive_floor_bytes)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn refresh_pending_source(&mut self, address: Option<IpAddr>) {
         self.inner.refresh_local_pending();
         if let Some(address) = address {
@@ -1613,7 +1628,7 @@ impl LocalOwner {
             return;
         }
         self.inner.advance(now);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if timed || aborting {
             self.inner.refresh_local_pending();
             self.inner.reap_fragment_peers();
@@ -1655,7 +1670,7 @@ impl LocalOwner {
             let route = replies.packet(first_id).0;
             let client = route.client;
             let source = route.source;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let _source_update = shared.source_update(Some(client.ip()));
             let mut ids = [first_id; honk_netstack::MAX_USO_TX];
             let count = if !self.physical && grant.is_ok() {
@@ -1671,7 +1686,7 @@ impl LocalOwner {
                 }
             });
             let result = grant.map_err(io::Error::other).and_then(|lease| {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 if self.physical {
                     let (route, payload) = replies.packet(first_id);
                     return self.send_cpu_reply(shared, lease, route, payload).map(drop);
@@ -1695,7 +1710,7 @@ impl LocalOwner {
             });
             let mut error = result.err();
             let kind = error.as_ref().map(io::Error::kind);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if error.is_some() {
                 self.inner.release_unused_local_peer(client.ip());
             }
@@ -1708,7 +1723,7 @@ impl LocalOwner {
                 waiters[i] = replies.finish(ids[i], receipt);
             }
             let room = !replies.room.is_empty();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             drop(_source_update);
             drop(replies);
             if room {
@@ -1722,7 +1737,7 @@ impl LocalOwner {
             shared.wake.wake();
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn send_cpu_reply(
         &mut self,
         shared: &LocalShared,
@@ -1748,7 +1763,7 @@ impl LocalOwner {
             },
         )
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn remember_reply_peer(&mut self, route: &ReplyRoute) -> io::Result<()> {
         if let Some(peer) = route.peer.as_ref().filter(|peer| peer.learned()) {
             let index = self.inner.peer_cell(peer.address()).ok_or_else(capacity)?;
@@ -1843,7 +1858,9 @@ impl LocalOwner {
         self.clock = self.clock.max(now);
         let now = self.clock;
 
-        let Some(index) = self.active_slot(id) else {
+        // Stack slot reuse can move a still-open flow into retiring_aliases after tcp_abort
+        // frees its stack slot before CLOSE is processed; keep servicing by exact FlowId.
+        let Some(index) = self.inner.slot_index(id) else {
             return;
         };
         let Some(binding) = self.bindings[index].as_mut() else {
@@ -2152,7 +2169,7 @@ impl LocalOwner {
         if !std::mem::take(&mut self.inner.reap_pending) && !changed {
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if changed {
             self.inner.refresh_local_pending();
         }
@@ -2214,7 +2231,7 @@ impl LocalOwner {
         {
             tuples.remove(&(slot.client, slot.destination));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.inner.unpin_local_tcp(slot.client.ip());
         if let Some(tcp) = &self.inner.custody.local_tcp {
             decrement(&mut tcp.lock(), (slot.client, slot.destination));
@@ -2329,7 +2346,7 @@ impl LocalOwner {
             parked.finished = true;
             parked.source_work = Sources::new(0);
             self.publish_snapshot(local, true);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if let Some(retained) = &local.retained {
                 debug_assert!(retained.lock().outputs.is_empty());
             }
@@ -2371,7 +2388,7 @@ impl LocalOwner {
             local.shutdown(true);
             if !self.inner.custody.aborted {
                 self.abort(local);
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 self.inner.refresh_local_pending();
             }
             // The original joined owner can now drain application and actual CQ receipts. The
@@ -2450,7 +2467,7 @@ fn sniff_slices(slices: &[io::IoSlice<'_>], done: bool) -> Option<SniffResult> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl PacketDriver {
     pub(crate) fn try_local_established<'a>(
         &mut self,
@@ -2547,7 +2564,7 @@ impl PacketDriver {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) struct LocalWindowGrowth {
     bindings: Box<[Option<Binding>]>,
     tuples: HashMap<(SocketAddr, SocketAddr), FlowId>,
@@ -2559,7 +2576,7 @@ pub(super) struct LocalWindowGrowth {
     growth: MemoryReservation,
     _overlap: MemoryReservation,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl LocalOwner {
     pub(super) fn udp_ready_for_growth(&self) -> bool {
         !self.generated_udp || self.direct.has_udp()
@@ -2608,7 +2625,7 @@ impl LocalOwner {
         })
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl LocalWindowGrowth {
     pub(super) fn install(mut self, owner: &mut LocalOwner, scope: &PacketScope) {
         let shared = scope.0.local.get().expect("local owner startup");
@@ -2639,7 +2656,7 @@ impl LocalWindowGrowth {
 
 // Hashbrown reserves control bytes, a load-factor margin and power-of-two buckets. Four
 // buckets per requested item also cover the allocation header and the old/new map peaks.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn window_bytes(
     slots: usize,
     frames: usize,
@@ -2675,7 +2692,7 @@ impl Wake for TurnWake {
 #[cfg(test)]
 mod tests;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct SourceView {
     publishing: Option<IpAddr>,
     pending: HashSet<IpAddr>,
@@ -2684,7 +2701,7 @@ struct SourceView {
     // One counted reference per original scope frame, independent of NIC frame reuse.
     gateway_outputs: Box<[Option<Quote>]>,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl SourceView {
     fn new(pending: usize, frames: usize, gateway_outputs: Box<[Option<Quote>]>) -> Self {
         Self {
@@ -2710,7 +2727,7 @@ impl SourceView {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) struct LocalPeers {
     index: HashMap<IpAddr, usize>,
     free: Vec<usize>,
@@ -2723,7 +2740,7 @@ pub(super) struct LocalPeers {
     #[cfg(test)]
     pending_visits: usize,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl LocalPeers {
     pub(super) fn exchange_gateway_outputs(&self, other: &mut Box<[Option<Quote>]>) {
         std::mem::swap(&mut self.view.lock().gateway_outputs, other);
@@ -2765,7 +2782,7 @@ impl LocalPeers {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Inner {
     pub(super) fn output_peer(&mut self, target: OutputTarget) -> Option<&PeerHold> {
         let (Some(local), Some(index)) = (&self.local_peers, target.slot) else {
@@ -2921,7 +2938,7 @@ fn decrement<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize>, key: K) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn release_peer(local: &mut LocalPeers, peers: &mut [Option<PeerHold>], address: IpAddr) {
     if local.index.contains_key(&address) && !local.retains(address) {
         local.remove_peer(peers, address);
@@ -2937,9 +2954,9 @@ mod source_work_tests;
 
 // Collector reads cannot confuse an obligation being created with a retired source. A panic
 // leaves the exact source pinned along with the failed owner's other unproven obligations.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct SourceUpdate<'a>(Option<&'a Mutex<SourceView>>);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for SourceUpdate<'_> {
     fn drop(&mut self) {
         if let Some(view) = self.0

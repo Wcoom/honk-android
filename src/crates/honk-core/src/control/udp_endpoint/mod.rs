@@ -743,7 +743,11 @@ impl UdpEndpoint {
         admitted: Option<&AtomicBool>,
         attempt: &mut Option<honk_outbound::proxy::QuicSendAttempt<'a>>,
     ) -> io::Result<Option<Instant>> {
-        #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+        #[cfg(all(
+            test,
+            feature = "embedded",
+            any(target_os = "linux", target_os = "android")
+        ))]
         if let Some(error) = crate::control::packet_endpoint::tests::udp::unreachable::send_error(
             self.relay_addr,
             self.executor_name(),
@@ -1282,7 +1286,7 @@ impl UdpEndpointPool {
             .contains_key(&EndpointKey::new(scope, client, dst, packet_lineage))
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(in crate::control) fn retains_udp_flow(
         &self,
         scope: ScopeId,

@@ -738,14 +738,14 @@ async fn proxy(lab: &Lab, wan: bool, policy: bool) -> anyhow::Result<()> {
 }
 
 fn tcp_retries(fd: std::os::fd::RawFd) -> anyhow::Result<u32> {
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut info: linux_raw_sys::net::tcp_info = unsafe { std::mem::zeroed() };
     let mut length = std::mem::size_of_val(&info) as libc::socklen_t;
     let result = unsafe {
         libc::getsockopt(
             fd,
             libc::IPPROTO_TCP,
             libc::TCP_INFO,
-            (&mut info as *mut libc::tcp_info).cast(),
+            (&mut info as *mut linux_raw_sys::net::tcp_info).cast(),
             &mut length,
         )
     };
@@ -753,7 +753,8 @@ fn tcp_retries(fd: std::os::fd::RawFd) -> anyhow::Result<u32> {
         return Err(std::io::Error::last_os_error().into());
     }
     ensure!(
-        length as usize >= std::mem::offset_of!(libc::tcp_info, tcpi_total_retrans) + 4,
+        length as usize
+            >= std::mem::offset_of!(linux_raw_sys::net::tcp_info, tcpi_total_retrans) + 4,
         "TCP_INFO lacks the client retransmission counter"
     );
     Ok(info.tcpi_total_retrans)

@@ -482,7 +482,7 @@ async fn verification_udp_debug_distinguishes_block_prepare_error_and_ready() ->
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn verification_udp_debug_reports_auxiliary_pause_without_success_or_error()
 -> anyhow::Result<()> {
